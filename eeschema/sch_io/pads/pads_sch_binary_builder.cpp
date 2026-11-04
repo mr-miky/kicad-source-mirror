@@ -1058,12 +1058,25 @@ namespace
             THROW_IO_ERROR( FormatParserError( aSource.source, wxS( "could not stage symbol field" ) ) );
 
         field->SetText( aSource.value.text );
-        // PADS field offsets are decal-local.  SCH_FIELD keeps the field in the
-        // symbol's local frame, so the symbol transform owns rotation and mirroring.
-        field->SetTextPos( aSymbol->GetPosition() + localPoint( aSource.position ) );
+
+        // Placement-field coordinates are local to the PADS CAEDECAL.  SCH_FIELD::SetPosition()
+        // accepts a sheet coordinate and converts it back through the parent symbol, so first
+        // transform the authored local offset into the placed symbol's sheet orientation.
+        VECTOR2I fieldOffset =
+                aSymbol->GetTransform().TransformCoordinate( localPoint( aSource.position ) );
+        field->SetPosition( aSymbol->GetPosition() + fieldOffset );
         field->SetTextAngle( EDA_ANGLE( aSource.angle, TENTHS_OF_A_DEGREE_T ) );
-        applyTextPresentation( field, aSource.presentation,
-                               aSource.visible && aSource.presentation.visible, aDiagnostics );
+        MODEL_TEXT_PRESENTATION fieldPresentation = aSource.presentation;
+
+        // PADS stores a system-font field height as the Windows character-cell height,
+        // whereas KiCad's text size behaves as the visual/em height.  Applying the raw
+        // 100 mil value makes REF-DES and VALUE about one third too large.  Keep the
+        // parser's whole-mil -> half-mil conversion exact, and adapt only system-font
+        // symbol fields here.  Stroke-font fields and SCH_PIN fitting are unaffected.
+        // Centralized in applyTextPresentation(): fields, free text, symbol text
+        // and labels now share the same PADS outline-font height semantics.
+        applyTextPresentation( field, fieldPresentation,
+                               aSource.visible && fieldPresentation.visible, aDiagnostics );
     }
 
 
