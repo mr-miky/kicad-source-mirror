@@ -669,6 +669,54 @@ namespace
     }
 
 
+    const wxString PADS_PIN_NUMBER_CALIBRATION =
+            wxS( "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-./[]" );
+    const wxString PADS_PIN_NAME_CALIBRATION =
+            wxS( "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_#~+-/[]" );
+
+
+    int fittedPinTextSize( const wxString& aCalibration, const MODEL_TEXT_PRESENTATION& aPresentation )
+    {
+        const int nominalSize = toIU( aPresentation.height );
+
+        if( nominalSize <= 0 || aPresentation.font.text.IsEmpty()
+            || aPresentation.font.text == wxS( "Default Font" ) )
+        {
+            return nominalSize;
+        }
+
+        KIFONT::FONT* sourceFont = KIFONT::FONT::GetFont(
+                aPresentation.font.text, aPresentation.bold, aPresentation.italic );
+        KIFONT::FONT* pinFont = KIFONT::FONT::GetFont();
+
+        if( !sourceFont || !pinFont )
+            return nominalSize;
+
+        const VECTOR2I nominal( nominalSize, nominalSize );
+        const int sourceThickness = aPresentation.width > 0 ? toIU( aPresentation.width ) : 0;
+        const KIFONT::METRICS& metrics = KIFONT::METRICS::Default();
+        const VECTOR2I sourceExtents = sourceFont->StringBoundaryLimits(
+                aCalibration, nominal, sourceThickness, aPresentation.bold, aPresentation.italic, metrics );
+        const VECTOR2I pinExtents = pinFont->StringBoundaryLimits(
+                aCalibration, nominal, 0, false, false, metrics );
+
+        if( sourceExtents.x <= 0 || sourceExtents.y <= 0 || pinExtents.x <= 0 || pinExtents.y <= 0 )
+            return nominalSize;
+
+        const double widthRatio = static_cast<double>( sourceExtents.x ) / pinExtents.x;
+        const double heightRatio = static_cast<double>( sourceExtents.y ) / pinExtents.y;
+
+        // PADS' declared system-font height is a character-cell measure.  A controlled
+        // 97 mil Verdana fixture renders correctly in KiCad at about 80.75% of the
+        // metric-only fit (2.2266/2.2325 mm -> approximately 1.8 mm).
+        constexpr double PADS_PIN_TEXT_HEIGHT_CORRECTION = 0.8075;
+        const double fitted = static_cast<double>( nominalSize )
+                              * std::min( widthRatio, heightRatio )
+                              * PADS_PIN_TEXT_HEIGHT_CORRECTION;
+        return std::max( 1, static_cast<int>( std::llround( fitted ) ) );
+    }
+
+
     std::unique_ptr<SCH_PIN> makePin( const MODEL_PIN_DEFINITION& aPin, LIB_SYMBOL* aParent )
     {
         auto pin = std::make_unique<SCH_PIN>( aParent );
@@ -1010,12 +1058,12 @@ namespace
             THROW_IO_ERROR( FormatParserError( aSource.source, wxS( "could not stage symbol field" ) ) );
 
         field->SetText( aSource.value.text );
-
-        // PADS field offsets are decal-local and follow the placement's rotation and mirror
+        // PADS field offsets are decal-local.  SCH_FIELD keeps the field in the
+        // symbol's local frame, so the symbol transform owns rotation and mirroring.
         field->SetTextPos( aSymbol->GetPosition() + localPoint( aSource.position ) );
         field->SetTextAngle( EDA_ANGLE( aSource.angle, TENTHS_OF_A_DEGREE_T ) );
-        applyTextPresentation( field, aSource.presentation, aSource.visible && aSource.presentation.visible,
-                               aDiagnostics );
+        applyTextPresentation( field, aSource.presentation,
+                               aSource.visible && aSource.presentation.visible, aDiagnostics );
     }
 
 
@@ -2080,6 +2128,7 @@ namespace
                 text->SetTextAngle( EDA_ANGLE( label.textAngle, TENTHS_OF_A_DEGREE_T ) );
                 applyTextPresentation( text, label.presentation, label.presentation.visible,
                                        aStaged.result.diagnostics );
+
             }
 
             if( label.kind == MODEL_LABEL_KIND::GLOBAL && label.definition.id.IsValid() )
