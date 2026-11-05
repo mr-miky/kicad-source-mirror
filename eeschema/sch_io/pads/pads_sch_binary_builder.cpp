@@ -27,6 +27,7 @@
 #include <sch_junction.h>
 #include <sch_label.h>
 #include <sch_line.h>
+#include <sch_no_connect.h>
 #include <sch_pin.h>
 #include <sch_screen.h>
 #include <sch_shape.h>
@@ -292,8 +293,9 @@ namespace
     }
 
 
-    void applyTextPresentation( EDA_TEXT* aText, const MODEL_TEXT_PRESENTATION& aPresentation, bool aVisible,
-                                std::vector<PARSER_DIAGNOSTIC>& aDiagnostics )
+    void applyTextPresentation(
+            EDA_TEXT* aText, const MODEL_TEXT_PRESENTATION& aPresentation, bool aVisible,
+            std::vector<PARSER_DIAGNOSTIC>& aDiagnostics )
     {
         if( aPresentation.height > 0 )
             aText->SetTextSize( PADS_SCH_BINARY_BUILDER::TextSize( aPresentation ) );
@@ -657,12 +659,16 @@ namespace
         if( SCH_FIELD* value = symbol->GetField( FIELD_T::VALUE ) )
         {
             value->SetText( aLabel.text.text );
-            SOURCE_POINT textPosition = aLabel.position;
-            textPosition.x += aLabel.textOffset.x;
-            textPosition.y += aLabel.textOffset.y;
-            value->SetPosition( pagePoint( textPosition, aPageHeight ) );
+            // PADS stores the label offset in local symbol coordinates.
+            // Transform it through the generated power symbol so rotated/mirrored
+            // variants retain the authored field position.
+            VECTOR2I textOffset =
+                    symbol->GetTransform().TransformCoordinate( localPoint( aLabel.textOffset ) );
+
+            value->SetPosition( symbol->GetPosition() + textOffset );
             value->SetTextAngle( EDA_ANGLE( aLabel.textAngle, TENTHS_OF_A_DEGREE_T ) );
-            applyTextPresentation( value, aLabel.presentation, aLabel.presentation.visible, aDiagnostics );
+            applyTextPresentation( value, aLabel.presentation,
+                                   aLabel.presentation.visible, aDiagnostics );
         }
 
         return symbol;
@@ -753,6 +759,15 @@ namespace
 
                 for( const MODEL_CONNECTION& connection : net.connections )
                 {
+                    for( const MODEL_CONNECTION_ENDPOINT& endpoint : connection.endpoints )
+                    {
+                        if( endpoint.kind == MODEL_ENDPOINT_KIND::PIN )
+                        {
+                            connectedPinPointsBySheet[net.sheet.id].insert(
+                                    { endpoint.point.x, endpoint.point.y } );
+                        }
+                    }
+
                     if( connection.vertices.size() < 2 )
                         continue;
 
@@ -813,6 +828,7 @@ namespace
         std::map<SHEET_ID, std::vector<const MODEL_EMBEDDED_IMAGE*>> imagesBySheet;
         std::map<NET_ID, const MODEL_NET*>                           netsById;
         std::map<POINT_KEY, std::vector<SOURCE_POINT>>               endpointAdjacency;
+        std::map<SHEET_ID, std::set<std::pair<int64_t, int64_t>>>    connectedPinPointsBySheet;
 
         std::map<DEFINITION_ID, const MODEL_SYMBOL_DEFINITION*>                definitionsById;
         std::map<PART_TYPE_ID, const MODEL_PART_TYPE*>                         partTypesById;
@@ -1900,12 +1916,43 @@ namespace
         applyTitleBlock( aScreen, aSourceSheet );
         const int pageHeight = page.GetHeightIU( schIUScale.IU_PER_MILS );
 
+        std::set<std::pair<int, int>> connectedPinPoints;
+        auto sourceConnected = aIndex.connectedPinPointsBySheet.find( aSourceSheet.id );
+
+        if( sourceConnected != aIndex.connectedPinPointsBySheet.end() )
+        {
+            for( const auto& [x, y] : sourceConnected->second )
+            {
+                VECTOR2I point( toIU( x ), pageHeight - toIU( y ) );
+                connectedPinPoints.insert( { point.x, point.y } );
+            }
+        }
+
+        std::set<std::pair<int, int>> noConnectPoints;
+
         for( const MODEL_PLACEMENT* placement : MODEL_INDEX::ForSheet( aIndex.placementsBySheet, aSourceSheet.id ) )
         {
             std::unique_ptr<SCH_SYMBOL> symbol =
                     makeSymbol( aStaged.librarySymbolVariants, aIndex, *placement, aPath, pageHeight,
                                 aStaged.result.diagnostics );
             aScreen->Append( symbol.get() );
+
+            // PADS treats an otherwise unreferenced pin as intentionally unconnected.
+            // KiCad requires an explicit marker for the same ERC meaning.
+            for( const SCH_PIN* pin : symbol->GetPins( &aPath ) )
+            {
+                const VECTOR2I position = pin->GetPosition();
+                const auto     key = std::make_pair( position.x, position.y );
+
+                if( pin->IsVisible() && !connectedPinPoints.contains( key )
+                    && noConnectPoints.insert( key ).second )
+                {
+                    auto noConnect = std::make_unique<SCH_NO_CONNECT>( position );
+                    aScreen->Append( noConnect.get() );
+                    noConnect.release();
+                }
+            }
+
             symbol.release();
             ++aStaged.result.counts.symbols;
         }
