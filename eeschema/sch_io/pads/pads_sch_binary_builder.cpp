@@ -746,6 +746,7 @@ namespace
     struct MODEL_INDEX
     {
         using POINT_KEY = std::tuple<uint32_t, int64_t, int64_t>;
+        using SHEET_POINT_KEY = std::tuple<uint32_t, int64_t, int64_t>;
 
         explicit MODEL_INDEX( const PADS_SCH_MODEL& aModel )
         {
@@ -774,6 +775,15 @@ namespace
                     endpointAdjacency[{ net.id.Value(), connection.vertices.front().x, connection.vertices.front().y }]
                             .push_back( connection.vertices[1] );
                     endpointAdjacency[{ net.id.Value(), connection.vertices.back().x, connection.vertices.back().y }]
+                            .push_back( connection.vertices[connection.vertices.size() - 2] );
+
+                    endpointAdjacencyBySheet[
+                            { net.sheet.id.Value(), connection.vertices.front().x,
+                              connection.vertices.front().y } ]
+                            .push_back( connection.vertices[1] );
+                    endpointAdjacencyBySheet[
+                            { net.sheet.id.Value(), connection.vertices.back().x,
+                              connection.vertices.back().y } ]
                             .push_back( connection.vertices[connection.vertices.size() - 2] );
                 }
             }
@@ -828,6 +838,7 @@ namespace
         std::map<SHEET_ID, std::vector<const MODEL_EMBEDDED_IMAGE*>> imagesBySheet;
         std::map<NET_ID, const MODEL_NET*>                           netsById;
         std::map<POINT_KEY, std::vector<SOURCE_POINT>>               endpointAdjacency;
+        std::map<SHEET_POINT_KEY, std::vector<SOURCE_POINT>>         endpointAdjacencyBySheet;
         std::map<SHEET_ID, std::set<std::pair<int64_t, int64_t>>>    connectedPinPointsBySheet;
 
         std::map<DEFINITION_ID, const MODEL_SYMBOL_DEFINITION*>                definitionsById;
