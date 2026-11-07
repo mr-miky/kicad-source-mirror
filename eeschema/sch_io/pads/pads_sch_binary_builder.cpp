@@ -37,6 +37,7 @@
 #include <sch_text.h>
 #include <schematic.h>
 #include <schematic_settings.h>
+#include <io/pads/pads_attribute_mapper.h>
 #include <sch_io/ole_image.h>
 #include <sch_io/pads/pads_sch_symbol_builder.h>
 #include <stroke_params.h>
@@ -1045,39 +1046,38 @@ namespace
     }
 
 
-    bool isPartTypeField( const MODEL_FIELD& aField )
-    {
-        return aField.name.text.CmpNoCase( wxS( "PART-TYPE" ) ) == 0;
-    }
-
-
-    bool isValueField( const MODEL_FIELD& aField )
-    {
-        return aField.name.text.CmpNoCase( wxS( "VALUE" ) ) == 0;
-    }
-
-
-    void applyField( SCH_SYMBOL* aSymbol, const MODEL_FIELD& aSource, bool aHasValueAttribute,
+    void applyField( SCH_SYMBOL* aSymbol, const MODEL_FIELD& aSource,
                      std::vector<PARSER_DIAGNOSTIC>& aDiagnostics )
     {
         SCH_FIELD* field = nullptr;
 
         if( aSource.name.text.CmpNoCase( wxS( "REF-DES" ) ) == 0 )
             field = aSymbol->GetField( FIELD_T::REFERENCE );
-        else if( isValueField( aSource ) || ( isPartTypeField( aSource ) && !aHasValueAttribute ) )
-            field = aSymbol->GetField( FIELD_T::VALUE );
-        else
+        else if( aSource.name.text.CmpNoCase( wxS( "PART-TYPE" ) ) == 0 )
         {
-            // A PADS Value attribute owns the KiCad value, so a shown part type gets its own field
-            const wxString name = isPartTypeField( aSource ) ? wxString( wxS( "Part Type" ) ) : aSource.name.text;
-
-            field = aSymbol->GetField( name );
+            const wxString fieldName = wxString::FromUTF8( PADS_ATTRIBUTE_MAPPER::FIELD_PART_TYPE );
+            field = aSymbol->GetField( fieldName );
 
             if( !field )
             {
-                SCH_FIELD newField( aSymbol, FIELD_T::USER, name );
+                SCH_FIELD newField( aSymbol, FIELD_T::USER, fieldName );
                 aSymbol->AddField( newField );
-                field = aSymbol->GetField( name );
+                field = aSymbol->GetField( fieldName );
+            }
+        }
+        else if( aSource.name.text.CmpNoCase( wxS( "VALUE" ) ) == 0 )
+        {
+            field = aSymbol->GetField( FIELD_T::VALUE );
+        }
+        else
+        {
+            field = aSymbol->GetField( aSource.name.text );
+
+            if( !field )
+            {
+                SCH_FIELD newField( aSymbol, FIELD_T::USER, aSource.name.text );
+                aSymbol->AddField( newField );
+                field = aSymbol->GetField( aSource.name.text );
             }
         }
 
@@ -1175,19 +1175,20 @@ namespace
         symbol->SetRef( &aPath, reference );
         symbol->AddHierarchicalReference( aPath.Path(), reference, unit );
 
-        const bool hasValueAttribute = std::ranges::any_of( aPlacement.fields, isValueField );
+        // PART-TYPE is an inline placement field. Value, when present, is a
+        // separate component attribute/custom field. Do not use PART-TYPE as
+        // a fallback for an absent Value.
+        symbol->SetValueFieldText( wxEmptyString, &aPath );
 
         for( const MODEL_FIELD& field : aPlacement.fields )
         {
-            // "*" is an unassigned PADS label slot and draws nothing
+            // "*" is an unassigned PADS label slot and draws nothing.
             if( field.name.text == wxS( "*" ) )
                 continue;
 
-            if( isPartTypeField( field ) && hasValueAttribute && !field.visible )
-                continue;
-
-            applyField( symbol.get(), field, hasValueAttribute, aDiagnostics );
+            applyField( symbol.get(), field, aDiagnostics );
         }
+
 
         return symbol;
     }
