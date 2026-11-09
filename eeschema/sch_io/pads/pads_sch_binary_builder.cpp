@@ -2369,8 +2369,13 @@ namespace
                 break;
 
             case MODEL_LABEL_KIND::GLOBAL:
-                item = std::make_unique<SCH_GLOBALLABEL>( pagePoint( label.position, pageHeight ), label.text.text );
+            {
+                auto globalLabel =
+                        std::make_unique<SCH_GLOBALLABEL>( pagePoint( label.position, pageHeight ), label.text.text );
+                globalLabel->SetShape( LABEL_FLAG_SHAPE::L_UNSPECIFIED );
+                item = std::move( globalLabel );
                 break;
+            }
 
             case MODEL_LABEL_KIND::HIERARCHICAL:
                 item = std::make_unique<SCH_HIERLABEL>( pagePoint( label.position, pageHeight ), label.text.text );
