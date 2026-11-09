@@ -675,6 +675,10 @@ struct MODEL_LABEL
     int                          textAngle = 0; ///< Net-name text angle
     uint8_t                      symbolVariant = 0xFF;
     DEFINITION_REFERENCE         definition;    ///< Decal drawn by an off-page record, if any
+
+    // External height of the selected PADS off-page CAEDECAL body, in semantic
+    // model coordinate units (half-mils). Zero means unresolved.
+    int64_t                      offpageBodyHeight = 0;
     bool                         hasNetNamePresentation = false;
     MODEL_TEXT_PRESENTATION      presentation;
 

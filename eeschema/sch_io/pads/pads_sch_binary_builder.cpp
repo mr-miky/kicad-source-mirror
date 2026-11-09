@@ -225,7 +225,7 @@ namespace
     {
         switch( aType )
         {
-        case 0: return ELECTRICAL_PINTYPE::PT_PASSIVE;
+        case 0: return ELECTRICAL_PINTYPE::PT_UNSPECIFIED; // PADS 'U' = Undefined
         case 1: return ELECTRICAL_PINTYPE::PT_INPUT;
         case 2: return ELECTRICAL_PINTYPE::PT_OUTPUT;
         case 3: return ELECTRICAL_PINTYPE::PT_BIDI;
