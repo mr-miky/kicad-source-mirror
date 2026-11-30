@@ -217,7 +217,13 @@ private:
         std::string                name;
         std::optional<double>      quantityMeters;
         std::optional<std::string> textValue;
+        std::optional<bool>        booleanValue;
+        std::optional<int64_t>     integerValue;
+        std::optional<int64_t>     listIndex;
+        std::optional<std::string> listValue;
         size_t                     nameDepth = 0;
+        size_t                     graphNodeOffset = 0;
+        bool                       inheritedValuePointer = false;
     };
 
     struct VIA_LOCATION

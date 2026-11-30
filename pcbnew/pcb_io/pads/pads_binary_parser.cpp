@@ -2875,10 +2875,9 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
     // +0x20/+0x24 handle. Within one hierarchical attribute, +0x0c walks
     // toward the next name component.
     //
-    // The node owning the value is not necessarily the final name component.
-    // CAM.Solder mask.Adjust proves that the usable valueClass/valuePointer
-    // live on the first chain node whose class resolves to the complete
-    // semantic attribute name.
+    // Keep every value-bearing node in the chain.  Controlled saves show that
+    // a single local branch may contain several custom attributes plus a known
+    // built-in attribute; stopping at the first/last node loses real values.
     constexpr size_t PADS_ATTR_NODE_BYTES = 0x44;
     constexpr size_t PADS_ATTR_MAX_CHAIN = 32;
     std::map<uint32_t, size_t> strictAttributeNodes;
@@ -2934,15 +2933,223 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
                                                     : std::optional<size_t>( it->second );
         };
 
-        auto relatedNodeOffset = [&]( uint32_t aObjectHandle,
-                                      uint32_t aExpectedParent ) -> std::optional<size_t>
+        // PADS custom attribute-name resolver v1.
+    //
+    // Keep this independent from the built-in post-layer Strings resolver above.
+    // Controlled PADS saves show that custom attribute names use the legacy
+    // DBC_StringCtl allocator:
+    //
+    //   DBD_StringHdr runtime address
+    //       -> saved_string_data_handle
+    //       -> capacity-framed DBD_StringData slot
+    //
+    // Serialized allocator pages omit the 16-byte runtime page header. Therefore
+    // a serialized payload byte at physical (page + 12 + N) corresponds to the
+    // runtime address (saved_page_base + 16 + N).
+    //
+    // Two custom-definition layouts are currently proven:
+    //
+    //   A) board-scale PADS 2007:
+    //        name-record +0x18 == attribute graph identity
+    //        name-record +0x00 == DBD_StringHdr runtime handle
+    //
+    //   B) controlled Pluto/Paperino test:
+    //        definition +0x20 == valueClass
+    //        definition +0x00 == DBD_StringHdr runtime handle
+    //
+    // Try A first because it joins the local graph directly; B is a conservative
+    // fallback. Ambiguous matches deliberately return empty.
+    struct CUSTOM_STRING_PAGE
+    {
+        uint32_t savedBase = 0;
+        size_t   payload = 0;
+        size_t   payloadBytes = 0;
+    };
+
+    std::vector<CUSTOM_STRING_PAGE> customHeaderPages;
+    std::vector<CUSTOM_STRING_PAGE> customDataPages;
+
+    for( size_t off = 0; off + 12 <= m_data.size(); ++off )
+    {
+        const uint32_t allocation = m_cursor.U32At( off + 0x00 );
+        const uint32_t payloadBytes = m_cursor.U32At( off + 0x04 );
+        const uint32_t savedBase = m_cursor.U32At( off + 0x08 );
+
+        if( ( savedBase & 0xFFFFU ) != 0 || payloadBytes > 0xFFF0U
+            || off + 12 + static_cast<size_t>( payloadBytes ) > m_data.size() )
+        {
+            continue;
+        }
+
+        if( allocation == 0xFFFFFFFFU && payloadBytes != 0
+            && ( payloadBytes % 8 ) == 0 )
+        {
+            customHeaderPages.push_back( { savedBase, off + 12, payloadBytes } );
+        }
+        else if( allocation == 0x00010000U && payloadBytes != 0 )
+        {
+            customDataPages.push_back( { savedBase, off + 12, payloadBytes } );
+        }
+    }
+
+    auto customStringDataAt =
+            [&]( uint32_t aDataHandle ) -> std::string
+    {
+        for( const CUSTOM_STRING_PAGE& page : customDataPages )
+        {
+            const uint64_t runtimePayload = static_cast<uint64_t>( page.savedBase ) + 16U;
+
+            if( aDataHandle < runtimePayload )
+                continue;
+
+            const uint64_t delta = static_cast<uint64_t>( aDataHandle ) - runtimePayload;
+
+            if( delta + 4 > page.payloadBytes )
+                continue;
+
+            const size_t slot = page.payload + static_cast<size_t>( delta );
+            const uint16_t capacity = m_cursor.U16At( slot + 0x00 );
+            const uint16_t used = m_cursor.U16At( slot + 0x02 );
+
+            if( capacity == 0 || used == 0xFFFFU || used == 0 || used > capacity
+                || static_cast<uint64_t>( delta ) + 4U + capacity > page.payloadBytes )
+            {
+                continue;
+            }
+
+            std::string text;
+            text.reserve( used );
+            bool terminated = false;
+
+            for( uint16_t i = 0; i < used; ++i )
+            {
+                const uint8_t raw = m_cursor.U8At( slot + 4 + i );
+
+                if( raw == 0 )
+                {
+                    terminated = true;
+                    break;
+                }
+
+                if( raw < 0x20 || raw > 0x7E )
+                {
+                    text.clear();
+                    break;
+                }
+
+                text.push_back( static_cast<char>( raw ) );
+            }
+
+            if( terminated && !text.empty() )
+                return text;
+        }
+
+        return {};
+    };
+
+    std::map<uint32_t, std::string> customStringByHeaderHandle;
+
+    for( const CUSTOM_STRING_PAGE& page : customHeaderPages )
+    {
+        for( size_t rel = 0; rel + 8 <= page.payloadBytes; rel += 8 )
+        {
+            const uint32_t dataHandle = m_cursor.U32At( page.payload + rel + 0x04 );
+            const std::string text = customStringDataAt( dataHandle );
+
+            if( text.empty() )
+                continue;
+
+            const uint64_t runtimeHandle64 = static_cast<uint64_t>( page.savedBase ) + 16U + rel;
+
+            if( runtimeHandle64 > 0xFFFFFFFFULL )
+                continue;
+
+            const uint32_t runtimeHandle = static_cast<uint32_t>( runtimeHandle64 );
+            auto [it, inserted] = customStringByHeaderHandle.emplace( runtimeHandle, text );
+
+            if( !inserted && it->second != text )
+                it->second.clear();
+        }
+    }
+
+    auto resolvePadsCustomAttributeName =
+            [&]( size_t aNodeOffset, uint32_t aValueClass ) -> std::string
+    {
+        constexpr size_t DEF_BYTES = 0x44;
+
+        if( aNodeOffset + DEF_BYTES > m_data.size() )
+            return {};
+
+        const uint32_t identity20 = m_cursor.U32At( aNodeOffset + 0x20 );
+        const uint32_t identity24 = m_cursor.U32At( aNodeOffset + 0x24 );
+
+        auto uniqueNameForField =
+                [&]( size_t aFieldOffset, uint32_t aNeedle ) -> std::string
+        {
+            if( aNeedle == 0 )
+                return {};
+
+            std::string found;
+
+            for( size_t off = 0; off + DEF_BYTES <= m_data.size(); ++off )
+            {
+                if( m_cursor.U32At( off + aFieldOffset ) != aNeedle )
+                    continue;
+
+                const uint32_t nameHeader = m_cursor.U32At( off + 0x00 );
+                auto it = customStringByHeaderHandle.find( nameHeader );
+
+                if( it == customStringByHeaderHandle.end() || it->second.empty() )
+                    continue;
+
+                if( found.empty() )
+                    found = it->second;
+                else if( found != it->second )
+                    return {};
+            }
+
+            return found;
+        };
+
+        std::string name = uniqueNameForField( 0x18, identity20 );
+
+        if( name.empty() && identity24 != identity20 )
+            name = uniqueNameForField( 0x18, identity24 );
+
+        if( !name.empty() )
+            return name;
+
+        return uniqueNameForField( 0x20, aValueClass );
+    };
+
+    // PADS first-level sibling-list identity repair v2.
+        //
+        // First-level local attributes do not use +0x00 as their own identity:
+        //
+        //   +0x20/+0x24 : this sibling's list identity
+        //   +0x00       : next sibling's list identity
+        //   +0x04       : previous sibling's list identity
+        //   +0x08       : owning VIA attribute-root handle
+        //
+        // root +0x0c names the first +0x20 identity and root +0x10 gives
+        // the number of first-level branches.
+        auto siblingNodeOffset =
+                [&]( uint32_t aSiblingHandle,
+                     uint32_t aRootHandle ) -> std::optional<size_t>
         {
             std::optional<size_t> found;
 
-            for( size_t offset : attributeNodeOffsets )
+            // First-level sibling records are NOT guaranteed to pass the
+            // strict attributeNodeOffsets filter (+0x00/+0x04 identity).
+            // Scan the physical graph region directly, as in the validated
+            // sibling-list implementation.
+            for( size_t offset = 0;
+                 offset + PADS_ATTR_NODE_BYTES <= attributeGraphEnd;
+                 ++offset )
             {
-                if( m_cursor.U32At( offset + 0x00 ) != aObjectHandle
-                    || m_cursor.U32At( offset + 0x08 ) != aExpectedParent )
+                if( m_cursor.U32At( offset + 0x08 ) != aRootHandle
+                    || m_cursor.U32At( offset + 0x20 ) != aSiblingHandle
+                    || m_cursor.U32At( offset + 0x24 ) != aSiblingHandle )
                 {
                     continue;
                 }
@@ -2980,75 +3187,162 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
                     break;
 
                 std::optional<size_t> firstNode =
-                        relatedNodeOffset( attributeHandle, via.attributeHandle );
+                        siblingNodeOffset( attributeHandle, via.attributeHandle );
 
                 if( !firstNode )
                     break;
 
-                const uint32_t nextSiblingHandle = m_cursor.U32At( *firstNode + 0x20 );
-                size_t currentNode = *firstNode;
-                std::set<uint32_t> seenChain;
-                std::optional<VIA_ATTRIBUTE_REF> unresolvedValue;
-                bool resolvedAttribute = false;
+                // +0x20/+0x24 identify THIS first-level sibling.
+                // +0x00 is the NEXT sibling identity.
+                const uint32_t nextSiblingHandle =
+                        m_cursor.U32At( *firstNode + 0x00 );
 
-                for( size_t depth = 0; depth < PADS_ATTR_MAX_CHAIN; ++depth )
+                // PADS recursive local-attribute child walker v5.
+                //
+                // A local-attribute node with +0x10 != 0 is a container whose
+                // +0x0c names the first child-list identity.  Its children use
+                // the same intrusive-list convention as top-level siblings:
+                //
+                //   child +0x20/+0x24 : own list identity
+                //   child +0x00       : next child identity
+                //   child +0x08       : parent node's own list identity
+                //
+                // This matters for custom hierarchical definitions.  On the
+                // controlled board the TEST container has two terminal children;
+                // treating TEST itself as a value and following only one child
+                // loses one real attribute.
+                //
+                // Built-in definition classes are different: the generic name
+                // resolver can already identify the complete semantic name on an
+                // intermediate node (CAM.Solder mask.Adjust).  When that happens
+                // publish that node and stop descending that branch.
+                std::set<size_t> seenTreeNodes;
+                std::set<uint32_t> seenValuePointers;
+
+                // PADS custom first-child inherited value pointer v6.
+                //
+                // Direct binary/ASCII comparison shows that an unresolved
+                // custom container serializes the value of its FIRST terminal
+                // child in the container's own +0x3c field.  The child's +0x3c
+                // may point at an empty/stale value record.
+                //
+                // Carry that pointer only to the first child.  Sibling children
+                // keep their own serialized pointer; their separate tail/boundary
+                // behaviour is handled independently.
+                std::function<void( size_t, size_t,
+                                    std::optional<uint32_t> )>
+                        visitAttributeNode;
+
+                visitAttributeNode =
+                        [&]( size_t aNodeOffset, size_t aDepth,
+                             std::optional<uint32_t> aInheritedValuePointer )
                 {
-                    const uint32_t currentHandle = m_cursor.U32At( currentNode + 0x00 );
+                    if( aDepth >= PADS_ATTR_MAX_CHAIN
+                        || !seenTreeNodes.insert( aNodeOffset ).second )
+                    {
+                        return;
+                    }
 
-                    if( !seenChain.insert( currentHandle ).second )
-                        break;
-
-                    const uint32_t valueClass = m_cursor.U32At( currentNode + 0x1c );
-                    const uint32_t valuePointer = m_cursor.U32At( currentNode + 0x3c );
-                    const std::string attributeName =
+                    const uint32_t valueClass =
+                            m_cursor.U32At( aNodeOffset + 0x1c );
+                    const uint32_t valuePointer =
+                            m_cursor.U32At( aNodeOffset + 0x3c );
+                    std::string attributeName =
                             resolvePadsViaAttributeName( valueClass );
 
-                    // A known semantic name always wins.  In particular, do not
-                    // let an earlier unresolved value-bearing node hide the later
-                    // CAM.Solder mask.Adjust node in a multi-attribute save.
+                    if( attributeName.empty() )
+                        attributeName = resolvePadsCustomAttributeName( aNodeOffset,
+                                                                        valueClass );
+
+                    // A resolved built-in class names the complete semantic
+                    // attribute even if the physical node has children.
                     if( !attributeName.empty() )
                     {
-                        VIA_ATTRIBUTE_REF attribute;
-                        attribute.valueClass = valueClass;
-                        attribute.valuePointer = valuePointer;
-                        attribute.name = attributeName;
-                        attribute.nameDepth = depth + 1;
-                        via.attributes.push_back( std::move( attribute ) );
-                        resolvedAttribute = true;
-                        break;
+                        if( valuePointer != 0
+                            && seenValuePointers.insert( valuePointer ).second )
+                        {
+                            VIA_ATTRIBUTE_REF attribute;
+                            attribute.valueClass = valueClass;
+                            attribute.valuePointer = valuePointer;
+                            attribute.name = attributeName;
+                            attribute.nameDepth = aDepth + 1;
+                            attribute.graphNodeOffset = aNodeOffset;
+                            via.attributes.push_back( std::move( attribute ) );
+                        }
+
+                        return;
                     }
 
-                    // Preserve one unresolved value-bearing node only as a
-                    // fallback for custom attribute types such as TEST.FreeText.
-                    // Continue walking the chain in case a known name resolves
-                    // later (the CAM branch does exactly that).
-                    if( valuePointer != 0 && !unresolvedValue )
+                    const uint32_t childCount =
+                            m_cursor.U32At( aNodeOffset + 0x10 );
+                    const uint32_t firstChildIdentity =
+                            m_cursor.U32At( aNodeOffset + 0x0c );
+                    const uint32_t parentIdentity =
+                            m_cursor.U32At( aNodeOffset + 0x20 );
+
+                    if( childCount != 0 && childCount <= 1024
+                        && firstChildIdentity != 0
+                        && parentIdentity != 0 )
+                    {
+                        uint32_t childIdentity = firstChildIdentity;
+                        std::set<uint32_t> seenChildren;
+
+                        for( uint32_t childOrdinal = 0;
+                             childOrdinal < childCount;
+                             ++childOrdinal )
+                        {
+                            if( !seenChildren.insert( childIdentity ).second )
+                                break;
+
+                            std::optional<size_t> childNode =
+                                    siblingNodeOffset( childIdentity,
+                                                       parentIdentity );
+
+                            if( !childNode )
+                                break;
+
+                            const uint32_t nextChildIdentity =
+                                    m_cursor.U32At( *childNode + 0x00 );
+
+                            // Only the first child inherits the unresolved
+                            // container value pointer.
+                            std::optional<uint32_t> inheritedPointer;
+
+                            if( childOrdinal == 0 && attributeName.empty()
+                                && valuePointer != 0 )
+                            {
+                                inheritedPointer = valuePointer;
+                            }
+
+                            visitAttributeNode( *childNode, aDepth + 1,
+                                                inheritedPointer );
+                            childIdentity = nextChildIdentity;
+                        }
+
+                        return;
+                    }
+
+                    // Unresolved terminal nodes are the custom attribute leaves.
+                    // Their names and, for some types, corrected value pointers
+                    // are resolved in the later custom-definition/value passes.
+                    const uint32_t effectiveValuePointer =
+                            aInheritedValuePointer.value_or( valuePointer );
+
+                    if( valueClass != 0 && effectiveValuePointer != 0
+                        && seenValuePointers.insert( effectiveValuePointer ).second )
                     {
                         VIA_ATTRIBUTE_REF attribute;
                         attribute.valueClass = valueClass;
-                        attribute.valuePointer = valuePointer;
-                        attribute.nameDepth = depth + 1;
-                        unresolvedValue = std::move( attribute );
+                        attribute.valuePointer = effectiveValuePointer;
+                        attribute.nameDepth = aDepth + 1;
+                        attribute.graphNodeOffset = aNodeOffset;
+                        attribute.inheritedValuePointer =
+                                aInheritedValuePointer.has_value();
+                        via.attributes.push_back( std::move( attribute ) );
                     }
+                };
 
-                    const uint32_t nextHandle = m_cursor.U32At( currentNode + 0x0c );
-
-                    if( nextHandle == 0 )
-                        break;
-
-                    const uint32_t expectedParent = m_cursor.U32At( currentNode + 0x20 );
-                    std::optional<size_t> nextNode =
-                            relatedNodeOffset( nextHandle, expectedParent );
-
-                    if( !nextNode )
-                        break;
-
-                    currentNode = *nextNode;
-                }
-
-                if( !resolvedAttribute && unresolvedValue )
-                    via.attributes.push_back( std::move( *unresolvedValue ) );
-
+                visitAttributeNode( *firstNode, 0, std::nullopt );
                 attributeHandle = nextSiblingHandle;
             }
         }
@@ -3065,6 +3359,8 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
     constexpr size_t PADS_ATTR_VALUE_SEPARATOR_BYTES = 12;
     constexpr size_t PADS_ATTR_VALUE_BYTES = 24;
     constexpr uint32_t PADS_ATTR_VALUE_ACTIVE = 0x80000000;
+    constexpr uint32_t PADS_ATTR_VALUE_BOOLEAN = 0x65;
+    constexpr uint32_t PADS_ATTR_VALUE_INTEGER = 0x66;
     constexpr uint32_t PADS_ATTR_VALUE_QUANTITY = 0x68;
     auto isQuantityRecord = [&]( size_t aOffset ) -> bool
     {
@@ -3241,6 +3537,234 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
             valueRelocation = *bestCandidate;
     }
 
+    // PADS custom single/root-first chain fix v1.
+    //
+    // Some custom attribute instances do not carry their own local
+    // identity->name record. Reuse a name from another instance only when
+    // this same parsed file establishes one unique custom valueClass->name
+    // mapping. Built-in classes are excluded by the built-in resolver.
+    std::map<uint32_t, std::string> uniqueCustomNameByClass;
+    std::set<uint32_t> ambiguousCustomNameClasses;
+
+    for( const VIA_LOCATION& via : viaLocations )
+    {
+        for( const VIA_ATTRIBUTE_REF& attribute : via.attributes )
+        {
+            if( attribute.valueClass == 0 || attribute.name.empty()
+                || !resolvePadsViaAttributeName( attribute.valueClass ).empty() )
+            {
+                continue;
+            }
+
+            auto [it, inserted] =
+                    uniqueCustomNameByClass.emplace( attribute.valueClass,
+                                                     attribute.name );
+
+            if( !inserted && it->second != attribute.name )
+                ambiguousCustomNameClasses.insert( attribute.valueClass );
+        }
+    }
+
+    for( uint32_t valueClass : ambiguousCustomNameClasses )
+        uniqueCustomNameByClass.erase( valueClass );
+
+    for( VIA_LOCATION& via : viaLocations )
+    {
+        for( VIA_ATTRIBUTE_REF& attribute : via.attributes )
+        {
+            if( !attribute.name.empty() || attribute.valueClass == 0 )
+                continue;
+
+            auto it = uniqueCustomNameByClass.find( attribute.valueClass );
+
+            if( it != uniqueCustomNameByClass.end() )
+                attribute.name = it->second;
+        }
+    }
+
+    // PADS custom terminal value-pointer lag fix v2.
+    //
+    // Direct navigation of the synchronized binary/ASCII pair establishes
+    // one physical serialization rule for active custom VIA terminal leaves:
+    //
+    //   - a hierarchical FIRST child stores its value in the parent container
+    //     +0x3c field (already handled by v6 and marked inheritedValuePointer);
+    //
+    //   - every other custom terminal leaf stores in its own +0x3c field the
+    //     value that belongs to the NEXT physical custom terminal leaf.
+    //
+    // Therefore a non-inherited custom leaf owns the +0x3c pointer of the
+    // immediately preceding physical active custom terminal leaf.
+    //
+    // No graph rescans are needed here: graphNodeOffset was captured while
+    // walking the graph, so sorting the active custom VIA leaves is O(n log n)
+    // in the number of VIA attributes, not in the binary size.
+    if( valueRelocation )
+    {
+        constexpr uint32_t PADS_ATTR_VALUE_LIST = 0x6a;
+        constexpr uint32_t PADS_ATTR_VALUE_FREETEXT = 0x6c;
+
+        auto customValueType = [&]( uint32_t aPointer ) -> std::optional<uint32_t>
+        {
+            if( aPointer < *valueRelocation )
+                return {};
+
+            const size_t valueOffset =
+                    static_cast<size_t>( aPointer - *valueRelocation );
+
+            if( valueOffset + PADS_ATTR_VALUE_BYTES > m_data.size()
+                || m_cursor.U32At( valueOffset + 0x04 ) != PADS_ATTR_VALUE_ACTIVE
+                || m_cursor.U32At( valueOffset + 0x08 ) != 0 )
+            {
+                return {};
+            }
+
+            const uint32_t type = m_cursor.U32At( valueOffset + 0x0c );
+
+            if( type != PADS_ATTR_VALUE_BOOLEAN
+                && type != PADS_ATTR_VALUE_INTEGER
+                && type != PADS_ATTR_VALUE_QUANTITY
+                && type != PADS_ATTR_VALUE_LIST
+                && type != PADS_ATTR_VALUE_FREETEXT )
+            {
+                return {};
+            }
+
+            return type;
+        };
+
+        std::map<size_t, VIA_ATTRIBUTE_REF*> activeCustomLeaves;
+
+        for( VIA_LOCATION& via : viaLocations )
+        {
+            for( VIA_ATTRIBUTE_REF& attribute : via.attributes )
+            {
+                // Custom names are now resolved before this pass, so
+                // attribute.name.empty() no longer distinguishes custom from
+                // built-in attributes.  Ask the built-in resolver directly.
+                if( attribute.valueClass == 0
+                    || attribute.graphNodeOffset == 0
+                    || !resolvePadsViaAttributeName( attribute.valueClass ).empty() )
+                {
+                    continue;
+                }
+
+                activeCustomLeaves.emplace( attribute.graphNodeOffset,
+                                            &attribute );
+            }
+        }
+
+        uint32_t previousSerializedPointer = 0;
+
+        for( const auto& [nodeOffset, attribute] : activeCustomLeaves )
+        {
+            const uint32_t serializedPointer =
+                    m_cursor.U32At( nodeOffset + 0x3c );
+
+            // v6 already supplied the correct parent-container pointer for
+            // hierarchical first children.  They still participate in the
+            // physical lag chain via their own serialized +0x3c pointer.
+            if( !attribute->inheritedValuePointer
+                && previousSerializedPointer != 0
+                && customValueType( previousSerializedPointer ) )
+            {
+                attribute->valuePointer = previousSerializedPointer;
+            }
+
+            previousSerializedPointer = serializedPointer;
+        }
+
+
+        // When the FIRST top-level attribute of a root is itself a custom
+        // terminal leaf, the lag chain starts in the root container:
+        //
+        //   root +0x3c    -> value of first custom leaf
+        //   leaf[0]+0x3c  -> value of second custom leaf
+        //   leaf[1]+0x3c  -> value of third custom leaf
+        //
+        // Mixed roots whose first top-level attribute is built-in (CAM) are
+        // deliberately left to the existing lag-v2 logic above.
+        for( VIA_LOCATION& via : viaLocations )
+        {
+            if( via.attributeHandle == 0 )
+                continue;
+
+            std::optional<size_t> rootRecord;
+
+            for( size_t off = 0;
+                 off + PADS_ATTR_NODE_BYTES <= attributeGraphEnd;
+                 ++off )
+            {
+                if( m_cursor.U32At( off + 0x00 ) != via.attributeHandle
+                    || m_cursor.U32At( off + 0x04 ) != via.attributeHandle
+                    || m_cursor.U32At( off + 0x08 ) != 0
+                    || m_cursor.U32At( off + 0x14 ) != via.attributeHandle
+                    || m_cursor.U32At( off + 0x18 ) != via.attributeHandle
+                    || m_cursor.U32At( off + 0x20 ) != via.attributeHandle
+                    || m_cursor.U32At( off + 0x24 ) != via.attributeHandle )
+                {
+                    continue;
+                }
+
+                if( rootRecord )
+                {
+                    rootRecord.reset();
+                    break;
+                }
+
+                rootRecord = off;
+            }
+
+            if( !rootRecord )
+                continue;
+
+            const uint32_t firstIdentity =
+                    m_cursor.U32At( *rootRecord + 0x0c );
+            uint32_t previousPointer =
+                    m_cursor.U32At( *rootRecord + 0x3c );
+
+            std::vector<VIA_ATTRIBUTE_REF*> rootCustomLeaves;
+
+            for( VIA_ATTRIBUTE_REF& attribute : via.attributes )
+            {
+                if( attribute.valueClass == 0
+                    || attribute.graphNodeOffset == 0
+                    || !resolvePadsViaAttributeName( attribute.valueClass ).empty() )
+                {
+                    continue;
+                }
+
+                rootCustomLeaves.push_back( &attribute );
+            }
+
+            std::sort( rootCustomLeaves.begin(), rootCustomLeaves.end(),
+                       []( const VIA_ATTRIBUTE_REF* a,
+                           const VIA_ATTRIBUTE_REF* b )
+                       {
+                           return a->graphNodeOffset < b->graphNodeOffset;
+                       } );
+
+            if( rootCustomLeaves.empty() )
+                continue;
+
+            const uint32_t firstNodeIdentity =
+                    m_cursor.U32At( rootCustomLeaves.front()->graphNodeOffset + 0x20 );
+
+            if( firstIdentity != firstNodeIdentity )
+                continue;
+
+            for( VIA_ATTRIBUTE_REF* attribute : rootCustomLeaves )
+            {
+                if( previousPointer == 0 || !customValueType( previousPointer ) )
+                    break;
+
+                attribute->valuePointer = previousPointer;
+                previousPointer =
+                        m_cursor.U32At( attribute->graphNodeOffset + 0x3c );
+            }
+        }
+    }
+
     // Keep the validated v3 QUANTITY path isolated.  FREETEXT is
     // decoded afterwards and cannot influence relocation discovery or CAM state.
     if( valueRelocation )
@@ -3249,11 +3773,14 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
         {
             for( VIA_ATTRIBUTE_REF& attribute : via.attributes )
             {
-                if( attribute.name != "CAM.Solder mask.Adjust"
-                    || attribute.valuePointer < *valueRelocation )
-                {
+                // PADS generic QUANTITY decode v1.
+                //
+                // The value record itself carries the semantic type tag 0x68,
+                // so QUANTITY decoding must not depend on one built-in
+                // attribute name such as CAM.Solder mask.Adjust. Custom
+                // attributes use the same value-record format.
+                if( attribute.valuePointer < *valueRelocation )
                     continue;
-                }
 
                 const size_t valueOffset =
                         static_cast<size_t>( attribute.valuePointer - *valueRelocation );
@@ -3509,6 +4036,770 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
         }
     }
 
+    // PADS LIST structural collection decode v2.
+    //
+    // This replaces the old arithmetic +0x60 assumption with the actual SDB
+    // collection model independently recovered by pads-walk v0.6 and verified
+    // directly on ohdspIO_a21_pisello_no(4).pcb.
+    //
+    // AttributeTypeList A (stride 0x24):
+    //   +0x14 : custom valueClass
+    //   +0x18 : first AttributeTextItem handle
+    //   +0x1c : item count
+    //
+    // AttributeTextItem A (stride 0x30):
+    //   +0x14 : legacy Strings handle
+    //   +0x18 : next item handle
+    //   +0x1c : previous item handle
+    //   +0x20 : owning AttributeTypeList A handle
+    //
+    // The TextItem list is circular. The instance terminal +0x28 field is
+    // the selected TextItem handle. Therefore the selected zero-based index
+    // and label are both recoverable without assuming physical contiguity.
+    //
+    // Controlled current-board collection:
+    //   "4" -> "5 e sapazio" -> "Due" -> "Uno" -> "tre" -> "4"
+    // and selected handle 0x0D12EB00 resolves to index 2 / "Due".
+    //
+    // This also closes the old option-0 special case: "4" is an ordinary
+    // TextItem once the real circular collection is followed.
+    if( valueRelocation )
+    {
+        constexpr uint32_t PADS_ATTR_VALUE_LIST = 0x6a;
+        constexpr size_t PADS_LIST_A_BYTES = 0x24;
+        constexpr size_t PADS_TEXTITEM_A_BYTES = 0x30;
+        constexpr uint32_t PADS_TEXTITEM_TAG = 0x6b;
+
+        struct PADS_A_PAGE
+        {
+            uint32_t virtualBase = 0;
+            size_t   physicalStart = 0;
+            size_t   bytes = 0;
+        };
+
+        auto findControllerTitle =
+                [&]( const std::string& aName ) -> std::optional<size_t>
+        {
+            if( aName.empty() || aName.size() > 255 )
+                return {};
+
+            for( size_t offset = 1;
+                 offset + aName.size() <= m_data.size();
+                 ++offset )
+            {
+                if( m_cursor.U8At( offset - 1 ) != aName.size() )
+                    continue;
+
+                bool match = true;
+
+                for( size_t i = 0; i < aName.size(); ++i )
+                {
+                    if( m_cursor.U8At( offset + i )
+                        != static_cast<uint8_t>( aName[i] ) )
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+
+                if( match )
+                    return offset - 1;
+            }
+
+            return {};
+        };
+
+        auto parseAPages =
+                [&]( const std::string& aName,
+                     uint32_t aExpectedTag,
+                     size_t aStride ) -> std::vector<PADS_A_PAGE>
+        {
+            std::vector<PADS_A_PAGE> pages;
+            const std::optional<size_t> title = findControllerTitle( aName );
+
+            if( !title )
+                return pages;
+
+            const size_t header = *title + 1 + aName.size();
+
+            if( header + 48 > m_data.size() )
+                return {};
+
+            const uint32_t pageCount = m_cursor.U32At( header + 0x00 );
+            const uint32_t tag = m_cursor.U32At( header + 0x20 );
+            const uint32_t firstBytes = m_cursor.U32At( header + 0x24 );
+            const uint32_t firstBase = m_cursor.U32At( header + 0x28 );
+
+            if( pageCount == 0 || pageCount > 1024
+                || tag != aExpectedTag
+                || firstBytes == 0
+                || firstBytes % aStride != 0 )
+            {
+                return {};
+            }
+
+            size_t physical = header + 48;
+
+            if( physical + firstBytes > m_data.size() )
+                return {};
+
+            pages.push_back( { firstBase, physical, firstBytes } );
+            physical += firstBytes;
+
+            for( uint32_t page = 1; page < pageCount; ++page )
+            {
+                if( physical + 16 > m_data.size() )
+                    return {};
+
+                const uint32_t pageTag = m_cursor.U32At( physical + 0x00 );
+                const uint32_t pageBytes = m_cursor.U32At( physical + 0x04 );
+                const uint32_t pageBase = m_cursor.U32At( physical + 0x08 );
+
+                if( pageTag != aExpectedTag
+                    || pageBytes == 0
+                    || pageBytes % aStride != 0
+                    || physical + 16 + pageBytes > m_data.size() )
+                {
+                    return {};
+                }
+
+                physical += 16;
+                pages.push_back( { pageBase, physical, pageBytes } );
+                physical += pageBytes;
+            }
+
+            return pages;
+        };
+
+        auto resolveAHandle =
+                [&]( const std::vector<PADS_A_PAGE>& aPages,
+                     uint32_t aHandle,
+                     size_t aRecordBytes ) -> std::optional<size_t>
+        {
+            for( const PADS_A_PAGE& page : aPages )
+            {
+                if( aHandle < page.virtualBase + 0x10 )
+                    continue;
+
+                const uint64_t relative =
+                        static_cast<uint64_t>( aHandle )
+                        - page.virtualBase - 0x10;
+
+                if( relative + aRecordBytes > page.bytes
+                    || relative % aRecordBytes != 0 )
+                {
+                    continue;
+                }
+
+                const size_t physical =
+                        page.physicalStart + static_cast<size_t>( relative );
+
+                if( physical + aRecordBytes <= m_data.size() )
+                    return physical;
+            }
+
+            return {};
+        };
+
+        auto resolveLegacyString =
+                [&]( uint32_t aStringHandle ) -> std::string
+        {
+            const std::string name = "Strings";
+            const std::optional<size_t> title = findControllerTitle( name );
+
+            if( !title )
+                return {};
+
+            const size_t descriptor = *title + 1 + name.size();
+
+            if( descriptor + 20 > m_data.size() )
+                return {};
+
+            const uint32_t version = m_cursor.U32At( descriptor + 0x00 );
+            const uint32_t count = m_cursor.U32At( descriptor + 0x04 );
+            const uint32_t sentinel = m_cursor.U32At( descriptor + 0x08 );
+            const uint32_t tableBytes = m_cursor.U32At( descriptor + 0x0c );
+            const uint32_t tableBase = m_cursor.U32At( descriptor + 0x10 );
+
+            if( version != 1
+                || sentinel != 0xffffffffU
+                || tableBytes != static_cast<uint64_t>( count ) * 8 )
+            {
+                return {};
+            }
+
+            if( aStringHandle < tableBase
+                || ( aStringHandle - tableBase ) % 8 != 0 )
+            {
+                return {};
+            }
+
+            const uint32_t index = ( aStringHandle - tableBase ) / 8;
+
+            if( index >= count )
+                return {};
+
+            const size_t table = descriptor + 0x14;
+            const size_t tableEnd = table + tableBytes;
+
+            if( tableEnd + 16 > m_data.size() )
+                return {};
+
+            const size_t entry = table + static_cast<size_t>( index ) * 8;
+            const uint32_t dataHandle = m_cursor.U32At( entry + 0x04 );
+            const uint32_t dataBase = m_cursor.U32At( tableEnd + 0x0c );
+
+            if( dataHandle < dataBase )
+                return {};
+
+            const size_t data =
+                    tableEnd + static_cast<size_t>( dataHandle - dataBase );
+
+            if( data + 4 > m_data.size() )
+                return {};
+
+            const uint16_t capacity = m_cursor.U16At( data + 0x00 );
+            const uint16_t used = m_cursor.U16At( data + 0x02 );
+
+            if( used == 0xffff || used > capacity
+                || data + 4 + capacity > m_data.size() )
+            {
+                return {};
+            }
+
+            std::string text;
+            text.reserve( used );
+
+            for( uint16_t i = 0; i < used; ++i )
+            {
+                const char c =
+                        static_cast<char>( m_cursor.U8At( data + 4 + i ) );
+
+                if( c == '\0' )
+                    break;
+
+                text.push_back( c );
+            }
+
+            return text;
+        };
+
+        const std::vector<PADS_A_PAGE> listPages =
+                parseAPages( "AttributeTypeList", 0x6a, PADS_LIST_A_BYTES );
+        const std::vector<PADS_A_PAGE> textPages =
+                parseAPages( "AttributeTextItem", PADS_TEXTITEM_TAG,
+                             PADS_TEXTITEM_A_BYTES );
+
+        if( !listPages.empty() && !textPages.empty() )
+        {
+            for( VIA_LOCATION& via : viaLocations )
+            {
+                for( VIA_ATTRIBUTE_REF& attribute : via.attributes )
+                {
+                    if( attribute.valueClass == 0
+                        || attribute.graphNodeOffset == 0
+                        || attribute.valuePointer < *valueRelocation )
+                    {
+                        continue;
+                    }
+
+                    const size_t valueOffset =
+                            static_cast<size_t>(
+                                    attribute.valuePointer - *valueRelocation );
+
+                    if( valueOffset + PADS_ATTR_VALUE_BYTES > m_data.size()
+                        || m_cursor.U32At( valueOffset + 0x04 )
+                                   != PADS_ATTR_VALUE_ACTIVE
+                        || m_cursor.U32At( valueOffset + 0x08 ) != 0
+                        || m_cursor.U32At( valueOffset + 0x0c )
+                                   != PADS_ATTR_VALUE_LIST )
+                    {
+                        continue;
+                    }
+
+                    const uint32_t selected =
+                            m_cursor.U32At(
+                                    attribute.graphNodeOffset + 0x28 );
+
+                    if( selected == 0 )
+                        continue;
+
+                    std::optional<uint32_t> listHandle;
+                    std::optional<size_t> listOffset;
+                    uint32_t first = 0;
+                    uint32_t count = 0;
+                    bool ambiguous = false;
+
+                    for( const PADS_A_PAGE& page : listPages )
+                    {
+                        for( size_t local = 0;
+                             local + PADS_LIST_A_BYTES <= page.bytes;
+                             local += PADS_LIST_A_BYTES )
+                        {
+                            const size_t off = page.physicalStart + local;
+
+                            if( m_cursor.U32At( off + 0x14 )
+                                != attribute.valueClass )
+                            {
+                                continue;
+                            }
+
+                            const uint32_t candidateFirst =
+                                    m_cursor.U32At( off + 0x18 );
+                            const uint32_t candidateCount =
+                                    m_cursor.U32At( off + 0x1c );
+
+                            if( candidateFirst == 0
+                                || candidateCount == 0
+                                || candidateCount > 4096 )
+                            {
+                                continue;
+                            }
+
+                            if( listOffset )
+                            {
+                                ambiguous = true;
+                                break;
+                            }
+
+                            listOffset = off;
+                            listHandle =
+                                    page.virtualBase + 0x10
+                                    + static_cast<uint32_t>( local );
+                            first = candidateFirst;
+                            count = candidateCount;
+                        }
+
+                        if( ambiguous )
+                            break;
+                    }
+
+                    if( ambiguous || !listOffset || !listHandle )
+                        continue;
+
+                    uint32_t current = first;
+                    std::set<uint32_t> seen;
+
+                    for( uint32_t index = 0; index < count; ++index )
+                    {
+                        if( !seen.insert( current ).second )
+                            break;
+
+                        const std::optional<size_t> item =
+                                resolveAHandle( textPages, current,
+                                                PADS_TEXTITEM_A_BYTES );
+
+                        if( !item )
+                            break;
+
+                        const uint32_t stringHandle =
+                                m_cursor.U32At( *item + 0x14 );
+                        const uint32_t next =
+                                m_cursor.U32At( *item + 0x18 );
+                        const uint32_t previous =
+                                m_cursor.U32At( *item + 0x1c );
+                        const uint32_t owner =
+                                m_cursor.U32At( *item + 0x20 );
+
+                        if( owner != *listHandle || next == 0 || previous == 0 )
+                            break;
+
+                        if( current == selected )
+                        {
+                            const std::string label =
+                                    resolveLegacyString( stringHandle );
+
+                            attribute.listIndex =
+                                    static_cast<int64_t>( index );
+
+                            if( !label.empty() )
+                                attribute.listValue = label;
+
+                            break;
+                        }
+
+                        current = next;
+                    }
+                }
+            }
+        }
+    }
+
+    // Decode additive scalar PADS VIA values v3.
+    //
+    // IMPORTANT: this block is intentionally downstream-only. It consumes
+    // valueRelocation after the validated QUANTITY and custom FREETEXT paths
+    // have completed. It does not participate in relocation discovery,
+    // attribute-name resolution, graph traversal, or CAM mask semantics.
+    //
+    // Controlled saves establish:
+    //   0x65 BOOLEAN : uint32 payload at +0x10, 0 = false, 1 = true
+    //   0x66 INTEGER : signed int32 payload at +0x10
+    if( valueRelocation )
+    {
+        for( VIA_LOCATION& via : viaLocations )
+        {
+            for( VIA_ATTRIBUTE_REF& attribute : via.attributes )
+            {
+                if( attribute.name == "CAM.Solder mask.Adjust"
+                    || attribute.valuePointer < *valueRelocation )
+                {
+                    continue;
+                }
+
+                const size_t valueOffset =
+                        static_cast<size_t>( attribute.valuePointer - *valueRelocation );
+
+                if( valueOffset + PADS_ATTR_VALUE_BYTES > m_data.size()
+                    || m_cursor.U32At( valueOffset + 0x04 ) != PADS_ATTR_VALUE_ACTIVE
+                    || m_cursor.U32At( valueOffset + 0x08 ) != 0 )
+                {
+                    continue;
+                }
+
+                const uint32_t valueType = m_cursor.U32At( valueOffset + 0x0c );
+
+                if( valueType == PADS_ATTR_VALUE_BOOLEAN )
+                {
+                    const uint32_t raw = m_cursor.U32At( valueOffset + 0x10 );
+
+                    if( raw <= 1 )
+                        attribute.booleanValue = raw != 0;
+                }
+                else if( valueType == PADS_ATTR_VALUE_INTEGER )
+                {
+                    const uint32_t raw = m_cursor.U32At( valueOffset + 0x10 );
+
+                    attribute.integerValue =
+                            static_cast<int64_t>( static_cast<int32_t>( raw ) );
+                }
+                else if( valueType == PADS_ATTR_VALUE_QUANTITY )
+                {
+                    // PADS downstream QUANTITY decode v1.
+                    //
+                    // Custom value-pointer lag/root-first corrections have
+                    // completed by this point. Decode the final 0x68 record
+                    // exactly like the validated built-in QUANTITY path.
+                    uint64_t bits = 0;
+
+                    for( size_t byte = 0; byte < sizeof( bits ); ++byte )
+                    {
+                        bits |= static_cast<uint64_t>(
+                                        m_cursor.U8At( valueOffset + 0x10 + byte ) )
+                                << ( byte * 8 );
+                    }
+
+                    double quantity = 0.0;
+                    std::memcpy( &quantity, &bits, sizeof( quantity ) );
+
+                    if( std::isfinite( quantity ) )
+                        attribute.quantityMeters = quantity;
+                }
+            }
+        }
+    }
+
+    // TEMP PADS VIA ATTRIBUTE NODE-LINK DIAGNOSTICS v3
+    // Reverse-engineering only. Does not modify parser state.
+    // Scan physical 0x44-byte graph records related to each test VIA root.
+    {
+        std::set<uint32_t> testHandles;
+
+        for( const VIA_LOCATION& via : viaLocations )
+        {
+            if( via.attributeHandle != 0
+                && ( via.netName == "MICRO_N2"
+                     || via.netName == "MICRO_N3"
+                     || via.netName == "OUT_1" ) )
+            {
+                testHandles.insert( via.attributeHandle );
+            }
+        }
+
+        for( uint32_t rootHandle : testHandles )
+        {
+            wxLogWarning( "PADS VIA ATTR NODE BEGIN root=0x%08X", rootHandle );
+
+            size_t related = 0;
+
+            for( size_t offset = 0;
+                 offset + PADS_ATTR_NODE_BYTES <= attributeGraphEnd;
+                 ++offset )
+            {
+                const uint32_t f00 = m_cursor.U32At( offset + 0x00 );
+                const uint32_t f04 = m_cursor.U32At( offset + 0x04 );
+                const uint32_t f08 = m_cursor.U32At( offset + 0x08 );
+                const uint32_t f0c = m_cursor.U32At( offset + 0x0c );
+                const uint32_t f10 = m_cursor.U32At( offset + 0x10 );
+                const uint32_t f14 = m_cursor.U32At( offset + 0x14 );
+                const uint32_t f18 = m_cursor.U32At( offset + 0x18 );
+                const uint32_t f1c = m_cursor.U32At( offset + 0x1c );
+                const uint32_t f20 = m_cursor.U32At( offset + 0x20 );
+                const uint32_t f24 = m_cursor.U32At( offset + 0x24 );
+                const uint32_t f28 = m_cursor.U32At( offset + 0x28 );
+                const uint32_t f2c = m_cursor.U32At( offset + 0x2c );
+                const uint32_t f30 = m_cursor.U32At( offset + 0x30 );
+                const uint32_t f34 = m_cursor.U32At( offset + 0x34 );
+                const uint32_t f38 = m_cursor.U32At( offset + 0x38 );
+                const uint32_t f3c = m_cursor.U32At( offset + 0x3c );
+                const uint32_t f40 = m_cursor.U32At( offset + 0x40 );
+
+                if( f00 != rootHandle && f04 != rootHandle
+                    && f08 != rootHandle && f0c != rootHandle
+                    && f10 != rootHandle && f14 != rootHandle
+                    && f18 != rootHandle && f1c != rootHandle
+                    && f20 != rootHandle && f24 != rootHandle
+                    && f28 != rootHandle && f2c != rootHandle
+                    && f30 != rootHandle && f34 != rootHandle
+                    && f38 != rootHandle && f3c != rootHandle
+                    && f40 != rootHandle )
+                {
+                    continue;
+                }
+
+                ++related;
+
+                wxLogWarning(
+                        "PADS VIA ATTR NODE RAW root=0x%08X off=0x%zX "
+                        "+00=%08X +04=%08X +08=%08X +0C=%08X "
+                        "+10=%08X +14=%08X +18=%08X +1C=%08X "
+                        "+20=%08X +24=%08X +28=%08X +2C=%08X "
+                        "+30=%08X +34=%08X +38=%08X +3C=%08X +40=%08X",
+                        rootHandle, offset,
+                        f00, f04, f08, f0c,
+                        f10, f14, f18, f1c,
+                        f20, f24, f28, f2c,
+                        f30, f34, f38, f3c, f40 );
+            }
+
+            wxLogWarning(
+                    "PADS VIA ATTR NODE END root=0x%08X related=%zu",
+                    rootHandle, related );
+        }
+
+        for( const VIA_LOCATION& via : viaLocations )
+        {
+            if( via.attributeHandle == 0
+                || ( via.netName != "MICRO_N2"
+                     && via.netName != "MICRO_N3"
+                     && via.netName != "OUT_1" ) )
+            {
+                continue;
+            }
+
+            for( size_t i = 0; i < via.attributes.size(); ++i )
+            {
+                const VIA_ATTRIBUTE_REF& attribute = via.attributes[i];
+
+                wxLogWarning(
+                        "PADS VIA ATTR NODE REF net=%s x=%d y=%d root=0x%08X "
+                        "idx=%zu class=0x%08X ptr=0x%08X name='%s' depth=%zu",
+                        via.netName, via.x, via.y, via.attributeHandle,
+                        i, attribute.valueClass, attribute.valuePointer,
+                        wxString::FromUTF8( attribute.name.c_str() ),
+                        attribute.nameDepth );
+            }
+        }
+    }
+
+    // TEMP PADS CUSTOM ATTRIBUTE TEXT STREAM DIAGNOSTICS v4
+    //
+    // Custom attribute names/values are serialized in a separate short-text
+    // stream rather than the built-in "Strings" controller. Dump every
+    // structurally valid record in physical order. Diagnostic only.
+    {
+        struct CUSTOM_TEXT_DIAG
+        {
+            size_t      offset = 0;
+            uint32_t    handle = 0;
+            uint16_t    serializedLength = 0;
+            size_t      payloadOffset = 0;
+            std::string text;
+        };
+
+        std::vector<CUSTOM_TEXT_DIAG> records;
+
+        for( size_t offset = 0; offset + 32 <= m_data.size(); ++offset )
+        {
+            const uint16_t serializedLength = m_cursor.U16At( offset + 0x00 );
+
+            if( serializedLength == 0 || serializedLength > 4096
+                || m_cursor.U16At( offset + 0x02 ) != 0xffff )
+            {
+                continue;
+            }
+
+            const uint32_t stringHandle = m_cursor.U32At( offset + 0x04 );
+
+            // Controlled PADS saves place this custom stream in 0x10xxxxxx.
+            if( ( stringHandle & 0xff000000U ) != 0x10000000U )
+                continue;
+
+            std::optional<size_t> payloadOffset;
+
+            for( size_t probe = offset + 8;
+                 probe + 4 + serializedLength <= m_data.size()
+                 && probe < offset + 24;
+                 ++probe )
+            {
+                if( m_cursor.U16At( probe ) == serializedLength
+                    && m_cursor.U16At( probe + 2 ) == serializedLength )
+                {
+                    payloadOffset = probe + 4;
+                    break;
+                }
+            }
+
+            if( !payloadOffset )
+                continue;
+
+            std::string text;
+            text.reserve( serializedLength );
+            bool printable = true;
+
+            for( uint16_t i = 0; i < serializedLength; ++i )
+            {
+                const uint8_t ch = m_cursor.U8At( *payloadOffset + i );
+
+                if( ch == 0 )
+                    break;
+
+                if( ch < 0x20 || ch > 0x7e )
+                {
+                    printable = false;
+                    break;
+                }
+
+                text.push_back( static_cast<char>( ch ) );
+            }
+
+            if( !printable || text.empty() )
+                continue;
+
+            records.push_back(
+                    { offset, stringHandle, serializedLength,
+                      *payloadOffset, std::move( text ) } );
+        }
+
+        std::sort(
+                records.begin(), records.end(),
+                []( const CUSTOM_TEXT_DIAG& aLeft,
+                    const CUSTOM_TEXT_DIAG& aRight )
+                {
+                    return aLeft.offset < aRight.offset;
+                } );
+
+        wxLogWarning( "PADS CUSTOM TEXT STREAM BEGIN count=%zu", records.size() );
+
+        for( size_t i = 0; i < records.size(); ++i )
+        {
+            const CUSTOM_TEXT_DIAG& record = records[i];
+
+            wxLogWarning(
+                    "PADS CUSTOM TEXT STREAM [%zu] off=0x%zX "
+                    "handle=0x%08X len=%u payload=0x%zX text='%s'",
+                    i,
+                    record.offset,
+                    record.handle,
+                    static_cast<unsigned>( record.serializedLength ),
+                    record.payloadOffset,
+                    wxString::FromUTF8( record.text.c_str() ) );
+        }
+
+        wxLogWarning( "PADS CUSTOM TEXT STREAM END count=%zu", records.size() );
+    }
+
+    // TEMP PADS VIA ATTRIBUTE DIAGNOSTICS v1
+    // Remove after controlled reverse-engineering.
+    for( const VIA_LOCATION& via : viaLocations )
+    {
+        const bool testVia =
+                ( via.netName == "MICRO_N2"
+                  || via.netName == "MICRO_N3"
+                  || via.netName == "OUT_1" );
+
+        if( !testVia )
+            continue;
+
+        wxLogWarning( "PADS VIA ATTR DIAG net=%s x=%d y=%d attrHandle=0x%08X count=%zu",
+                      via.netName, via.x, via.y, via.attributeHandle, via.attributes.size() );
+
+        for( size_t i = 0; i < via.attributes.size(); ++i )
+        {
+            const VIA_ATTRIBUTE_REF& attribute = via.attributes[i];
+
+            uint32_t valueType = 0xffffffffU;
+            size_t valueOffset = 0;
+            bool valueOffsetValid = false;
+
+            if( valueRelocation && attribute.valuePointer >= *valueRelocation )
+            {
+                valueOffset = static_cast<size_t>(
+                        attribute.valuePointer - *valueRelocation );
+
+                if( valueOffset + PADS_ATTR_VALUE_BYTES <= m_data.size()
+                    && m_cursor.U32At( valueOffset + 0x04 ) == PADS_ATTR_VALUE_ACTIVE
+                    && m_cursor.U32At( valueOffset + 0x08 ) == 0 )
+                {
+                    valueType = m_cursor.U32At( valueOffset + 0x0c );
+                    valueOffsetValid = true;
+                }
+            }
+
+            const wxString quantity =
+                    attribute.quantityMeters
+                            ? wxString::Format( "%.17g", *attribute.quantityMeters )
+                            : "<none>";
+
+            const wxString boolean =
+                    attribute.booleanValue
+                            ? ( *attribute.booleanValue ? "true" : "false" )
+                            : "<none>";
+
+            const wxString integer =
+                    attribute.integerValue
+                            ? wxString::Format( "%lld",
+                                               static_cast<long long>( *attribute.integerValue ) )
+                            : "<none>";
+
+            const wxString text =
+                    attribute.textValue
+                            ? wxString::FromUTF8( attribute.textValue->c_str() )
+                            : "<none>";
+
+            // PADS VIA ATTR DIAG list-index extension v1
+            const wxString list =
+                    attribute.listIndex
+                            ? wxString::Format( "%lld",
+                                               static_cast<long long>( *attribute.listIndex ) )
+                            : "<none>";
+
+            const wxString listText =
+                    attribute.listValue
+                            ? wxString::FromUTF8( attribute.listValue->c_str() )
+                            : "<none>";
+
+            wxLogWarning(
+                    "PADS VIA ATTR DIAG   [%zu] class=0x%08X ptr=0x%08X "
+                    "name='%s' depth=%zu type=%s0x%02X off=%zu "
+                    "quantity=%s bool=%s int=%s list=%s listText='%s' text='%s'",
+                    i,
+                    attribute.valueClass,
+                    attribute.valuePointer,
+                    wxString::FromUTF8( attribute.name.c_str() ),
+                    attribute.nameDepth,
+                    valueOffsetValid ? "" : "INVALID/",
+                    valueType,
+                    valueOffset,
+                    quantity,
+                    boolean,
+                    integer,
+                    list,
+                    listText,
+                    text );
+        }
+    }
+
     // Co-located vias are one physical via serialized once per junction that touches it, so the
     // survivor takes the strongest net evidence any of them carries.
     std::map<std::pair<int32_t, int32_t>, VIA_LOCATION> uniqueVias;
@@ -3602,6 +4893,26 @@ std::map<std::string, ROUTE> BINARY_PARSER::seedRoutesFromVias( const std::vecto
             {
                 attribute.type = PADS_ATTRIBUTE_TYPE::TEXT;
                 attribute.value = *binaryAttribute.textValue;
+            }
+            else if( binaryAttribute.booleanValue )
+            {
+                attribute.type = PADS_ATTRIBUTE_TYPE::BOOLEAN;
+                attribute.value = *binaryAttribute.booleanValue;
+            }
+            else if( binaryAttribute.integerValue )
+            {
+                attribute.type = PADS_ATTRIBUTE_TYPE::INTEGER;
+                attribute.value = *binaryAttribute.integerValue;
+            }
+            else if( binaryAttribute.listValue )
+            {
+                attribute.type = PADS_ATTRIBUTE_TYPE::LIST;
+                attribute.value = *binaryAttribute.listValue;
+            }
+            else if( binaryAttribute.listIndex )
+            {
+                attribute.type = PADS_ATTRIBUTE_TYPE::LIST;
+                attribute.value = *binaryAttribute.listIndex;
             }
             else
             {
