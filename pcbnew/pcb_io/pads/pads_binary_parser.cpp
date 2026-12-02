@@ -299,6 +299,8 @@ void BINARY_PARSER::Parse( const wxString& aFileName )
     KITIME( parseNetNames() );
     KITIME( parseNetClasses() );
     KITIME( parseDiffPairs() );
+    KITIME( parseRoutingRules() );
+    KITIME( parseRuleAssociations() );
 
     KITIME( linkPartsToDecals() );
 
@@ -649,7 +651,7 @@ void BINARY_PARSER::parsePadStacks()
         // reconstructs Top/Inner/Bottom/mask padstack rows exactly.
         bool       successorMetadata =
                 m_version == 0x2017 || endCursor || m_version == 0x2027;
-        bool       rawLayerSelector = successorMetadata;
+        bool       rawLayerSelector = ( successorMetadata ) || m_version == 0x2026;
 
         if( layerCount > 0
             && ( layerSection->count == 0 || layerCount > layerSection->count
@@ -690,6 +692,17 @@ void BINARY_PARSER::parsePadStacks()
                 }
                 uint32_t geometryBase = layerTableStart + geometryIndex * layerRecordSize;
                 uint32_t metadataBase = layerTableStart + metadataIndex * layerRecordSize;
+
+                // v0x2026 physical section-5 rows start four bytes into the logical
+                // row. selector/shape therefore live in the preceding DWORD.
+                // pads-walk v0.12 validates this layout on the 0x2026 corpus.
+                if( m_version == 0x2026 )
+                {
+                    if( geometryBase < 4 )
+                        THROW_IO_ERROR( "Invalid PADS v0x2026 pad-layer metadata position" );
+
+                    metadataBase = geometryBase - 4;
+                }
 
                 SDB_RECORD geometryRec = m_sdb.RecordAt( geometryBase );
                 SDB_RECORD metadataRec = m_sdb.RecordAt( metadataBase );
@@ -2587,6 +2600,356 @@ std::map<uint32_t, size_t> BINARY_PARSER::parseRouteJunctionNets() const
 }
 
 
+
+void BINARY_PARSER::parseRoutingRules()
+{
+    m_routingRules.clear();
+
+    // The field semantics below are currently proved on the controlled 0x2026
+    // PCB/ASCII corpus. Other SDB versions have different physical strides,
+    // so keep them untouched until independently validated.
+    if( m_version != 0x2026 )
+        return;
+
+    const SDB_SECTION* section = getSection( SECTION::RoutingRules );
+
+    if( !section || section->physicalCount == 0 )
+        return;
+
+    constexpr uint32_t ROUTING_RULE_STRIDE = 40;
+    constexpr uint32_t VIA_SHARE_MASK = 0x00000004;
+    constexpr uint32_t TRACE_SHARE_MASK = 0x00001008;
+    constexpr uint32_t SHOVE_MASK = 0x00000800;
+    constexpr uint32_t RIPUP_MASK = 0x00002000;
+    constexpr uint32_t AUTO_ROUTE_MASK = 0x00004000;
+    constexpr uint32_t SHOVE_PROTECTED_MASK = 0x00010000;
+    constexpr uint32_t ASSIGNED_OPTION_MASK = 0x0001780C;
+
+    if( section->physicalBytes
+        != static_cast<uint64_t>( section->physicalCount ) * ROUTING_RULE_STRIDE )
+    {
+        THROW_IO_ERROR( "Invalid PADS routing-rule controller framing" );
+    }
+
+    m_routingRules.reserve( section->physicalLiveCount );
+
+    for( uint32_t index = 0; index < section->physicalCount; ++index )
+    {
+        const size_t off =
+                static_cast<size_t>( section->physicalOffset )
+                + static_cast<size_t>( index ) * ROUTING_RULE_STRIDE;
+
+        if( !m_cursor.InBounds( off, ROUTING_RULE_STRIDE ) )
+            THROW_IO_ERROR( "Invalid PADS routing-rule slot extent" );
+
+        SDB_RECORD record = m_sdb.RecordAt( static_cast<uint32_t>( off ) );
+
+        const uint32_t slotState = record.U32( 0 );
+        const uint32_t savedHandle04 = record.U32( 4 );
+
+        // Same live-slot predicate used by PADS_SDB::parsePhysicalFraming().
+        if( slotState >= 0x80000000 || savedHandle04 == 0 )
+            continue;
+
+        BIN_ROUTING_RULE_DEF rule;
+        rule.physicalOffset = off;
+        rule.savedHandle04 = savedHandle04;
+        rule.savedHandle08 = record.U32( 8 );
+        rule.lengthMinimizationType = record.I32( 0x0C );
+        rule.routePriority = record.I32( 0x10 );
+        rule.optionFlags = record.U32( 0x14 );
+        rule.validLayerMask = record.U32( 0x18 );
+        rule.maxNumberOfVias = record.I32( 0x20 );
+
+        rule.viaShare = ( rule.optionFlags & VIA_SHARE_MASK ) == 0;
+        rule.shove = ( rule.optionFlags & SHOVE_MASK ) == 0;
+        rule.ripup = ( rule.optionFlags & RIPUP_MASK ) == 0;
+        rule.autoRoute = ( rule.optionFlags & AUTO_ROUTE_MASK ) == 0;
+        rule.shoveProtected = ( rule.optionFlags & SHOVE_PROTECTED_MASK ) == 0;
+
+        rule.traceShareRaw = rule.optionFlags & TRACE_SHARE_MASK;
+
+        if( rule.traceShareRaw == 0 )
+            rule.traceShare = true;
+        else if( rule.traceShareRaw == TRACE_SHARE_MASK )
+            rule.traceShare = false;
+        else
+            rule.traceShare.reset();
+
+        rule.unmappedFlags = rule.optionFlags & ~ASSIGNED_OPTION_MASK;
+
+
+        m_routingRules.push_back( std::move( rule ) );
+    }
+
+    if( m_routingRules.size() != section->physicalLiveCount )
+        THROW_IO_ERROR( "PADS routing-rule live-slot count mismatch" );
+}
+
+
+
+void BINARY_PARSER::parseRuleAssociations()
+{
+    m_ruleAssociations.clear();
+
+    if( m_version != 0x2026 )
+        return;
+
+    constexpr uint32_t ASSOCIATION_SIZE = 28;
+    constexpr uint32_t ROUTING_RULE_KIND = 46;
+    constexpr uint32_t ROUTING_RULE_STRIDE = 40;
+    constexpr uint32_t ROUTING_HANDLE_BIAS = 8;
+    constexpr uint32_t NET_SCOPE = 0x17;
+    constexpr uint32_t CONNECTION_SCOPE = 0x18;
+    constexpr uint32_t DEFAULT_SCOPE = 0x03;
+    constexpr uint32_t NET_CLASS_SCOPE = 0x42;
+    constexpr uint32_t PAGE_DESCRIPTOR_SIZE = 12;
+
+    const SDB_SECTION* associations = getSection( SECTION::RuleAssociations );
+
+    if( !associations || associations->count == 0 )
+        return;
+
+    if( associations->physicalBytes
+        != static_cast<uint64_t>( associations->count ) * ASSOCIATION_SIZE )
+    {
+        THROW_IO_ERROR( "Invalid PADS rule-association controller framing" );
+    }
+
+    const SDB_SECTION* pageDirectory = getSection( 26 );
+    const int pageTags[] = { 65, 66, 45, 46, 47, 48, 41, 42, 74 };
+
+    uint64_t totalPageDescriptors = 0;
+
+    for( int tag : pageTags )
+    {
+        if( const SDB_SECTION* section = getSection( tag ) )
+            totalPageDescriptors += section->totalBytes;
+    }
+
+    if( !pageDirectory
+        || pageDirectory->physicalBytes
+                   != static_cast<uint64_t>( pageDirectory->count ) * PAGE_DESCRIPTOR_SIZE
+        || totalPageDescriptors > pageDirectory->count )
+    {
+        THROW_IO_ERROR( "Invalid PADS rule page-descriptor directory" );
+    }
+
+    size_t descriptor =
+            static_cast<size_t>( pageDirectory->physicalOffset )
+            + static_cast<size_t>( pageDirectory->count - totalPageDescriptors )
+                      * PAGE_DESCRIPTOR_SIZE;
+
+    for( int tag : { 65, 66, 45 } )
+    {
+        if( const SDB_SECTION* section = getSection( tag ) )
+            descriptor += static_cast<size_t>( section->totalBytes ) * PAGE_DESCRIPTOR_SIZE;
+    }
+
+    const SDB_SECTION* routing = getSection( SECTION::RoutingRules );
+
+    if( !routing )
+        THROW_IO_ERROR( "Missing PADS routing-rule controller" );
+
+    struct ROUTING_PAGE
+    {
+        uint32_t allocationBegin = 0;
+        uint32_t allocationEnd = 0;
+        uint32_t numRecords = 0;
+        size_t   firstPhysicalIndex = 0;
+    };
+
+    std::vector<ROUTING_PAGE> routingPages;
+    size_t firstPhysicalIndex = 0;
+
+    for( uint32_t page = 0; page < routing->totalBytes; ++page )
+    {
+        if( !m_cursor.InBounds( descriptor, PAGE_DESCRIPTOR_SIZE ) )
+            THROW_IO_ERROR( "Invalid PADS routing-rule page descriptor" );
+
+        ROUTING_PAGE p;
+        p.allocationBegin = m_cursor.U32At( descriptor + 0 );
+        p.allocationEnd = m_cursor.U32At( descriptor + 4 );
+        p.numRecords = m_cursor.U32At( descriptor + 8 );
+        p.firstPhysicalIndex = firstPhysicalIndex;
+
+        if( p.allocationEnd < p.allocationBegin
+            || static_cast<uint64_t>( p.numRecords ) * ROUTING_RULE_STRIDE
+                       > static_cast<uint64_t>( p.allocationEnd - p.allocationBegin ) )
+        {
+            THROW_IO_ERROR( "Invalid PADS routing-rule page range" );
+        }
+
+        routingPages.push_back( p );
+        firstPhysicalIndex += p.numRecords;
+        descriptor += PAGE_DESCRIPTOR_SIZE;
+    }
+
+    if( firstPhysicalIndex != routing->physicalCount )
+        THROW_IO_ERROR( "PADS routing-rule descriptor count mismatch" );
+
+    auto resolveRoutingRule =
+            [&]( uint32_t aHandle ) -> std::optional<size_t>
+    {
+        for( const ROUTING_PAGE& page : routingPages )
+        {
+            if( aHandle < page.allocationBegin + ROUTING_HANDLE_BIAS )
+                continue;
+
+            const uint64_t delta =
+                    static_cast<uint64_t>( aHandle )
+                    - page.allocationBegin - ROUTING_HANDLE_BIAS;
+
+            if( delta % ROUTING_RULE_STRIDE != 0 )
+                continue;
+
+            const size_t slot = static_cast<size_t>( delta / ROUTING_RULE_STRIDE );
+
+            if( slot >= page.numRecords )
+                continue;
+
+            const size_t physicalIndex = page.firstPhysicalIndex + slot;
+            const size_t physicalOffset =
+                    static_cast<size_t>( routing->physicalOffset )
+                    + physicalIndex * ROUTING_RULE_STRIDE;
+
+            // m_routingRules contains live slots only, so a physical slot
+            // ordinal is not necessarily a vector index when the allocator
+            // contains free entries. Resolve by the stored physical offset.
+            for( size_t liveIndex = 0; liveIndex < m_routingRules.size(); ++liveIndex )
+            {
+                if( m_routingRules[liveIndex].physicalOffset == physicalOffset )
+                    return liveIndex;
+            }
+
+            return {};
+        }
+
+        return {};
+    };
+
+    auto scopeLabel =
+            [&]( uint32_t aType, uint32_t aReference ) -> std::string
+    {
+        if( aType == DEFAULT_SCOPE && aReference == 0x03000000 )
+            return "DEFAULT";
+
+        if( aType == NET_SCOPE && aReference >= 0x17000000 )
+        {
+            const uint32_t ordinal = aReference - 0x17000000;
+            auto it = m_sec23RecordToNet.find( ordinal );
+
+            if( it != m_sec23RecordToNet.end() && it->second < m_nets.size() )
+                return "NET " + m_nets[it->second].name;
+
+            return "NET[" + std::to_string( ordinal ) + "]";
+        }
+
+        if( aType == CONNECTION_SCOPE && aReference >= 0x18000000 )
+        {
+            const uint32_t ordinal = aReference - 0x18000000;
+            return "CONNECTION[" + std::to_string( ordinal ) + "]";
+        }
+
+        if( aType == NET_CLASS_SCOPE )
+        {
+            char buffer[32];
+            std::snprintf( buffer, sizeof( buffer ), "NETCLASS[0x%08X]", aReference );
+            return buffer;
+        }
+
+        char buffer[64];
+        std::snprintf( buffer, sizeof( buffer ), "type=0x%X ref=0x%08X",
+                       aType, aReference );
+        return buffer;
+    };
+
+    const SDB_SECTION* clearanceValues = getSection( 41 );
+    constexpr uint32_t CLEARANCE_RULE_KIND = 41;
+    constexpr uint32_t CLEARANCE_VALUE_STRIDE = 188;
+    uint32_t firstClearanceHandle = UINT32_MAX;
+
+    for( uint32_t index = 0; index < associations->count; ++index )
+    {
+        SDB_RECORD rec = m_sdb.RecordAt(
+                associations->physicalOffset
+                + static_cast<size_t>( index ) * ASSOCIATION_SIZE );
+
+        if( rec.U32( 0 ) == CLEARANCE_RULE_KIND )
+            firstClearanceHandle = std::min( firstClearanceHandle, rec.U32( 4 ) );
+    }
+
+    m_ruleAssociations.reserve( associations->count );
+
+    for( uint32_t index = 0; index < associations->count; ++index )
+    {
+        const size_t off =
+                static_cast<size_t>( associations->physicalOffset )
+                + static_cast<size_t>( index ) * ASSOCIATION_SIZE;
+
+        if( !m_cursor.InBounds( off, ASSOCIATION_SIZE ) )
+            THROW_IO_ERROR( "Invalid PADS rule-association extent" );
+
+        SDB_RECORD rec = m_sdb.RecordAt( static_cast<uint32_t>( off ) );
+
+        BIN_RULE_ASSOCIATION association;
+        association.physicalOffset = off;
+        association.ruleKind = rec.U32( 0x00 );
+        association.ruleHandle = rec.U32( 0x04 );
+        association.forType = rec.U32( 0x08 );
+        association.forReference = rec.U32( 0x0C );
+        association.againstType = rec.U32( 0x10 );
+        association.againstReference = rec.U32( 0x14 );
+        association.layer = rec.U32( 0x18 );
+        association.forLabel =
+                scopeLabel( association.forType, association.forReference );
+        association.againstLabel =
+                scopeLabel( association.againstType, association.againstReference );
+
+        if( association.forType == NET_SCOPE
+            && association.forReference >= 0x17000000 )
+        {
+            const uint32_t ordinal = association.forReference - 0x17000000;
+            auto netIt = m_sec23RecordToNet.find( ordinal );
+
+            if( netIt != m_sec23RecordToNet.end() && netIt->second < m_nets.size() )
+                association.forNetName = m_nets[netIt->second].name;
+        }
+
+        if( association.ruleKind == CLEARANCE_RULE_KIND
+            && clearanceValues && firstClearanceHandle != UINT32_MAX
+            && association.ruleHandle >= firstClearanceHandle )
+        {
+            const uint32_t delta = association.ruleHandle - firstClearanceHandle;
+
+            if( delta % CLEARANCE_VALUE_STRIDE == 0 )
+            {
+                const uint32_t valueIndex = delta / CLEARANCE_VALUE_STRIDE;
+
+                if( valueIndex < clearanceValues->physicalCount )
+                {
+                    SDB_RECORD value = m_sdb.RecordAt(
+                            clearanceValues->physicalOffset
+                            + static_cast<size_t>( valueIndex ) * CLEARANCE_VALUE_STRIDE );
+
+                    association.clearance = value.I32( 12 );
+                    association.viaClearance = value.I32( 20 );
+                    association.minTrackWidth = value.I32( 144 );
+                    association.trackWidth = value.I32( 148 );
+                    association.maxTrackWidth = value.I32( 152 );
+                    association.hasClearanceValues = true;
+                }
+            }
+        }
+
+        if( association.ruleKind == ROUTING_RULE_KIND )
+            association.routingRuleIndex = resolveRoutingRule( association.ruleHandle );
+
+        m_ruleAssociations.push_back( std::move( association ) );
+    }
+}
+
+
 void BINARY_PARSER::parseRouteVertices()
 {
     // Section 60 identifies via instances and their net/via-definition ordinals. Sections
@@ -3599,14 +3962,12 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
     // No graph rescans are needed here: graphNodeOffset was captured while
     // walking the graph, so sorting the active custom VIA leaves is O(n log n)
     // in the number of VIA attributes, not in the binary size.
-    if( valueRelocation )
-    {
-        constexpr uint32_t PADS_ATTR_VALUE_LIST = 0x6a;
-        constexpr uint32_t PADS_ATTR_VALUE_FREETEXT = 0x6c;
+    constexpr uint32_t PADS_ATTR_VALUE_LIST = 0x6a;
+    constexpr uint32_t PADS_ATTR_VALUE_FREETEXT = 0x6c;
 
-        auto customValueType = [&]( uint32_t aPointer ) -> std::optional<uint32_t>
+    auto customValueType = [&]( uint32_t aPointer ) -> std::optional<uint32_t>
         {
-            if( aPointer < *valueRelocation )
+            if( !valueRelocation || aPointer < *valueRelocation )
                 return {};
 
             const size_t valueOffset =
@@ -3632,6 +3993,10 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
 
             return type;
         };
+
+    if( valueRelocation )
+    {
+
 
         std::map<size_t, VIA_ATTRIBUTE_REF*> activeCustomLeaves;
 
@@ -3820,7 +4185,6 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
     // groups in value-pool order and require the custom text stream to be consumed
     // exactly.  If any structural check fails, leave the attributes unresolved.
     // No literal attribute or value strings are matched here.
-    constexpr uint32_t PADS_ATTR_VALUE_FREETEXT = 0x6c;
 
     if( valueRelocation )
     {
@@ -4036,7 +4400,7 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
         }
     }
 
-    // PADS LIST structural collection decode v2.
+    // PADS LIST structural collection decode v7 (consolidated).
     //
     // This replaces the old arithmetic +0x60 assumption with the actual SDB
     // collection model independently recovered by pads-walk v0.6 and verified
@@ -4053,9 +4417,10 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
     //   +0x1c : previous item handle
     //   +0x20 : owning AttributeTypeList A handle
     //
-    // The TextItem list is circular. The instance terminal +0x28 field is
-    // the selected TextItem handle. Therefore the selected zero-based index
-    // and label are both recoverable without assuming physical contiguity.
+    // The TextItem list is circular. AttributeValue A +0x3c is the selected
+    // TextItem handle; TextItem +0x24 identifies the owning AttributeTypeList.
+    // The selected zero-based index and label are therefore recoverable
+    // without assuming physical contiguity or searching by valueClass.
     //
     // Controlled current-board collection:
     //   "4" -> "5 e sapazio" -> "Due" -> "Uno" -> "tre" -> "4"
@@ -4065,9 +4430,9 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
     // TextItem once the real circular collection is followed.
     if( valueRelocation )
     {
-        constexpr uint32_t PADS_ATTR_VALUE_LIST = 0x6a;
         constexpr size_t PADS_LIST_A_BYTES = 0x24;
         constexpr size_t PADS_TEXTITEM_A_BYTES = 0x30;
+        constexpr size_t PADS_VALUE_A_BYTES = 0x44;
         constexpr uint32_t PADS_TEXTITEM_TAG = 0x6b;
 
         struct PADS_A_PAGE
@@ -4115,55 +4480,92 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
                      size_t aStride ) -> std::vector<PADS_A_PAGE>
         {
             std::vector<PADS_A_PAGE> pages;
+
             const std::optional<size_t> title = findControllerTitle( aName );
 
             if( !title )
+            {
                 return pages;
+            }
 
             const size_t header = *title + 1 + aName.size();
 
             if( header + 48 > m_data.size() )
+            {
                 return {};
+            }
 
             const uint32_t pageCount = m_cursor.U32At( header + 0x00 );
             const uint32_t tag = m_cursor.U32At( header + 0x20 );
             const uint32_t firstBytes = m_cursor.U32At( header + 0x24 );
             const uint32_t firstBase = m_cursor.U32At( header + 0x28 );
 
-            if( pageCount == 0 || pageCount > 1024
-                || tag != aExpectedTag
-                || firstBytes == 0
-                || firstBytes % aStride != 0 )
+
+            if( pageCount == 0 || pageCount > 1024 )
             {
                 return {};
             }
 
-            size_t physical = header + 48;
+            if( tag != aExpectedTag )
+            {
+                return {};
+            }
+
+            if( firstBytes == 0 )
+            {
+                return {};
+            }
+
+            if( aExpectedTag != 0x6d && firstBytes % aStride != 0 )
+            {
+
+      return {};
+
+    }
+
+            size_t
+ physical = header + 44;
 
             if( physical + firstBytes > m_data.size() )
+            {
                 return {};
+            }
+
 
             pages.push_back( { firstBase, physical, firstBytes } );
             physical += firstBytes;
 
             for( uint32_t page = 1; page < pageCount; ++page )
             {
-                if( physical + 16 > m_data.size() )
+                if( physical + 12 > m_data.size() )
+                {
                     return {};
+                }
 
                 const uint32_t pageTag = m_cursor.U32At( physical + 0x00 );
                 const uint32_t pageBytes = m_cursor.U32At( physical + 0x04 );
                 const uint32_t pageBase = m_cursor.U32At( physical + 0x08 );
 
-                if( pageTag != aExpectedTag
-                    || pageBytes == 0
-                    || pageBytes % aStride != 0
-                    || physical + 16 + pageBytes > m_data.size() )
+
+                if( pageTag != aExpectedTag )
                 {
                     return {};
                 }
 
-                physical += 16;
+                if( pageBytes == 0
+                    || ( aExpectedTag != 0x6d && pageBytes % aStride != 0 ) )
+                {
+                    return {};
+                }
+
+                if( physical + 12 + pageBytes > m_data.size() )
+                {
+                    return {};
+
+               }
+
+
+         physical += 12;
                 pages.push_back( { pageBase, physical, pageBytes } );
                 physical += pageBytes;
             }
@@ -4204,100 +4606,166 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
         auto resolveLegacyString =
                 [&]( uint32_t aStringHandle ) -> std::string
         {
-            const std::string name = "Strings";
-            const std::optional<size_t> title = findControllerTitle( name );
+        // The legacy Strings controller is:
+        //
+        //   CString "Strings"
+        //   u32 state
+        //   u32 num_headers
+        //   u32 0xffffffff
+        //   u32 header_table_bytes
+        //   u32 saved_header_page_base
+        //   u32 retained_state
+        //   DBD_StringHdr[num_headers]     // 8 bytes each
+        //   DBD_StringData pages           // 12-byte saved page header + payload
+        //
+        // Both the header table and the data pages are relocated at runtime
+        // after a reconstructed 16-byte page header.
+        static constexpr char STRINGS_NAME[] = "Strings";
+        constexpr size_t STRINGS_NAME_LEN = sizeof( STRINGS_NAME ) - 1;
+        constexpr uint32_t RUNTIME_PAGE_BIAS = 0x10;
+        constexpr uint32_t DATA_PAGE_ALLOCATION = 0x00010000;
 
-            if( !title )
-                return {};
+        std::optional<size_t> descriptor;
 
-            const size_t descriptor = *title + 1 + name.size();
+        for( size_t pos = 0; pos + 1 + STRINGS_NAME_LEN + 24 <= m_data.size(); ++pos )
+        {
+            if( m_cursor.U8At( pos ) != STRINGS_NAME_LEN )
+                continue;
 
-            if( descriptor + 20 > m_data.size() )
-                return {};
+            bool nameMatches = true;
 
-            const uint32_t version = m_cursor.U32At( descriptor + 0x00 );
-            const uint32_t count = m_cursor.U32At( descriptor + 0x04 );
-            const uint32_t sentinel = m_cursor.U32At( descriptor + 0x08 );
-            const uint32_t tableBytes = m_cursor.U32At( descriptor + 0x0c );
-            const uint32_t tableBase = m_cursor.U32At( descriptor + 0x10 );
-
-            if( version != 1
-                || sentinel != 0xffffffffU
-                || tableBytes != static_cast<uint64_t>( count ) * 8 )
+            for( size_t n = 0; n < STRINGS_NAME_LEN; ++n )
             {
-                return {};
-            }
-
-            if( aStringHandle < tableBase
-                || ( aStringHandle - tableBase ) % 8 != 0 )
-            {
-                return {};
-            }
-
-            const uint32_t index = ( aStringHandle - tableBase ) / 8;
-
-            if( index >= count )
-                return {};
-
-            const size_t table = descriptor + 0x14;
-            const size_t tableEnd = table + tableBytes;
-
-            if( tableEnd + 16 > m_data.size() )
-                return {};
-
-            const size_t entry = table + static_cast<size_t>( index ) * 8;
-            const uint32_t dataHandle = m_cursor.U32At( entry + 0x04 );
-            const uint32_t dataBase = m_cursor.U32At( tableEnd + 0x0c );
-
-            if( dataHandle < dataBase )
-                return {};
-
-            const size_t data =
-                    tableEnd + static_cast<size_t>( dataHandle - dataBase );
-
-            if( data + 4 > m_data.size() )
-                return {};
-
-            const uint16_t capacity = m_cursor.U16At( data + 0x00 );
-            const uint16_t used = m_cursor.U16At( data + 0x02 );
-
-            if( used == 0xffff || used > capacity
-                || data + 4 + capacity > m_data.size() )
-            {
-                return {};
-            }
-
-            std::string text;
-            text.reserve( used );
-
-            for( uint16_t i = 0; i < used; ++i )
-            {
-                const char c =
-                        static_cast<char>( m_cursor.U8At( data + 4 + i ) );
-
-                if( c == '\0' )
+                if( m_cursor.U8At( pos + 1 + n )
+                    != static_cast<uint8_t>( STRINGS_NAME[n] ) )
+                {
+                    nameMatches = false;
                     break;
-
-                text.push_back( c );
+                }
             }
 
-            return text;
-        };
+            if( !nameMatches )
+                continue;
+
+            const size_t candidate = pos + 1 + STRINGS_NAME_LEN;
+            const uint32_t state = m_cursor.U32At( candidate + 0x00 );
+            const uint32_t count = m_cursor.U32At( candidate + 0x04 );
+            const uint32_t sentinel = m_cursor.U32At( candidate + 0x08 );
+            const uint32_t tableBytes = m_cursor.U32At( candidate + 0x0C );
+
+            if( state == 1 && sentinel == 0xFFFFFFFFU
+                && static_cast<uint64_t>( count ) * 8 == tableBytes )
+            {
+                descriptor = candidate;
+                break;
+            }
+        }
+
+        if( !descriptor )
+            return {};
+
+        const uint32_t count = m_cursor.U32At( *descriptor + 0x04 );
+        const uint32_t tableBytes = m_cursor.U32At( *descriptor + 0x0C );
+        const uint32_t tableBase = m_cursor.U32At( *descriptor + 0x10 );
+
+        if( aStringHandle < tableBase + RUNTIME_PAGE_BIAS )
+            return {};
+
+        const uint32_t headerDelta =
+                aStringHandle - tableBase - RUNTIME_PAGE_BIAS;
+
+        if( headerDelta % 8 != 0 )
+            return {};
+
+        const uint32_t index = headerDelta / 8;
+
+        if( index >= count )
+            return {};
+
+        const size_t table = *descriptor + 0x18;
+        const size_t tableEnd = table + tableBytes;
+
+        if( !m_cursor.InBounds( table, tableBytes )
+            || !m_cursor.InBounds( table + static_cast<size_t>( index ) * 8, 8 ) )
+        {
+            return {};
+        }
+
+        const size_t header = table + static_cast<size_t>( index ) * 8;
+        const uint32_t dataHandle = m_cursor.U32At( header + 0x00 );
+
+        size_t page = tableEnd;
+
+        while( m_cursor.InBounds( page, 12 ) )
+        {
+            const uint32_t allocation = m_cursor.U32At( page + 0x00 );
+            const uint32_t liveBytes = m_cursor.U32At( page + 0x04 );
+            const uint32_t savedBase = m_cursor.U32At( page + 0x08 );
+
+            if( allocation != DATA_PAGE_ALLOCATION || liveBytes > 0xFFF0
+                || ( savedBase & 0xFFFFU ) != 0 )
+            {
+                break;
+            }
+
+            const size_t payload = page + 12;
+
+            if( !m_cursor.InBounds( payload, liveBytes ) )
+                return {};
+
+            if( dataHandle >= savedBase + RUNTIME_PAGE_BIAS )
+            {
+                const uint64_t delta =
+                        static_cast<uint64_t>( dataHandle )
+                        - savedBase - RUNTIME_PAGE_BIAS;
+
+                if( delta + 4 <= liveBytes )
+                {
+                    const size_t data = payload + static_cast<size_t>( delta );
+                    const uint16_t capacity = m_cursor.U16At( data + 0 );
+                    const uint16_t used = m_cursor.U16At( data + 2 );
+
+                    if( capacity > 0 && used != 0xFFFF && used > 0
+                        && used <= capacity
+                        && static_cast<uint64_t>( delta ) + 4 + capacity <= liveBytes )
+                    {
+                        if( m_cursor.U8At( data + 3 + used ) != 0 )
+                            return {};
+
+                        std::string value;
+                        value.reserve( used - 1 );
+
+                        for( uint16_t n = 0; n + 1 < used; ++n )
+                            value.push_back( static_cast<char>( m_cursor.U8At( data + 4 + n ) ) );
+
+                        return value;
+                    }
+                }
+            }
+
+            page = payload + liveBytes;
+        }
+
+        return {};
+    };
 
         const std::vector<PADS_A_PAGE> listPages =
                 parseAPages( "AttributeTypeList", 0x6a, PADS_LIST_A_BYTES );
         const std::vector<PADS_A_PAGE> textPages =
                 parseAPages( "AttributeTextItem", PADS_TEXTITEM_TAG,
                              PADS_TEXTITEM_A_BYTES );
+        const std::vector<PADS_A_PAGE> valuePages =
+                parseAPages( "AttributeValue", 0x6d, PADS_VALUE_A_BYTES );
 
-        if( !listPages.empty() && !textPages.empty() )
+
+        if( !listPages.empty() && !textPages.empty()
+            && !valuePages.empty() )
         {
             for( VIA_LOCATION& via : viaLocations )
             {
                 for( VIA_ATTRIBUTE_REF& attribute : via.attributes )
                 {
                     if( attribute.valueClass == 0
-                        || attribute.graphNodeOffset == 0
                         || attribute.valuePointer < *valueRelocation )
                     {
                         continue;
@@ -4317,109 +4785,208 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
                         continue;
                     }
 
+                    // attribute.valuePointer identifies the compact
+                    // AttributeValue B record (24 bytes). AttributeValue A
+                    // is a separate 0x44-byte controller record:
+                    //
+                    //   A +0x0c -> B handle
+                    //   A +0x3c -> selected AttributeTextItem
+                    //
+                    // Resolve the exact A record by its inverse B reference.
+                    std::optional<size_t> valueAOffset;
+                    bool ambiguousValueA = false;
+
+                    for( const PADS_A_PAGE& page : valuePages )
+                    {
+                        // AttributeValue pages are byte-addressed 0xFFF0-byte
+                        // virtual pages.  0xFFF0 is not divisible by the
+                        // 0x44-byte A-record size, so record phase is not
+                        // page-local.  Search 32-bit aligned candidates and
+                        // accept only candidates whose +0x3c resolves to a
+                        // real AttributeTextItem.
+                        for( size_t local = 0;
+                             local + PADS_VALUE_A_BYTES <= page.bytes;
+                             local += 4 )
+                        {
+                            const size_t off = page.physicalStart + local;
+
+                            if( m_cursor.U32At( off + 0x0c )
+                                != attribute.valuePointer )
+                            {
+                                continue;
+                            }
+
+                            const uint32_t candidateSelected =
+                                    m_cursor.U32At( off + 0x3c );
+
+                            if( candidateSelected == 0
+                                || !resolveAHandle( textPages,
+                                                    candidateSelected,
+                                                    PADS_TEXTITEM_A_BYTES ) )
+                            {
+                                continue;
+                            }
+
+
+                            if( valueAOffset )
+                            {
+                                ambiguousValueA = true;
+                                break;
+                            }
+
+                            valueAOffset = off;
+                        }
+
+                        if( ambiguousValueA )
+                            break;
+                    }
+
+                    if( ambiguousValueA || !valueAOffset )
+                    {
+                        continue;
+                    }
+
                     const uint32_t selected =
-                            m_cursor.U32At(
-                                    attribute.graphNodeOffset + 0x28 );
+                            m_cursor.U32At( *valueAOffset + 0x3c );
 
                     if( selected == 0 )
                         continue;
 
-                    std::optional<uint32_t> listHandle;
-                    std::optional<size_t> listOffset;
-                    uint32_t first = 0;
-                    uint32_t count = 0;
-                    bool ambiguous = false;
+                    const std::optional<size_t> selectedItem =
+                            resolveAHandle( textPages, selected,
+                                            PADS_TEXTITEM_A_BYTES );
 
-                    for( const PADS_A_PAGE& page : listPages )
+                    // AttributeTextItem A +0x24 points back to the exact
+                    // AttributeTypeList owner. This removes the old global
+                    // search by valueClass and its possible ambiguity.
+                    if( !selectedItem )
+                        continue;
+
+                    const uint32_t listHandle =
+                            m_cursor.U32At( *selectedItem + 0x24 );
+
+                    if( listHandle == 0 )
                     {
-                        for( size_t local = 0;
-                             local + PADS_LIST_A_BYTES <= page.bytes;
-                             local += PADS_LIST_A_BYTES )
-                        {
-                            const size_t off = page.physicalStart + local;
-
-                            if( m_cursor.U32At( off + 0x14 )
-                                != attribute.valueClass )
-                            {
-                                continue;
-                            }
-
-                            const uint32_t candidateFirst =
-                                    m_cursor.U32At( off + 0x18 );
-                            const uint32_t candidateCount =
-                                    m_cursor.U32At( off + 0x1c );
-
-                            if( candidateFirst == 0
-                                || candidateCount == 0
-                                || candidateCount > 4096 )
-                            {
-                                continue;
-                            }
-
-                            if( listOffset )
-                            {
-                                ambiguous = true;
-                                break;
-                            }
-
-                            listOffset = off;
-                            listHandle =
-                                    page.virtualBase + 0x10
-                                    + static_cast<uint32_t>( local );
-                            first = candidateFirst;
-                            count = candidateCount;
-                        }
-
-                        if( ambiguous )
-                            break;
+                        continue;
                     }
 
-                    if( ambiguous || !listOffset || !listHandle )
+                    const std::optional<size_t> listOffset =
+                            resolveAHandle( listPages, listHandle,
+                                            PADS_LIST_A_BYTES );
+
+                    if( !listOffset )
+                    {
                         continue;
+                    }
+
+                    // Cross-check the structural owner against the value class
+                    // already recovered from the attribute definition.
+                    if( m_cursor.U32At( *listOffset + 0x18 )
+                        != attribute.valueClass )
+                    {
+                        continue;
+                    }
+
+                    const uint32_t first =
+                            m_cursor.U32At( *listOffset + 0x1c );
+                    const uint32_t count =
+                            m_cursor.U32At( *listOffset + 0x20 );
+
+                    if( first == 0 || count == 0 || count > 4096 )
+                    {
+                        continue;
+                    }
 
                     uint32_t current = first;
                     std::set<uint32_t> seen;
+                    std::optional<int64_t> selectedIndex;
+                    std::optional<std::string> selectedLabel;
+                    bool validRing = true;
 
                     for( uint32_t index = 0; index < count; ++index )
                     {
-                        if( !seen.insert( current ).second )
+                        if( current == 0 || !seen.insert( current ).second )
+                        {
+                            validRing = false;
                             break;
+                        }
 
                         const std::optional<size_t> item =
                                 resolveAHandle( textPages, current,
                                                 PADS_TEXTITEM_A_BYTES );
 
                         if( !item )
-                            break;
-
-                        const uint32_t stringHandle =
-                                m_cursor.U32At( *item + 0x14 );
-                        const uint32_t next =
-                                m_cursor.U32At( *item + 0x18 );
-                        const uint32_t previous =
-                                m_cursor.U32At( *item + 0x1c );
-                        const uint32_t owner =
-                                m_cursor.U32At( *item + 0x20 );
-
-                        if( owner != *listHandle || next == 0 || previous == 0 )
-                            break;
-
-                        if( current == selected )
                         {
-                            const std::string label =
-                                    resolveLegacyString( stringHandle );
-
-                            attribute.listIndex =
-                                    static_cast<int64_t>( index );
-
-                            if( !label.empty() )
-                                attribute.listValue = label;
-
+                            validRing = false;
                             break;
                         }
 
-                        current = next;
+                        const uint32_t stringHandle =
+                                m_cursor.U32At( *item + 0x18 );
+                        const uint32_t next =
+                                m_cursor.U32At( *item + 0x1c );
+                        const uint32_t previous =
+                                m_cursor.U32At( *item + 0x20 );
+                        const uint32_t owner =
+                                m_cursor.U32At( *item + 0x24 );
+
+
+                        if( owner != listHandle || next == 0 || previous == 0 )
+                        {
+                            validRing = false;
+                            break;
+                        }
+
+                        const std::optional<size_t> nextItem =
+                                resolveAHandle( textPages, next,
+                                                PADS_TEXTITEM_A_BYTES );
+                        const std::optional<size_t> previousItem =
+                                resolveAHandle( textPages, previous,
+                                                PADS_TEXTITEM_A_BYTES );
+
+                        if( !nextItem || !previousItem )
+                        {
+                            validRing = false;
+                            break;
+                        }
+
+                        // Validate both directions of the circular collection,
+                        // not only the forward path up to the selected item.
+                        if( m_cursor.U32At( *nextItem + 0x20 ) != current
+                            || m_cursor.U32At( *previousItem + 0x1c ) != current )
+                        {
+                            validRing = false;
+                            break;
+                        }
+
+                        if( current == selected )
+                        {
+                            selectedIndex = static_cast<int64_t>( index );
+
+                            const std::string label =
+                                    resolveLegacyString( stringHandle );
+
+                            if( !label.empty() )
+                                selectedLabel = label;
+                        }
+
+
+         current = next;
                     }
+
+                    if( !validRing
+                        || seen.size() != static_cast<size_t>( count )
+                        || current != first
+                        || !selectedIndex )
+                    {
+                        continue;
+                    }
+
+
+                    attribute.listIndex = *selectedIndex;
+
+                    if( selectedLabel )
+                        attribute.listValue = *selectedLabel;
                 }
             }
         }
@@ -4457,7 +5024,9 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
                     continue;
                 }
 
-                const uint32_t valueType = m_cursor.U32At( valueOffset + 0x0c );
+
+                const uint32_t valueType =
+                        customValueType( attribute.valuePointer ).value_or( 0xffffffffU );
 
                 if( valueType == PADS_ATTR_VALUE_BOOLEAN )
                 {
@@ -4496,307 +5065,6 @@ std::vector<BINARY_PARSER::VIA_LOCATION> BINARY_PARSER::decodeViaLocations()
                         attribute.quantityMeters = quantity;
                 }
             }
-        }
-    }
-
-    // TEMP PADS VIA ATTRIBUTE NODE-LINK DIAGNOSTICS v3
-    // Reverse-engineering only. Does not modify parser state.
-    // Scan physical 0x44-byte graph records related to each test VIA root.
-    {
-        std::set<uint32_t> testHandles;
-
-        for( const VIA_LOCATION& via : viaLocations )
-        {
-            if( via.attributeHandle != 0
-                && ( via.netName == "MICRO_N2"
-                     || via.netName == "MICRO_N3"
-                     || via.netName == "OUT_1" ) )
-            {
-                testHandles.insert( via.attributeHandle );
-            }
-        }
-
-        for( uint32_t rootHandle : testHandles )
-        {
-            wxLogWarning( "PADS VIA ATTR NODE BEGIN root=0x%08X", rootHandle );
-
-            size_t related = 0;
-
-            for( size_t offset = 0;
-                 offset + PADS_ATTR_NODE_BYTES <= attributeGraphEnd;
-                 ++offset )
-            {
-                const uint32_t f00 = m_cursor.U32At( offset + 0x00 );
-                const uint32_t f04 = m_cursor.U32At( offset + 0x04 );
-                const uint32_t f08 = m_cursor.U32At( offset + 0x08 );
-                const uint32_t f0c = m_cursor.U32At( offset + 0x0c );
-                const uint32_t f10 = m_cursor.U32At( offset + 0x10 );
-                const uint32_t f14 = m_cursor.U32At( offset + 0x14 );
-                const uint32_t f18 = m_cursor.U32At( offset + 0x18 );
-                const uint32_t f1c = m_cursor.U32At( offset + 0x1c );
-                const uint32_t f20 = m_cursor.U32At( offset + 0x20 );
-                const uint32_t f24 = m_cursor.U32At( offset + 0x24 );
-                const uint32_t f28 = m_cursor.U32At( offset + 0x28 );
-                const uint32_t f2c = m_cursor.U32At( offset + 0x2c );
-                const uint32_t f30 = m_cursor.U32At( offset + 0x30 );
-                const uint32_t f34 = m_cursor.U32At( offset + 0x34 );
-                const uint32_t f38 = m_cursor.U32At( offset + 0x38 );
-                const uint32_t f3c = m_cursor.U32At( offset + 0x3c );
-                const uint32_t f40 = m_cursor.U32At( offset + 0x40 );
-
-                if( f00 != rootHandle && f04 != rootHandle
-                    && f08 != rootHandle && f0c != rootHandle
-                    && f10 != rootHandle && f14 != rootHandle
-                    && f18 != rootHandle && f1c != rootHandle
-                    && f20 != rootHandle && f24 != rootHandle
-                    && f28 != rootHandle && f2c != rootHandle
-                    && f30 != rootHandle && f34 != rootHandle
-                    && f38 != rootHandle && f3c != rootHandle
-                    && f40 != rootHandle )
-                {
-                    continue;
-                }
-
-                ++related;
-
-                wxLogWarning(
-                        "PADS VIA ATTR NODE RAW root=0x%08X off=0x%zX "
-                        "+00=%08X +04=%08X +08=%08X +0C=%08X "
-                        "+10=%08X +14=%08X +18=%08X +1C=%08X "
-                        "+20=%08X +24=%08X +28=%08X +2C=%08X "
-                        "+30=%08X +34=%08X +38=%08X +3C=%08X +40=%08X",
-                        rootHandle, offset,
-                        f00, f04, f08, f0c,
-                        f10, f14, f18, f1c,
-                        f20, f24, f28, f2c,
-                        f30, f34, f38, f3c, f40 );
-            }
-
-            wxLogWarning(
-                    "PADS VIA ATTR NODE END root=0x%08X related=%zu",
-                    rootHandle, related );
-        }
-
-        for( const VIA_LOCATION& via : viaLocations )
-        {
-            if( via.attributeHandle == 0
-                || ( via.netName != "MICRO_N2"
-                     && via.netName != "MICRO_N3"
-                     && via.netName != "OUT_1" ) )
-            {
-                continue;
-            }
-
-            for( size_t i = 0; i < via.attributes.size(); ++i )
-            {
-                const VIA_ATTRIBUTE_REF& attribute = via.attributes[i];
-
-                wxLogWarning(
-                        "PADS VIA ATTR NODE REF net=%s x=%d y=%d root=0x%08X "
-                        "idx=%zu class=0x%08X ptr=0x%08X name='%s' depth=%zu",
-                        via.netName, via.x, via.y, via.attributeHandle,
-                        i, attribute.valueClass, attribute.valuePointer,
-                        wxString::FromUTF8( attribute.name.c_str() ),
-                        attribute.nameDepth );
-            }
-        }
-    }
-
-    // TEMP PADS CUSTOM ATTRIBUTE TEXT STREAM DIAGNOSTICS v4
-    //
-    // Custom attribute names/values are serialized in a separate short-text
-    // stream rather than the built-in "Strings" controller. Dump every
-    // structurally valid record in physical order. Diagnostic only.
-    {
-        struct CUSTOM_TEXT_DIAG
-        {
-            size_t      offset = 0;
-            uint32_t    handle = 0;
-            uint16_t    serializedLength = 0;
-            size_t      payloadOffset = 0;
-            std::string text;
-        };
-
-        std::vector<CUSTOM_TEXT_DIAG> records;
-
-        for( size_t offset = 0; offset + 32 <= m_data.size(); ++offset )
-        {
-            const uint16_t serializedLength = m_cursor.U16At( offset + 0x00 );
-
-            if( serializedLength == 0 || serializedLength > 4096
-                || m_cursor.U16At( offset + 0x02 ) != 0xffff )
-            {
-                continue;
-            }
-
-            const uint32_t stringHandle = m_cursor.U32At( offset + 0x04 );
-
-            // Controlled PADS saves place this custom stream in 0x10xxxxxx.
-            if( ( stringHandle & 0xff000000U ) != 0x10000000U )
-                continue;
-
-            std::optional<size_t> payloadOffset;
-
-            for( size_t probe = offset + 8;
-                 probe + 4 + serializedLength <= m_data.size()
-                 && probe < offset + 24;
-                 ++probe )
-            {
-                if( m_cursor.U16At( probe ) == serializedLength
-                    && m_cursor.U16At( probe + 2 ) == serializedLength )
-                {
-                    payloadOffset = probe + 4;
-                    break;
-                }
-            }
-
-            if( !payloadOffset )
-                continue;
-
-            std::string text;
-            text.reserve( serializedLength );
-            bool printable = true;
-
-            for( uint16_t i = 0; i < serializedLength; ++i )
-            {
-                const uint8_t ch = m_cursor.U8At( *payloadOffset + i );
-
-                if( ch == 0 )
-                    break;
-
-                if( ch < 0x20 || ch > 0x7e )
-                {
-                    printable = false;
-                    break;
-                }
-
-                text.push_back( static_cast<char>( ch ) );
-            }
-
-            if( !printable || text.empty() )
-                continue;
-
-            records.push_back(
-                    { offset, stringHandle, serializedLength,
-                      *payloadOffset, std::move( text ) } );
-        }
-
-        std::sort(
-                records.begin(), records.end(),
-                []( const CUSTOM_TEXT_DIAG& aLeft,
-                    const CUSTOM_TEXT_DIAG& aRight )
-                {
-                    return aLeft.offset < aRight.offset;
-                } );
-
-        wxLogWarning( "PADS CUSTOM TEXT STREAM BEGIN count=%zu", records.size() );
-
-        for( size_t i = 0; i < records.size(); ++i )
-        {
-            const CUSTOM_TEXT_DIAG& record = records[i];
-
-            wxLogWarning(
-                    "PADS CUSTOM TEXT STREAM [%zu] off=0x%zX "
-                    "handle=0x%08X len=%u payload=0x%zX text='%s'",
-                    i,
-                    record.offset,
-                    record.handle,
-                    static_cast<unsigned>( record.serializedLength ),
-                    record.payloadOffset,
-                    wxString::FromUTF8( record.text.c_str() ) );
-        }
-
-        wxLogWarning( "PADS CUSTOM TEXT STREAM END count=%zu", records.size() );
-    }
-
-    // TEMP PADS VIA ATTRIBUTE DIAGNOSTICS v1
-    // Remove after controlled reverse-engineering.
-    for( const VIA_LOCATION& via : viaLocations )
-    {
-        const bool testVia =
-                ( via.netName == "MICRO_N2"
-                  || via.netName == "MICRO_N3"
-                  || via.netName == "OUT_1" );
-
-        if( !testVia )
-            continue;
-
-        wxLogWarning( "PADS VIA ATTR DIAG net=%s x=%d y=%d attrHandle=0x%08X count=%zu",
-                      via.netName, via.x, via.y, via.attributeHandle, via.attributes.size() );
-
-        for( size_t i = 0; i < via.attributes.size(); ++i )
-        {
-            const VIA_ATTRIBUTE_REF& attribute = via.attributes[i];
-
-            uint32_t valueType = 0xffffffffU;
-            size_t valueOffset = 0;
-            bool valueOffsetValid = false;
-
-            if( valueRelocation && attribute.valuePointer >= *valueRelocation )
-            {
-                valueOffset = static_cast<size_t>(
-                        attribute.valuePointer - *valueRelocation );
-
-                if( valueOffset + PADS_ATTR_VALUE_BYTES <= m_data.size()
-                    && m_cursor.U32At( valueOffset + 0x04 ) == PADS_ATTR_VALUE_ACTIVE
-                    && m_cursor.U32At( valueOffset + 0x08 ) == 0 )
-                {
-                    valueType = m_cursor.U32At( valueOffset + 0x0c );
-                    valueOffsetValid = true;
-                }
-            }
-
-            const wxString quantity =
-                    attribute.quantityMeters
-                            ? wxString::Format( "%.17g", *attribute.quantityMeters )
-                            : "<none>";
-
-            const wxString boolean =
-                    attribute.booleanValue
-                            ? ( *attribute.booleanValue ? "true" : "false" )
-                            : "<none>";
-
-            const wxString integer =
-                    attribute.integerValue
-                            ? wxString::Format( "%lld",
-                                               static_cast<long long>( *attribute.integerValue ) )
-                            : "<none>";
-
-            const wxString text =
-                    attribute.textValue
-                            ? wxString::FromUTF8( attribute.textValue->c_str() )
-                            : "<none>";
-
-            // PADS VIA ATTR DIAG list-index extension v1
-            const wxString list =
-                    attribute.listIndex
-                            ? wxString::Format( "%lld",
-                                               static_cast<long long>( *attribute.listIndex ) )
-                            : "<none>";
-
-            const wxString listText =
-                    attribute.listValue
-                            ? wxString::FromUTF8( attribute.listValue->c_str() )
-                            : "<none>";
-
-            wxLogWarning(
-                    "PADS VIA ATTR DIAG   [%zu] class=0x%08X ptr=0x%08X "
-                    "name='%s' depth=%zu type=%s0x%02X off=%zu "
-                    "quantity=%s bool=%s int=%s list=%s listText='%s' text='%s'",
-                    i,
-                    attribute.valueClass,
-                    attribute.valuePointer,
-                    wxString::FromUTF8( attribute.name.c_str() ),
-                    attribute.nameDepth,
-                    valueOffsetValid ? "" : "INVALID/",
-                    valueType,
-                    valueOffset,
-                    quantity,
-                    boolean,
-                    integer,
-                    list,
-                    listText,
-                    text );
         }
     }
 

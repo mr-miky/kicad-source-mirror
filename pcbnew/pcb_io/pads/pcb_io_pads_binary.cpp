@@ -42,6 +42,8 @@
 
 #include <netinfo.h>
 #include <wx/log.h>
+#include <wx/file.h>
+#include <wx/filename.h>
 #include <wx/app.h>
 #include <wx/checkbox.h>
 #include <wx/dialog.h>
@@ -232,9 +234,176 @@ void PCB_IO_PADS_BINARY::loadBoard( const wxString& aFileName, BOARD& aBoard, bo
         m_converter->LoadDimensions( m_parser->GetDimensions() );
 
         // Appending merges into a board that already has its own rule file, so nothing would
-        // ever load rules written beside the PADS source
+        // ever load rules written beside the PADS source.
         if( aIsNewLoad )
+        {
+            wxFileName rulesName( aFileName );
+            rulesName.SetExt( wxT( "kicad_dru" ) );
+
+            const bool hadRulesFile = rulesName.FileExists();
+
             m_converter->WriteDiffPairRules( aFileName, m_parser->GetDiffPairs() );
+
+            if( !hadRulesFile )
+            {
+                auto mmValue =
+                        [&]( int32_t aValue )
+                        {
+                            double mm = static_cast<double>( aValue )
+                                        * m_converter->GetScaleFactor()
+                                        / PADS_UNIT_CONVERTER::MM_TO_NM;
+
+                            return wxString::FromUTF8( FormatDouble2Str( mm ) )
+                                   + wxT( "mm" );
+                        };
+
+                wxString padsRules;
+                size_t emitted = 0;
+
+                // Emit the PADS DEFAULT/DEFAULT section-41 rule first.
+                // More specific NET rules are emitted afterwards.
+                for( const PADS_IO::BIN_RULE_ASSOCIATION& association :
+                     m_parser->GetRuleAssociations() )
+                {
+                    if( association.ruleKind != 41
+                        || association.forType != 0x03
+                        || association.forReference != 0x03000000
+                        || association.againstType != 0x03
+                        || association.againstReference != 0x03000000
+                        || association.layer != 0
+                        || !association.hasClearanceValues
+                        || association.maxTrackWidth <= 0 )
+                    {
+                        continue;
+                    }
+
+                    padsRules += wxString::Format(
+                            wxT( "\n(rule \"PADS_default_max_track_width\"\n" )
+                            wxT( "  (constraint track_width (max %s))\n" )
+                            wxT( ")\n" ),
+                            mmValue( association.maxTrackWidth ) );
+                    ++emitted;
+                    break;
+                }
+
+                auto escapeRuleString =
+                        []( const wxString& aText )
+                        {
+                            wxString out = aText;
+
+                            // Escape backslashes first so the escapes introduced
+                            // below are not escaped a second time.
+                            out.Replace( wxS( "\\" ), wxS( "\\\\" ) );
+                            out.Replace( wxS( "'" ), wxS( "\\'" ) );
+                            out.Replace( wxS( "\"" ), wxS( "\\\"" ) );
+                            out.Replace( wxS( "\r" ), wxS( "\\r" ) );
+                            out.Replace( wxS( "\n" ), wxS( "\\n" ) );
+
+                            return out;
+                        };
+
+                unsigned netRuleIndex = 0;
+
+                // PADS NET/DEFAULT section-41 rules can share the same native
+                // KiCad netclass when their clearance and nominal track width
+                // match, while still having different minimum/maximum widths.
+                // Preserve those limits as per-net custom rules.
+                for( const PADS_IO::BIN_RULE_ASSOCIATION& association :
+                     m_parser->GetRuleAssociations() )
+                {
+                    if( association.ruleKind != 41
+                        || association.forType != 0x17
+                        || association.againstType != 0x03
+                        || association.againstReference != 0x03000000
+                        || association.layer != 0
+                        || !association.hasClearanceValues
+                        || association.forNetName.empty() )
+                    {
+                        continue;
+                    }
+
+                    wxString widthParts;
+
+                    if( association.minTrackWidth > 0 )
+                    {
+                        widthParts += wxT( " (min " )
+                                      + mmValue( association.minTrackWidth )
+                                      + wxT( ")" );
+                    }
+
+                    if( association.maxTrackWidth > 0 )
+                    {
+                        widthParts += wxT( " (max " )
+                                      + mmValue( association.maxTrackWidth )
+                                      + wxT( ")" );
+                    }
+
+                    if( widthParts.empty() )
+                        continue;
+
+                    const wxString netName =
+                            PADS_COMMON::ConvertInvertedNetName( association.forNetName );
+                    const wxString escapedNetName = escapeRuleString( netName );
+
+                    padsRules += wxString::Format(
+                            wxT( "\n(rule \"PADS_net_width_limits_%u\"\n" )
+                            wxT( "  (condition \"A.NetName == '%s'\")\n" )
+                            wxT( "  (constraint track_width%s)\n" )
+                            wxT( ")\n" ),
+                            ++netRuleIndex, escapedNetName, widthParts );
+
+                    ++emitted;
+                }
+
+                if( emitted > 0 )
+                {
+                    const bool alreadyCreated = rulesName.FileExists();
+                    wxFile rulesFile;
+
+                    if( alreadyCreated )
+                        rulesFile.Open( rulesName.GetFullPath(), wxFile::write_append );
+                    else
+                    {
+                        wxLogNull noLog;
+                        rulesFile.Open( rulesName.GetFullPath(), wxFile::write_excl );
+                    }
+
+                    bool written = rulesFile.IsOpened();
+
+                    if( written && !alreadyCreated )
+                        written = rulesFile.Write( wxT( "(version 2)\n" ) );
+
+                    if( written )
+                        written = rulesFile.Write( padsRules );
+
+                    if( rulesFile.IsOpened() && !rulesFile.Close() )
+                        written = false;
+
+                    if( !written && !alreadyCreated )
+                        wxRemoveFile( rulesName.GetFullPath() );
+
+                    if( m_reporter )
+                    {
+                        if( written )
+                        {
+                            m_reporter->Report(
+                                    wxString::Format(
+                                            _( "Imported %zu PADS net-specific design rules to '%s'." ),
+                                            emitted, rulesName.GetFullPath() ),
+                                    RPT_SEVERITY_INFO );
+                        }
+                        else
+                        {
+                            m_reporter->Report(
+                                    wxString::Format(
+                                            _( "Could not write imported PADS design rules to '%s'." ),
+                                            rulesName.GetFullPath() ),
+                                    RPT_SEVERITY_WARNING );
+                        }
+                    }
+                }
+            }
+        }
 
         // PADS test-point ratsnest connectivity.
         // Synthetic TP pads already carry the electrical PADS net via SetNet();
@@ -323,13 +492,109 @@ void PCB_IO_PADS_BINARY::loadNets()
     const std::vector<PADS_IO::BIN_NET_CLASS_DEF>& netClasses = m_parser->GetNetClasses();
     const std::vector<PADS_IO::DIFF_PAIR_DEF>& diffPairs = m_parser->GetDiffPairs();
 
-    if( netClasses.empty() && diffPairs.empty() )
-        return;
+    BOARD_DESIGN_SETTINGS& bds = m_loadBoard->GetDesignSettings();
+    std::shared_ptr<NET_SETTINGS> netSettings = bds.m_NetSettings;
 
-    std::shared_ptr<NET_SETTINGS> netSettings = m_loadBoard->GetDesignSettings().m_NetSettings;
-
-    // Without this flag BOARD::SetProject drops the imported net classes
+    // Match the ASCII PADS importer for values KiCad can represent natively.
+    m_loadBoard->m_LegacyDesignSettingsLoaded = true;
     m_loadBoard->m_LegacyNetclassesLoaded = true;
+
+    if( netSettings )
+    {
+        std::shared_ptr<NETCLASS> defaultNetclass = netSettings->GetDefaultNetclass();
+
+        // DEFAULT/DEFAULT: native board/default-netclass settings.
+        for( const PADS_IO::BIN_RULE_ASSOCIATION& association :
+             m_parser->GetRuleAssociations() )
+        {
+            if( association.ruleKind != 41
+                || association.forType != 0x03
+                || association.forReference != 0x03000000
+                || association.againstType != 0x03
+                || association.againstReference != 0x03000000
+                || association.layer != 0
+                || !association.hasClearanceValues )
+            {
+                continue;
+            }
+
+            if( association.minTrackWidth > 0 )
+                bds.m_TrackMinWidth = scaleSize( association.minTrackWidth );
+
+            if( association.trackWidth > 0 )
+            {
+                const int width = scaleSize( association.trackWidth );
+                bds.SetCustomTrackWidth( width );
+
+                if( defaultNetclass )
+                    defaultNetclass->SetTrackWidth( width );
+            }
+
+            if( association.clearance > 0 && defaultNetclass )
+                defaultNetclass->SetClearance( scaleSize( association.clearance ) );
+
+            break;
+        }
+
+        struct GENERATED_NET_RULE_KEY
+        {
+            int32_t clearance = 0;
+            int32_t trackWidth = 0;
+
+            bool operator<( const GENERATED_NET_RULE_KEY& aOther ) const
+            {
+                return std::tie( clearance, trackWidth )
+                       < std::tie( aOther.clearance, aOther.trackWidth );
+            }
+        };
+
+        std::map<GENERATED_NET_RULE_KEY, wxString> generatedClasses;
+        unsigned generatedClassIndex = 0;
+
+        for( const PADS_IO::BIN_RULE_ASSOCIATION& association :
+             m_parser->GetRuleAssociations() )
+        {
+            if( association.ruleKind != 41
+                || association.forType != 0x17
+                || association.againstType != 0x03
+                || association.againstReference != 0x03000000
+                || association.layer != 0
+                || !association.hasClearanceValues
+                || association.forNetName.empty() )
+            {
+                continue;
+            }
+
+            GENERATED_NET_RULE_KEY key;
+            key.clearance = association.clearance;
+            key.trackWidth = association.trackWidth;
+
+            auto it = generatedClasses.find( key );
+
+            if( it == generatedClasses.end() )
+            {
+                wxString className = wxString::Format( wxT( "PADS_NetRule_%u" ),
+                                                       ++generatedClassIndex );
+                std::shared_ptr<NETCLASS> kicadClass = std::make_shared<NETCLASS>( className );
+
+                if( association.clearance > 0 )
+                    kicadClass->SetClearance( scaleSize( association.clearance ) );
+
+                if( association.trackWidth > 0 )
+                    kicadClass->SetTrackWidth( scaleSize( association.trackWidth ) );
+
+                netSettings->SetNetclass( className, kicadClass );
+                it = generatedClasses.emplace( key, className ).first;
+            }
+
+            wxString netName = PADS_COMMON::ConvertInvertedNetName( association.forNetName );
+            wxString literalNetnamePattern = EscapeString( netName, CTX_REGEX );
+            netSettings->SetNetclassPatternAssignment( literalNetnamePattern, it->second );
+        }
+    }
+
+
+
 
     for( const PADS_IO::BIN_NET_CLASS_DEF& nc : netClasses )
     {
@@ -1088,15 +1353,33 @@ void PCB_IO_PADS_BINARY::buildPad( FOOTPRINT* aFootprint, const PADS_IO::PART_DE
                 {
                     // Note that neither the Kicad GUI nor the PADS importer currently supports these being
                     // different on different layers.
-
                     pad->Padstack().ForEachUniqueLayer(
                             [&]( PCB_LAYER_ID layer )
                             {
                                 pad->Padstack().ZoneConnection( layer ) = ZONE_CONNECTION::THERMAL;
-                            } );
 
-                    // TODO: the ASCII PADS importer also handles the spoke width, thermal gap, and spoke
-                    // angle here....
+                                if( stackLayer.thermal_spoke_width > 0 )
+                                {
+                                    pad->Padstack().ThermalSpokeWidth( layer ) =
+                                            scaleSize( stackLayer.thermal_spoke_width );
+                                }
+
+                                if( stackLayer.thermal_outer_diameter > stackLayer.sizeA )
+                                {
+                                    double gap =
+                                            ( stackLayer.thermal_outer_diameter - stackLayer.sizeA ) / 2.0;
+                                    int scaledGap = scaleSize( gap );
+
+                                    if( scaledGap > 0 )
+                                        pad->Padstack().ThermalGap( layer ) = scaledGap;
+                                }
+
+                                if( stackLayer.thermal_spoke_orientation != 0.0 )
+                                {
+                                    pad->Padstack().ThermalSpokeAngle( layer ) =
+                                            EDA_ANGLE( stackLayer.thermal_spoke_orientation, DEGREES_T );
+                                }
+                            } );
 
                     continue;
                 }
@@ -1901,8 +2184,6 @@ void PCB_IO_PADS_BINARY::loadZones()
         zone->SetIsFilled( true );
     }
 }
-
-
 
 
 std::map<wxString, PCB_LAYER_ID>

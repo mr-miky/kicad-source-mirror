@@ -1075,7 +1075,11 @@ types:
         repeat: eos
 
   saved_string_header_record:
-    doc: Saved DBD_StringHdr linking a stable string handle to its DBD_StringData slot.
+    doc: |
+      Saved DBD_StringHdr linking a stable string handle to its DBD_StringData
+      slot. Header records are 8 bytes. A stable header handle is formed from
+      the header page's saved allocation base plus the reconstructed 0x10-byte
+      runtime page header and the record offset within the page.
     seq:
       - id: saved_string_data_handle
         type: u4
@@ -1296,7 +1300,13 @@ types:
         type: u4
 
   saved_attribute_list_type_record:
-    doc: This is a 36-byte list specialization owning a counted AttributeTextItem list.
+    doc: |
+      This is a 36-byte list specialization owning a counted AttributeTextItem list.
+      `first_text_item_handle` and `num_text_items` define the list membership.
+      The member records form a circular intrusive list. For a live list, every
+      member's `owner_list_type_handle` points back to this record and adjacent
+      members are reciprocal through `next_text_item_handle` and
+      `previous_text_item_handle`.
     seq:
       - id: header
         type: saved_fixed_header_object_header
@@ -1308,7 +1318,15 @@ types:
         type: u4
 
   saved_attribute_text_item_record:
-    doc: This is a 48-byte named list item with intrusive links, owner type, and optional value binding.
+    doc: |
+      This is a 48-byte named list item with intrusive links, owner type, and
+      optional value binding.
+
+      `text_string_handle` is a stable Strings-controller header handle. It
+      resolves through an 8-byte DBD_StringHdr record to a DBD_StringData slot.
+      The saved string-page base refers to the original 64-KiB allocation. Live
+      payload addresses begin at `saved_page_base + 0x10`, after the reconstructed
+      16-byte runtime page header.
     seq:
       - id: header
         type: saved_fixed_header_object_header
@@ -1366,7 +1384,15 @@ types:
         type: u4
 
   saved_attribute_value_record:
-    doc: This is a 68-byte attribute value with owner links, type binding, value links, and optional text item.
+    doc: |
+      This is a 68-byte attribute value with owner links, type binding, value
+      links, and an optional text item.
+
+      For a LIST value (`value_kind == 0x6a` in the corresponding variable
+      member), `text_item_handle` identifies the selected AttributeTextItem.
+      The LIST ordinal is the zero-based position of that TextItem in the
+      owning AttributeTypeList circular member list; the displayed LIST value
+      is the selected TextItem's resolved `text_string_handle`.
     seq:
       - id: header
         type: saved_fixed_header_object_header
@@ -1803,8 +1829,12 @@ types:
 
   string_allocator_slot:
     doc: |
-      This is a capacity-framed string slot. `len_active_contents` is 0xFFFF for
-      a free slot. Otherwise, it gives the number of active bytes.
+      This is a capacity-framed DBD_StringData slot. `len_active_contents` is
+      0xFFFF for a free slot. Otherwise, it gives the number of active bytes.
+
+      A saved DBD_StringData handle is relocated against the page's
+      `saved_page_base + 0x10`, matching the reconstructed 16-byte runtime page
+      header used by the allocator.
 
       Active content is usually a NUL-terminated ASCII string. It can also
       contain binary controller values. Retained capacity is not padding.
@@ -2347,7 +2377,11 @@ types:
         doc: At +988, this field contains the value 8. This value is the length marker for the table below.
       - id: thermal_line_width
         type: s4
-        doc: At +992, this field contains THERLINEWID.
+        doc: |
+          At +992, this field contains THERLINEWID.
+          pads-walk v0.11 (SDB 0x2026):
+          Drilled-pad thermal spoke width in BASIC units (38100 per mil).
+          Physical section 3 offset 0x884; logical parameter offset 992.
       - id: fixed_flag_table
         type: s4
         repeat: expr
@@ -2372,7 +2406,11 @@ types:
         doc: At +1160, this field contains PADFILLWID.
       - id: thermal_smd_width
         type: s4
-        doc: At +1164, this field contains THERSMDWID.
+        doc: |
+          At +1164, this field contains THERSMDWID.
+          pads-walk v0.11 (SDB 0x2026):
+          SMT thermal spoke width in BASIC units (38100 per mil).
+          Physical section 3 offset 0x930; logical parameter offset 1164.
       - id: minimum_hatch_area
         type: s4
         doc: At +1168, this field contains the MINHATAREA or HATCHMODE value. It is zero.
@@ -2412,7 +2450,19 @@ types:
         doc: At +1256, this field contains an optional teardrop length threshold in BASIC units.
       - id: thermal_flags
         type: u4
-        doc: At +1260, this field contains THERFLAGS.
+        doc: |
+          At +1260, this field contains THERFLAGS.
+          pads-walk v0.11 (SDB 0x2026):
+          Physical section 3 offset 0x990; logical parameter offset 1260.
+          Drilled round mode uses bits 0 and 12 (low and high respectively):
+          0 diagonal, 1 orthogonal, 2 no connect, 3 flood over.
+          Candidate per-shape pairs: drilled square (1,13), rectangle (2,14),
+          oval (3,15); SMT round/square/rectangle/oval (4,16) through (7,19).
+          Individual shape assignments other than drilled round need further tests.
+          Bit 10 (0x400) enables routed pad thermals.
+          Bits 20..21 encode minimum drilled spokes; bits 22..23 encode minimum
+          SMT spokes. Raw 0,1,2,3 maps to 2,3,4,1 respectively.
+          Bits 8, 9, 11 and 24..31 remain unassigned by these experiments.
       - id: drill_oversize
         type: s4
         doc: At +1264, this field contains DRLOVERSIZE.
@@ -2430,7 +2480,16 @@ types:
         doc: At +1280, this field contains PLANERAD x1000.
       - id: plane_flags_packed
         type: u4
-        doc: At +1284, this field contains PLANEFLAGS packed bitfield.
+        doc: |
+          At +1284, this field contains PLANEFLAGS packed bitfield.
+          pads-walk v0.11 (SDB 0x2026):
+          Physical section 3 offset 0x9A8; logical parameter offset 1284.
+          Bit 16 (0x00010000) is Remove Isolated Copper, active high; it
+          matches the first Y/N token following the two ASC PLANEFLAGS modes.
+          Bit 1 is a candidate for saving outlines only (rather than all data).
+          The second ASC boolean is Remove Violating Thermal Spokes. Its SDB
+          location is unresolved; ASC changes were observed without a matching
+          binary settings change. Do not infer this option from viap_word_b.
       - id: component_height
         type: s4
         doc: At +1288, this field contains COMPHEIGHT.
@@ -2535,7 +2594,12 @@ types:
         if: _root.version >= 0x2021
       - id: viap_word_b
         type: u4
-        doc: At +1412, this field contains via-pattern packed word B. Its high byte is the constant value 0x0E.
+        doc: |
+          pads-walk v0.11 (SDB 0x2026):
+          At +1412, this is via-pattern packed word B (physical section 3
+          offset 0xA28). Values 0x0E000001 and 0x00000000 were observed.
+          The high byte is therefore not invariant. Its precise meaning is
+          unresolved; it is not a reliable Remove Violating Thermal Spokes flag.
         if: _root.version >= 0x2021
       - id: viap_flag
         type: s4
@@ -2562,6 +2626,22 @@ types:
           This is the truncated fifth auxiliary or CAM selector buffer. It has
           232 bytes in v0x2025 and 236 bytes in v0x2026 and v0x2027.
           Spare capacity is retained storage, not padding.
+    instances:
+      minimum_drilled_spokes:
+        value: '1 + (((thermal_flags >> 20) + 1) & 3)'
+        if: _root.version == 0x2026
+      minimum_smt_spokes:
+        value: '1 + (((thermal_flags >> 22) + 1) & 3)'
+        if: _root.version == 0x2026
+      routed_pad_thermals:
+        value: '(thermal_flags & 0x400) != 0'
+        if: _root.version == 0x2026
+      remove_isolated_copper:
+        value: '(plane_flags_packed & 0x00010000) != 0'
+        if: _root.version == 0x2026
+      drilled_round_thermal_mode_raw:
+        value: '(thermal_flags & 1) | ((thermal_flags >> 11) & 2)'
+        if: _root.version == 0x2026
 
   fixed_path_storage:
     doc: Fixed 260-byte filename, selector, or command buffer with retained capacity.
@@ -4134,7 +4214,13 @@ types:
         doc: 'At +52, this field contains -1 normal signal. >=1 1-based plane-assignment index.'
       - id: signal_flags
         type: s4
-        doc: 'At +56, this field contains raw PADS SIGFLAG.'
+        doc: |
+          At +56, this field contains raw PADS SIGFLAG.
+          pads-walk v0.12 (SDB 0x2026):
+          For modern 0x2026 section 23 records, logical +56 is physical +0x0C.
+          Mask 0x80000000 was set when the first explicit CONNECTION rule
+          was added on NET $$$2; a NET rule alone did not set it.
+          The general meaning of this marker is not yet established.
       - id: num_connections
         type: s4
         doc: |
@@ -4165,7 +4251,13 @@ types:
         doc: 'At +124, this field contains serialized object index/handle.'
       - id: net_controller_state_1
         type: s4
-        doc: 'At +128, this field contains net serialization state.'
+        doc: |
+          At +128, this field contains net serialization state.
+          pads-walk v0.11 (SDB 0x2026):
+          In modern 424-byte physical section 23 records, +0x80 is a candidate
+          plane layer mask; bit 1 represents layer 2, bit 2 layer 3.
+          Multiple bits can be set for one signal. Logical plane assignment
+          can persist when changing a layer from CAM to MIXED.
       - id: len_serialized_data
         type: s4
         doc: 'At +132, this field contains serialized byte-size of connection/route data.'
@@ -4386,7 +4478,13 @@ types:
           traversal ordinal/state value instead.
       - id: route_chain_state_0
         size: 12
-        doc: Bytes +24 through +35 contain the route-chain controller state.
+        doc: |
+          Bytes +24 through +35 contain the route-chain controller state.
+          pads-walk v0.12 (SDB 0x2026):
+          For the 0x2026 physical section 24 edge view, the DWORD at +0x3C
+          is a candidate relationship handle; this lies at logical +28 in
+          the next topology head. It changed from zero when an explicit
+          CONNECTION route rule was created. It is not a file offset.
       - id: end_x1
         type: s4
         doc: 'At +36, this field contains optional RAW endpoint X (else 0).'
@@ -4641,6 +4739,61 @@ types:
         type: u4
       - id: route_rule_fields
         size: '_root.version <= 0x2019 ? 24 : 32'
+        doc: |
+          pads-walk v0.12 (SDB 0x2026):
+          Physical 40-byte heap slot (v0x2026): +0x00 retained slot state,
+          +0x04 and +0x08 saved handles (exact target semantics not resolved),
+          +0x0C LENGTH_MINIMIZATION_TYPE, +0x10 ROUTE_PRIORITY,
+          +0x14 route option flags, +0x18 VALID_LAYER mask (bit n-1 = layer n),
+          +0x1C retained state, +0x20 signed MAX_NUMBER_OF_VIAS (-1 unlimited),
+          +0x24 retained state. These offsets are relative to the physical slot.
+          The two existing field names at +0x00/+0x04 are retained for ABI
+          compatibility; do not use them to identify a section 67 rule target.
+          Active-low masks: VIA_SHARE 0x4, SHOVE 0x800, RIPUP 0x2000,
+          AUTO_ROUTE 0x4000, SHOVE_PROTECTED 0x10000.
+          TRACE_SHARE uses the observed pair 0x1008: both clear = enabled,
+          both set = disabled. Mixed values remain unresolved.
+          Saved handle at +0x08 is a candidate via-type-set handle. The
+          VALID_VIA_TYPE member list is not decoded by these experiments.
+          Example: 0x0000500C (NET) vs 0x0001500C (CONNECTION) isolates
+          SHOVE_PROTECTED. The raw flags and all unassigned bits are preserved.
+    instances:
+      physical_route_option_flags:
+        value: '(route_rule_fields[12].as<u4> << 0) | (route_rule_fields[13].as<u4> << 8) | (route_rule_fields[14].as<u4> << 16) | (route_rule_fields[15].as<u4> << 24)'
+        if: _root.version == 0x2026
+      physical_valid_layer_mask:
+        value: '(route_rule_fields[16].as<u4> << 0) | (route_rule_fields[17].as<u4> << 8) | (route_rule_fields[18].as<u4> << 16) | (route_rule_fields[19].as<u4> << 24)'
+        if: _root.version == 0x2026
+      physical_max_number_of_vias:
+        value: '((route_rule_fields[24].as<u4> << 0) | (route_rule_fields[25].as<u4> << 8) | (route_rule_fields[26].as<u4> << 16) | (route_rule_fields[27].as<u4> << 24)).as<s4>'
+        if: _root.version == 0x2026
+      trace_share_pair_raw:
+        value: 'physical_route_option_flags & 0x1008'
+        if: _root.version == 0x2026
+      trace_share_pair_consistent:
+        value: 'trace_share_pair_raw == 0 or trace_share_pair_raw == 0x1008'
+        if: _root.version == 0x2026
+      trace_share_enabled:
+        value: 'trace_share_pair_raw == 0'
+        if: _root.version == 0x2026 and trace_share_pair_consistent
+      via_share_enabled:
+        value: '(physical_route_option_flags & 0x4) == 0'
+        if: _root.version == 0x2026
+      shove_enabled:
+        value: '(physical_route_option_flags & 0x800) == 0'
+        if: _root.version == 0x2026
+      ripup_enabled:
+        value: '(physical_route_option_flags & 0x2000) == 0'
+        if: _root.version == 0x2026
+      auto_route_enabled:
+        value: '(physical_route_option_flags & 0x4000) == 0'
+        if: _root.version == 0x2026
+      shove_protected_enabled:
+        value: '(physical_route_option_flags & 0x10000) == 0'
+        if: _root.version == 0x2026
+      route_option_flags_unassigned:
+        value: 'physical_route_option_flags & 0xfffe87f3'
+        if: _root.version == 0x2026
 
   section_47_paged_controller:
     seq:
@@ -4913,7 +5066,13 @@ types:
         doc: ASCII ROUTE_PRIORITY.
       - id: route_option_flags
         type: u4
-        doc: VIA_SHARE, TRACE_SHARE, AUTO_ROUTE, RIPUP, and SHOVE state.
+        doc: |
+          VIA_SHARE, TRACE_SHARE, AUTO_ROUTE, RIPUP, and SHOVE state.
+          pads-walk v0.12 (SDB 0x2026):
+          The controlled physical section 46 layout has its flags at +0x14.
+          The active-low masks are documented on section_46_heap_record.
+          This alternate logical 40-byte route-rule layout was not independently
+          validated by the v0.12 physical-slot experiments.
       - id: valid_layer_mask
         type: u4
         doc: Bit mask formed by the ASCII VALID_LAYER declarations.
@@ -5487,7 +5646,12 @@ types:
         doc: This is the first section 55 arc ordinal. May restart at an allocator-page boundary.
       - id: relationship_id
         type: s4
-        doc: Signed outline relationship identifier.
+        doc: |
+          Signed outline relationship identifier.
+          pads-walk v0.11 (SDB 0x2026):
+          For the controlled root POUROUT, physical +0x0C matched the zero-based
+          section 23 net ordinal (5 for $$$6); -1 was observed before association.
+          Do not generalize this interpretation to derived outline types.
       - id: object_handle
         type: s4
         doc: Database object handle.
@@ -5530,7 +5694,12 @@ types:
           ASCII names with a POR or ANP prefix. Free records can retain arbitrary bytes.
       - id: outline_type
         type: u4
-        doc: Type enum in the high byte. 0x32 POUROUT, 0x33 HATOUT, 0x34 VOIDOUT, others related outline types.
+        doc: |
+          Type enum in the high byte. 0x32 POUROUT, 0x33 HATOUT, 0x34 VOIDOUT, others related outline types.
+          pads-walk v0.11 (SDB 0x2026):
+          High byte at physical +0x57: 0x32 POUROUT, 0x33 HATOUT,
+          0x34 VOIDOUT, 0x35 PADTHERM, 0x36 VIATHERM. Derived objects
+          may be discarded on save and regenerated from the outline.
 
   section_53_outline_piece:
     doc: This is one 16-byte outline-geometry piece.
@@ -5544,7 +5713,12 @@ types:
         doc: Outline width in BASIC units.
       - id: piece_type
         type: u1
-        doc: The value 0x32 selects a polygon. The value 0x33 selects a circle.
+        doc: |
+          The value 0x32 selects a polygon. The value 0x33 selects a circle.
+          pads-walk v0.11 (SDB 0x2026):
+          0x34 is ASC SEG, used for thermal spokes. Flood Over can retain
+          SEG records with zero width and coincident endpoints; these are
+          valid serialized records, not necessarily drawable copper segments.
       - id: layer
         type: u1
         doc: This is a one-based PADS layer ordinal.
@@ -5870,7 +6044,14 @@ types:
           27 then gives the copper-layer group.
       - id: relationship_state
         size: 12
-        doc: Route-chain links and role flags.
+        doc: |
+          Route-chain links and role flags.
+          pads-walk v0.11 (SDB 0x2026):
+          The physical coordinate-first section 60 record has a candidate plane
+          connection mask at +0x10 (logical +49, within this byte array).
+          Bit 1 represents layer 2, bit 2 layer 3 in controlled CAM tests.
+          Observed on drilled pins and vias; not proof of actual filled copper
+          or full electrical connectivity. Preserve the existing raw state.
       - id: via_definition_index
         type: u1
       - id: pre_type_state
@@ -6142,7 +6323,13 @@ types:
         doc: This is the design-rule kind enum (0, 6, 0x29, 0x2a, 0x2d, 0x2e, 0x30, or 0x86).
       - id: rule_detail_handle
         type: u4
-        doc: This is the saved process-local relationship handle.
+        doc: |
+          This is the saved process-local relationship handle.
+          pads-walk v0.12 (SDB 0x2026):
+          For the controlled section 46 page, section 67 rule handles resolved
+          to slots using saved_page_base + 8 + slot_index * 40.
+          This is a candidate runtime page grid, not a byte offset and not
+          the raw saved handle stored inside the physical slot.
       - id: scope_a_type
         type: u4
         doc: |
@@ -6150,7 +6337,15 @@ types:
           0x42, and 0x4a.
       - id: scope_a_reference
         type: u4
-        doc: This is the first saved scope reference. The value 0x03000000 is the sentinel for the default scope.
+        doc: |
+          This is the first saved scope reference. The value 0x03000000 is the sentinel for the default scope.
+          pads-walk v0.12 (SDB 0x2026):
+          In the tested 0x2026 file, scope type 0x17 uses 0x17000000 + net
+          ordinal and type 0x18 uses 0x18000000 + connection ordinal.
+          Connection ordinals refer to section 24 physical edges, whose
+          part indices are at +0x18/+0x1C and terminal ordinals at +0x20/+0x24.
+          Verified: 0x18000001 = R4.2,R5.2; 0x18000002 = R5.2,R3.2.
+          Terminal ordinals need not equal displayed alphanumeric pin names.
       - id: scope_b_type
         type: u4
       - id: scope_b_reference
@@ -6269,7 +6464,16 @@ types:
         doc: These are the remaining display colors. There are 6 slots through v0x2021, 8 in v0x2022, and 12 from v0x2024.
       - id: flags
         type: s4
-        doc: This attribute bitfield is at +116 through v0x2021, +124 in v0x2022, and +140 thereafter. Bits 0 through 2 control routing, visibility, and selection.
+        doc: |
+          This attribute bitfield is at +116 through v0x2021, +124 in v0x2022, and +140 thereafter. Bits 0 through 2 control routing, visibility, and selection.
+          pads-walk v0.11 (SDB 0x2026):
+          The physical section 69 view starts 12 bytes before this logical
+          name-first record. The physical +0x00 flags word corresponds to
+          the preceding logical record flags (or controller lead-in for record 0).
+          In controlled numbered copper-layer tests, mask 0x30 gives
+          0x00 NONE, 0x10 CAM, 0x20 MIXED; 0x30 is unresolved.
+          Do not associate this word with the current logical name without
+          accounting for the record rotation.
       - id: layer_state_2
         type: s4
         doc: This layer-controller state is at +120 through v0x2021, +128 in v0x2022, and +144 thereafter. The last record can retain allocator contents.

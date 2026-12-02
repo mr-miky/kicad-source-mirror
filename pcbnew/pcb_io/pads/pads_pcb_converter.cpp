@@ -118,6 +118,13 @@ void PADS_PCB_CONVERTER::ConfigureSyntheticTestPoint( FOOTPRINT* aFootprint, PAD
 
     ConfigureTestPointPad( aPad );
 
+    // Synthetic test points must remain physically accessible.  Add the
+    // solder-mask opening on the same side as the copper pad.
+    const PCB_LAYER_ID maskLayer =
+            aCopperLayer == B_Cu ? B_Mask : F_Mask;
+
+    aPad->SetLayerSet( aPad->GetLayerSet().set( maskLayer ) );
+
     constexpr int SILK_STROKE_NM = 100000;
     constexpr int SILK_RADIAL_MARGIN_NM = 300000;
 
@@ -140,15 +147,14 @@ void PADS_PCB_CONVERTER::ConfigureSyntheticTestPoint( FOOTPRINT* aFootprint, PAD
 
     aFootprint->Add( circle );
 
-    // Debug aid: show the maximum free-text capture radius used by
-    // FindNearbyTestPointText().  This is intentionally very thin and
-    // lives on the same silk side as the synthetic test point.
+    // Show the maximum free-text capture radius used by
+    // FindNearbyTestPointText() on User.1, outside production silkscreen.
     constexpr int TP_CAPTURE_RADIUS_NM = 2500000;
     constexpr int TP_CAPTURE_STROKE_NM = 50000;
 
     PCB_SHAPE* captureCircle = new PCB_SHAPE( aFootprint );
     captureCircle->SetShape( SHAPE_T::CIRCLE );
-    captureCircle->SetLayer( silkLayer );
+    captureCircle->SetLayer( User_1 );
     captureCircle->SetCenter( center );
     captureCircle->SetEnd(
             VECTOR2I( center.x + TP_CAPTURE_RADIUS_NM, center.y ) );

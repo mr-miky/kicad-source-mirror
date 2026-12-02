@@ -61,6 +61,7 @@ enum class SECTION : int
     Placements = 22,     // part placements (112 B)
     Nets = 23,           // net records (424 B)
     Connections = 24,    // pin-pair topology records (68 B)
+    RoutingRules = 46,   // routing-option rule heap (40 B physical slots on 0x2026)
     ClearanceRules = 49, // clearance/design-rule heap
     PourTokensA = 52,    // pour-relation token streams
     PourTokensB = 53,
@@ -70,6 +71,7 @@ enum class SECTION : int
     RouteObjects = 62, // routed-subpath descriptors (48 B)
     RouteLayers = 63,  // active copper-layer ordinals (2 B)
     RouteCells = 64,   // routed-subpath point cells (12 B)
+    RuleAssociations = 67, // FOR/AGAINST design-rule associations (28 B)
     Clusters = 68,     // part-cluster (*CLUSTER*) controller (60 B/rec)
     LayerTable = 69,   // ODBLayer physical-stackup table (152 B/rec)
 };
@@ -116,6 +118,78 @@ struct NET_CLASS_RULE_EDGE
     int      layer = 0;
     size_t   off = 0;
 };
+
+/**
+ * One live physical section-46 routing-rule slot.
+ *
+ * The 0x2026 corpus uses 40-byte slots. The option bits below are the
+ * controlled-experiment mappings from pads-walk v0.12; all are active-low.
+ * TRACE_SHARE uses the coupled pair 0x00001008: both clear means enabled,
+ * both set means disabled, and either mixed state remains unresolved.
+ *
+ * Unknown option bits are deliberately retained in unmappedFlags.
+ */
+struct BIN_ROUTING_RULE_DEF
+{
+    size_t              physicalOffset = 0;
+    uint32_t            savedHandle04 = 0;
+    uint32_t            savedHandle08 = 0;
+
+    int32_t             lengthMinimizationType = 0;
+    int32_t             routePriority = 0;
+    uint32_t            optionFlags = 0;
+    uint32_t            validLayerMask = 0;
+    int32_t             maxNumberOfVias = -1;
+
+    bool                viaShare = false;
+    bool                shove = false;
+    bool                ripup = false;
+    bool                autoRoute = false;
+    bool                shoveProtected = false;
+    std::optional<bool> traceShare;
+
+    uint32_t            traceShareRaw = 0;
+    uint32_t            unmappedFlags = 0;
+};
+
+
+/**
+ * One physical section-67 FOR/AGAINST design-rule association.
+ *
+ * ruleKind is the rule-controller section number (46 == routing).
+ * For 0x2026 routing rules, routingRuleIndex is resolved through the
+ * section-26 page descriptor grid:
+ *
+ *     handle = allocation_begin + 8 + slot * 40
+ *
+ * Scope type 0x17 is NET and 0x18 is CONNECTION in the controlled corpus.
+ * The parser records the association but deliberately does not implement
+ * precedence between overlapping scopes.
+ */
+struct BIN_RULE_ASSOCIATION
+{
+    size_t                physicalOffset = 0;
+    uint32_t              ruleKind = 0;
+    uint32_t              ruleHandle = 0;
+    uint32_t              forType = 0;
+    uint32_t              forReference = 0;
+    uint32_t              againstType = 0;
+    uint32_t              againstReference = 0;
+    uint32_t              layer = 0;
+    std::optional<size_t> routingRuleIndex;
+    std::string           forLabel;
+    std::string           againstLabel;
+    std::string           forNetName;
+
+    bool                  hasClearanceValues = false;
+    int32_t               clearance = 0;
+    int32_t               viaClearance = 0;
+    int32_t               minTrackWidth = 0;
+    int32_t               trackWidth = 0;
+    int32_t               maxTrackWidth = 0;
+};
+
+
 
 /**
  * A PADS part cluster (named group of parts).
@@ -165,6 +239,8 @@ public:
     const std::vector<NET>&                  GetNets() const { return m_nets; }
     const std::vector<BIN_NET_CLASS_DEF>&    GetNetClasses() const { return m_netClasses; }
     const std::vector<DIFF_PAIR_DEF>&        GetDiffPairs() const { return m_diffPairs; }
+    const std::vector<BIN_ROUTING_RULE_DEF>& GetRoutingRules() const { return m_routingRules; }
+    const std::vector<BIN_RULE_ASSOCIATION>& GetRuleAssociations() const { return m_ruleAssociations; }
     const std::vector<ROUTE>&                GetRoutes() const { return m_routes; }
     const std::vector<TEXT>&                 GetTexts() const { return m_texts; }
     const std::vector<POUR>&                 GetPours() const { return m_pours; }
@@ -309,6 +385,15 @@ private:
     // self-pointers at +12/+16, joined to a net name via m_netSelfPtrToName. Inherit-default
     // pairs are not serialized, so coverage is limited to override pairs. v0x2027 only.
     void parseDiffPairs();
+
+    // Decode the verified 0x2026 physical section-46 routing-option slots.
+    // This pass preserves unknown bits and does not apply rule precedence.
+    void parseRoutingRules();
+
+    // Decode section 67 and join routing associations to section 46.
+    // No rule precedence is applied here.
+    void parseRuleAssociations();
+
     void parseRouteVertices();
 
     // Section-60 phase of parseRouteVertices: decode the via-junction ring, join each junction
@@ -534,6 +619,8 @@ private:
     std::map<uint32_t, std::string> m_netSelfPtrToName;
 
     std::vector<DIFF_PAIR_DEF> m_diffPairs;
+    std::vector<BIN_ROUTING_RULE_DEF> m_routingRules;
+    std::vector<BIN_RULE_ASSOCIATION> m_ruleAssociations;
 
     // Output data, same structs as the ASCII parser.
     PARAMETERS                        m_parameters;
