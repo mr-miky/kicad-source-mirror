@@ -1047,22 +1047,23 @@ void PCB_IO_PADS_BINARY::loadFootprints()
             if( attribute.width > 0 )
                 field->SetTextThickness( scaleSize( attribute.width ) );
 
-            VECTOR2I  offset( scaleSize( attribute.x ), -scaleSize( attribute.y ) );
-            EDA_ANGLE partAngle( padsPart.rotation, DEGREES_T );
-            RotatePoint( offset, partAngle );
+            // Placement-field coordinates are local to the PADS PARTDECAL.
+            // Keep the authored geometry in the footprint library frame and let
+            // FOOTPRINT::GetTransform() apply board placement and orientation.
+            VECTOR2I localOffset( scaleSize( attribute.x ), -scaleSize( attribute.y ) );
+            EDA_ANGLE localTextAngle( attribute.orientation, DEGREES_T );
 
-            EDA_ANGLE padsTextAngle( attribute.orientation + padsPart.rotation, DEGREES_T );
-            EDA_ANGLE textAngle = padsTextAngle;
+            // Absolute angle is only needed to determine whether PADS
+            // right-reading changes the displayed orientation by 180 degrees.
+            EDA_ANGLE padsTextAngle = localTextAngle + footprint->GetOrientation();
+            EDA_ANGLE displayTextAngle = padsTextAngle;
 
-            // PADS binary direct-import test v2.9: preserve PADS field anchor.
-            // A serialized placement-field bbox gives us enough information to fit
-            // font size.  X/Y + justification remain the authoritative text anchor.
-            VECTOR2I textShift( 0, 0 );
+            VECTOR2I localTextShift( 0, 0 );
 
             if( !padsRomansim && !attribute.has_bbox )
             {
-                textShift.x = -ADVANCED_CFG::GetCfg().m_PadsTextAnchorOffsetNm;
-                RotatePoint( textShift, textAngle );
+                localTextShift.x = -ADVANCED_CFG::GetCfg().m_PadsTextAnchorOffsetNm;
+                RotatePoint( localTextShift, localTextAngle );
             }
 
             const bool keepUpright =
@@ -1070,31 +1071,32 @@ void PCB_IO_PADS_BINARY::loadFootprints()
 
             if( keepUpright )
             {
-                while( textAngle > ANGLE_90 )
-                    textAngle -= ANGLE_180;
+                while( displayTextAngle > ANGLE_90 )
+                    displayTextAngle -= ANGLE_180;
 
-                while( textAngle <= -ANGLE_90 )
-                    textAngle += ANGLE_180;
+                while( displayTextAngle <= -ANGLE_90 )
+                    displayTextAngle += ANGLE_180;
             }
 
-            // PADS Romansim v3.6 anchor metric correction.
+            // Romansim anchor correction is local to the field.  The footprint
+            // transform supplies placement rotation and mirroring afterwards.
             if( padsRomansim )
             {
                 VECTOR2I metricShift = m_converter->GetPadsRomansimAnchorCorrection(
                         attribute.vjust, scaledSize, field->GetTextThickness(), attribute.mirrored );
-                RotatePoint( metricShift, padsTextAngle );
-                textShift += metricShift;
+                RotatePoint( metricShift, localTextAngle );
+                localTextShift += metricShift;
             }
 
-            EDA_ANGLE rightReadingDelta = textAngle - padsTextAngle;
+            EDA_ANGLE rightReadingDelta = displayTextAngle - padsTextAngle;
             rightReadingDelta.Normalize();
 
             const bool rightReadingFlipped180 =
                     attribute.right_reading == PADS_IO::RIGHT_READING::ANGLED
                     && ( rightReadingDelta == ANGLE_180 || rightReadingDelta == -ANGLE_180 );
 
-            field->SetPosition( footprint->GetPosition() + offset + textShift );
-            field->SetTextAngle( textAngle );
+            field->SetLibTextPos( localOffset + localTextShift );
+            field->SetLibTextAngle( localTextAngle );
 
             field->SetKeepUpright( keepUpright );
             field->SetVisible( attribute.visible );
