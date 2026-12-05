@@ -563,6 +563,14 @@ struct MODEL_PLACEMENT
     PART_TYPE_REFERENCE           partType;
     std::optional<GATE_REFERENCE> gate;
     DEFINITION_REFERENCE          definition;
+
+    // PADS hierarchical blocks use the normal PART/CAEDECAL placement
+    // infrastructure, but represent a child schematic sheet rather than a
+    // component.  childSheet is populated only when the child association can
+    // be established unambiguously.
+    bool                          hierarchical = false;
+    std::optional<SHEET_REFERENCE> childSheet;
+
     std::vector<PLACED_PIN_REFERENCE> pins;
     uint32_t                      unit = 1;
     SOURCE_STRING                 reference;
@@ -620,6 +628,12 @@ struct MODEL_NET
     SOURCE_PROVENANCE             source;
     SHEET_REFERENCE               sheet;
     SOURCE_STRING                 name;
+
+    // Exact outer PADS global-net record shared by sheet memberships.
+    // This is the stable electrical identity needed to bind a parent
+    // hierarchy terminal to the corresponding child OFFPAGE.
+    std::optional<uint32_t>       globalNetRecordIndex; ///< Exact outer PADS global-net record
+
     std::vector<MODEL_CONNECTION> connections;
     std::vector<SOURCE_PROPERTY>  properties;
 
@@ -690,6 +704,10 @@ struct MODEL_LABEL
 
     // Exact sheet-local MODEL_NET id, not a name guessed from geometry.
     std::optional<NET_ID>        netNameMemberNetId; // PADS_V15
+
+    // For an OFFPAGE label this is the exact outer PADS global-net record
+    // owning its connection.  Do not infer hierarchy from rendered text.
+    std::optional<uint32_t>      globalNetRecordIndex; ///< Owning OFFPAGE global-net record
 
     int                          symbolAngle = 0; ///< OFFPAGE orientation after mirror
     int                          angle = 0;       ///< Connector orientation after its mirror

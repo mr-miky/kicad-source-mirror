@@ -3441,6 +3441,14 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
             placement.gate = GATE_REFERENCE{ target.gate->id, source };
 
         placement.definition = { target.definition->id, source };
+
+        // v0x000D hierarchical sheet blocks have no component attribute
+        // group.  resolvePlacementTarget() has already verified that the
+        // 0xFFFFFFFF sentinel is used only with a $$ PARTTYPE.
+        placement.hierarchical =
+                aModel.version == 0x000D
+                && target.groupHandle == 0xFFFFFFFF;
+
         placement.unit = target.unitIndex + 1;
         placement.position = { decodeCoordinate( aDecode.cursor.U16At( offset + layout.x ) ),
                                decodeCoordinate( aDecode.cursor.U16At( offset + layout.y ) ), source };
@@ -3677,6 +3685,8 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                                   NET_MEMBERSHIP_BYTES, static_cast<int>( aDecode.sheetIndex ) );
                 net.sheet = { aModel.sheets[aDecode.sheetIndex].id, membershipSource };
                 net.name = global.name;
+                net.globalNetRecordIndex =
+                        static_cast<uint32_t>( globalRecord );
                 net.properties.push_back( sourceProperty(
                         wxS( "global_net_record" ), wxString::Format( wxS( "%llu" ), globalRecord ), global.source ) );
                 SOURCE_PROPERTY identity =
@@ -4395,6 +4405,7 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
             label.source = source;
             label.sheet = { aModel.sheets[aDecode.sheetIndex].id, source };
             label.text = ownerNet->name;
+            label.globalNetRecordIndex = ownerNet->globalNetRecordIndex;
             label.position = offpagePosition( aDecode, record, aModel.version );
 
             // Apply the PADS off-page mirror flags to the label direction.  The ASCII
@@ -5555,6 +5566,35 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
             if( placementDefinition == aIndex.definitions.end() )
                 throwValidationError( placement.definition.source, wxS( "unresolved placement definition" ) );
 
+            if( placement.childSheet )
+            {
+                if( !placement.hierarchical )
+                {
+                    throwValidationError(
+                            placement.childSheet->source,
+                            wxS( "ordinary placement references a child sheet" ) );
+                }
+
+                auto child =
+                        aIndex.sheets.find(
+                                placement.childSheet->id.Value() );
+
+                if( child == aIndex.sheets.end() )
+                {
+                    throwValidationError(
+                            placement.childSheet->source,
+                            wxS( "hierarchical placement references an unknown child sheet" ) );
+                }
+
+                if( !child->second->parent
+                    || child->second->parent->id != placement.sheet.id )
+                {
+                    throwValidationError(
+                            placement.childSheet->source,
+                            wxS( "hierarchical placement child has the wrong parent sheet" ) );
+                }
+            }
+
             for( const PIN_REFERENCE& pin : placement.pins )
             {
                 auto owner = aIndex.pinOwners.find( pin.id.Value() );
@@ -5937,91 +5977,306 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                        const std::vector<MODEL_FIELD>& aTitleFields, PADS_SCH_MODEL& aModel )
     {
         const size_t sheetIndexOffset = outerControllerOffset( aSdb, 3 );
-        auto         sheetBlocks = aSdb.Blocks()
+        const size_t sheetCount = aSdb.Pools()[3].count;
+
+        auto sheetBlocks = aSdb.Blocks()
                            | std::views::filter(
                                    []( const SCH_SDB_BLOCK& aBlock )
                                    {
                                        return aBlock.kind == SCH_SDB_BLOCK_KIND::SHEET;
                                    } );
+
+        struct RAW_SHEET_DIRECTORY_ENTRY
+        {
+            int16_t sheetNumber = -1;
+            int16_t parentNumber = -1;
+            int16_t nameSuffix = -1;
+        };
+
+        std::vector<RAW_SHEET_DIRECTORY_ENTRY> rawSheets;
+        rawSheets.reserve( sheetCount );
+
+        std::map<int16_t, std::vector<size_t>> sheetRecordsByNumber;
+
+        /*
+         * Validate the physical directory first.
+         *
+         * PADS Logic v0x000D does not provide a suitable stable object ID in
+         * the sheet-number word: unnumbered sheets may use -1, which is also
+         * the no-parent sentinel.  Use the physical directory ordinal as the
+         * model identity and preserve the authored sheet number separately.
+         */
         auto sheetBlock = sheetBlocks.begin();
 
-        for( size_t index = 0; index < aSdb.Pools()[3].count; ++index, ++sheetBlock )
+        for( size_t index = 0; index < sheetCount; ++index, ++sheetBlock )
         {
-            size_t            recordOffset = sheetIndexOffset + index * SHEET_RECORD_BYTES;
-            SOURCE_PROVENANCE provenance = sourceAt( aSourceName, aModel.version, wxS( "sheet" ), 3, index,
-                                                     recordOffset, SHEET_RECORD_BYTES, static_cast<int>( index ) );
+            const size_t recordOffset =
+                    sheetIndexOffset + index * SHEET_RECORD_BYTES;
 
-            if( sheetBlock == sheetBlocks.end() || aCursor.U32At( recordOffset ) != sheetBlock->offset
+            SOURCE_PROVENANCE provenance =
+                    sourceAt( aSourceName, aModel.version, wxS( "sheet" ),
+                              3, index, recordOffset, SHEET_RECORD_BYTES,
+                              static_cast<int>( index ) );
+
+            if( sheetBlock == sheetBlocks.end()
+                || aCursor.U32At( recordOffset ) != sheetBlock->offset
                 || aCursor.U32At( recordOffset + 4 ) != sheetBlock->bytes )
             {
-                throwDecodeError( provenance, wxS( "sheet-index record references the wrong SDB object class" ) );
+                throwDecodeError(
+                        provenance,
+                        wxS( "sheet-index record references the wrong SDB object class" ) );
             }
+
+            RAW_SHEET_DIRECTORY_ENTRY raw;
+            raw.sheetNumber =
+                    static_cast<int16_t>(
+                            aCursor.U16At( recordOffset + 8 ) );
+            raw.parentNumber =
+                    static_cast<int16_t>(
+                            aCursor.U16At( recordOffset + 10 ) );
+            raw.nameSuffix =
+                    static_cast<int16_t>(
+                            aCursor.U16At( recordOffset + 12 ) );
+
+            rawSheets.push_back( raw );
+
+            if( aModel.version == 0x000D )
+                sheetRecordsByNumber[raw.sheetNumber].push_back( index );
+        }
+
+        for( size_t index = 0; index < sheetCount; ++index )
+        {
+            const size_t recordOffset =
+                    sheetIndexOffset + index * SHEET_RECORD_BYTES;
+
+            SOURCE_PROVENANCE provenance =
+                    sourceAt( aSourceName, aModel.version, wxS( "sheet" ),
+                              3, index, recordOffset, SHEET_RECORD_BYTES,
+                              static_cast<int>( index ) );
+
+            const RAW_SHEET_DIRECTORY_ENTRY& raw = rawSheets[index];
 
             constexpr size_t nameOffset = 14;
 
-            // In PADS Logic v0x000D these are hierarchy fields, not fixed
-            // object-class sentinels.  The parent is a controller-3 record
-            // index (0xFFFF means top level).  The qualifier identifies a
-            // repeated child instance and can also be 0xFFFF (unspecified).
-            const uint16_t parentRecord = aCursor.U16At( recordOffset + 10 );
-            const uint16_t instanceQualifier = aCursor.U16At( recordOffset + 12 );
-
-            if( parentRecord != 0xFFFF && parentRecord >= aSdb.Pools()[3].count )
-                throwDecodeError( provenance, wxS( "sheet parent record index leaves controller 3" ) );
-
-            if( parentRecord == index )
-                throwDecodeError( provenance, wxS( "sheet cannot be its own parent" ) );
-
-            if( parentRecord == 0xFFFF && instanceQualifier != 0xFFFF )
-                throwDecodeError( provenance, wxS( "top-level sheet has an unexpected instance qualifier" ) );
-
             size_t nameEnd = recordOffset + nameOffset;
 
-            while( nameEnd < recordOffset + SHEET_RECORD_BYTES && aBytes[nameEnd] != 0 )
+            while( nameEnd < recordOffset + SHEET_RECORD_BYTES
+                   && aBytes[nameEnd] != 0 )
+            {
                 ++nameEnd;
+            }
 
             if( nameEnd == recordOffset + SHEET_RECORD_BYTES )
                 throwDecodeError( provenance, wxS( "unterminated sheet name" ) );
 
-            std::vector<uint8_t> nameBytes( aBytes.begin() + recordOffset + nameOffset, aBytes.begin() + nameEnd );
-            SOURCE_PROVENANCE    nameSource = provenance;
+            std::vector<uint8_t> nameBytes(
+                    aBytes.begin() + recordOffset + nameOffset,
+                    aBytes.begin() + nameEnd );
+
+            SOURCE_PROVENANCE nameSource = provenance;
             nameSource.absoluteOffset += nameOffset;
             nameSource.length = nameBytes.size();
 
             MODEL_SHEET sheet;
-            sheet.id = SHEET_ID( aCursor.U16At( recordOffset + 8 ) );
+
+            /*
+             * v0x000D model identity is physical directory identity.
+             * Keep the legacy v0x0009 interpretation untouched until the same
+             * relationship has been established independently for that format.
+             */
+            if( aModel.version == 0x000D )
+                sheet.id = SHEET_ID( index + 1 );
+            else
+                sheet.id = SHEET_ID( aCursor.U16At( recordOffset + 8 ) );
+
             sheet.index = index;
             sheet.source = provenance;
-            sheet.name = PADS_SCH_BINARY_PARSER::DecodeString( nameBytes, DEFAULT_CODE_PAGE, nameSource,
-                                                               aModel.diagnostics );
+
+            sheet.name =
+                    PADS_SCH_BINARY_PARSER::DecodeString(
+                            nameBytes, DEFAULT_CODE_PAGE, nameSource,
+                            aModel.diagnostics );
+
+            /*
+             * v0x000D +0x0C is a signed numeric name suffix.
+             * Example:
+             *
+             *     base "MIC_IN_" + suffix 0 -> "MIC_IN_0"
+             *
+             * -1 means no suffix in the observed corpus.
+             */
+            if( aModel.version == 0x000D
+                && !sheet.name.text.empty()
+                && raw.nameSuffix >= 0 )
+            {
+                sheet.name.text +=
+                        wxString::Format( wxS( "%d" ), raw.nameSuffix );
+            }
 
             if( sheet.name.text.empty() )
                 sheet.name.text = wxS( "$$$NONE" );
 
-            if( parentRecord != 0xFFFF )
+            if( aModel.version == 0x000D )
             {
-                const size_t parentOffset = sheetIndexOffset + parentRecord * SHEET_RECORD_BYTES;
-                const uint16_t parentId = aCursor.U16At( parentOffset + 8 );
+                SOURCE_PROVENANCE numberSource = provenance;
+                numberSource.absoluteOffset += 8;
+                numberSource.length = 2;
+
+                sheet.properties.push_back(
+                        sourceProperty(
+                                wxS( "raw_sheet_number" ),
+                                wxString::Format(
+                                        wxS( "%d" ), raw.sheetNumber ),
+                                numberSource ) );
+
                 SOURCE_PROVENANCE parentSource = provenance;
                 parentSource.absoluteOffset += 10;
                 parentSource.length = 2;
 
-                if( parentId == 0 || parentId == 0xFFFF || parentId == sheet.id.Value() )
-                    throwDecodeError( parentSource, wxS( "sheet parent has invalid sheet identity" ) );
+                sheet.properties.push_back(
+                        sourceProperty(
+                                wxS( "raw_parent_sheet_number" ),
+                                wxString::Format(
+                                        wxS( "%d" ), raw.parentNumber ),
+                                parentSource ) );
 
-                sheet.parent = SHEET_REFERENCE{ SHEET_ID( parentId ), parentSource };
+                SOURCE_PROVENANCE suffixSource = provenance;
+                suffixSource.absoluteOffset += 12;
+                suffixSource.length = 2;
+
+                sheet.properties.push_back(
+                        sourceProperty(
+                                wxS( "raw_sheet_name_suffix" ),
+                                wxString::Format(
+                                        wxS( "%d" ), raw.nameSuffix ),
+                                suffixSource ) );
+
+                /*
+                 * -1 is the observed no-parent sentinel.  For a numbered
+                 * parent, resolve by the authored sheet number, but only when
+                 * the match is unique.  Never silently choose between
+                 * duplicate sheet numbers.
+                 */
+                if( raw.parentNumber != -1 )
+                {
+                    auto parentRecords =
+                            sheetRecordsByNumber.find( raw.parentNumber );
+
+                    if( parentRecords == sheetRecordsByNumber.end()
+                        || parentRecords->second.empty() )
+                    {
+                        throwDecodeError(
+                                parentSource,
+                                wxS( "sheet parent number does not resolve" ) );
+                    }
+
+                    if( parentRecords->second.size() != 1 )
+                    {
+                        throwDecodeError(
+                                parentSource,
+                                wxS( "sheet parent number is ambiguous" ) );
+                    }
+
+                    const size_t parentIndex =
+                            parentRecords->second.front();
+
+                    if( parentIndex == index )
+                    {
+                        throwDecodeError(
+                                parentSource,
+                                wxS( "sheet cannot be its own parent" ) );
+                    }
+
+                    sheet.parent =
+                            SHEET_REFERENCE{
+                                SHEET_ID( parentIndex + 1 ),
+                                parentSource
+                            };
+                }
             }
-
-            if( instanceQualifier != 0xFFFF )
+            else
             {
-                SOURCE_PROVENANCE qualifierSource = provenance;
-                qualifierSource.absoluteOffset += 12;
-                qualifierSource.length = 2;
-                SOURCE_PROPERTY qualifier = sourceProperty(
-                        wxS( "raw_sheet_instance_qualifier" ),
-                        wxString::Format( wxS( "%u" ), instanceQualifier ), qualifierSource );
-                qualifier.disposition = PROPERTY_DISPOSITION::PRESERVED;
-                sheet.properties.push_back( std::move( qualifier ) );
+                /*
+                 * Historical v0x0009 path: retain the previous interpretation.
+                 */
+                const uint16_t parentRecord =
+                        aCursor.U16At( recordOffset + 10 );
+
+                const uint16_t instanceQualifier =
+                        aCursor.U16At( recordOffset + 12 );
+
+                if( parentRecord != 0xFFFF
+                    && parentRecord >= sheetCount )
+                {
+                    throwDecodeError(
+                            provenance,
+                            wxS( "sheet parent record index leaves controller 3" ) );
+                }
+
+                if( parentRecord == index )
+                {
+                    throwDecodeError(
+                            provenance,
+                            wxS( "sheet cannot be its own parent" ) );
+                }
+
+                if( parentRecord == 0xFFFF
+                    && instanceQualifier != 0xFFFF )
+                {
+                    throwDecodeError(
+                            provenance,
+                            wxS( "top-level sheet has an unexpected instance qualifier" ) );
+                }
+
+                if( parentRecord != 0xFFFF )
+                {
+                    const size_t parentOffset =
+                            sheetIndexOffset
+                            + parentRecord * SHEET_RECORD_BYTES;
+
+                    const uint16_t parentId =
+                            aCursor.U16At( parentOffset + 8 );
+
+                    SOURCE_PROVENANCE parentSource = provenance;
+                    parentSource.absoluteOffset += 10;
+                    parentSource.length = 2;
+
+                    if( parentId == 0
+                        || parentId == 0xFFFF
+                        || parentId == sheet.id.Value() )
+                    {
+                        throwDecodeError(
+                                parentSource,
+                                wxS( "sheet parent has invalid sheet identity" ) );
+                    }
+
+                    sheet.parent =
+                            SHEET_REFERENCE{
+                                SHEET_ID( parentId ),
+                                parentSource
+                            };
+                }
+
+                if( instanceQualifier != 0xFFFF )
+                {
+                    SOURCE_PROVENANCE qualifierSource = provenance;
+                    qualifierSource.absoluteOffset += 12;
+                    qualifierSource.length = 2;
+
+                    SOURCE_PROPERTY qualifier =
+                            sourceProperty(
+                                    wxS( "raw_sheet_instance_qualifier" ),
+                                    wxString::Format(
+                                            wxS( "%u" ),
+                                            instanceQualifier ),
+                                    qualifierSource );
+
+                    qualifier.disposition =
+                            PROPERTY_DISPOSITION::PRESERVED;
+
+                    sheet.properties.push_back(
+                            std::move( qualifier ) );
+                }
             }
 
             sheet.pageSize = aModel.settings.pageSize;
@@ -6031,11 +6286,13 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                     aModel.settings.defaultBusCornerOffset;
             sheet.titleBlockFields = aTitleFields;
 
-            auto title = std::ranges::find_if( sheet.titleBlockFields,
-                                               []( const MODEL_FIELD& aField )
-                                               {
-                                                   return aField.name.text == wxS( "Title" );
-                                               } );
+            auto title =
+                    std::ranges::find_if(
+                            sheet.titleBlockFields,
+                            []( const MODEL_FIELD& aField )
+                            {
+                                return aField.name.text == wxS( "Title" );
+                            } );
 
             if( title != sheet.titleBlockFields.end() )
                 sheet.title = title->value;
@@ -6043,7 +6300,6 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
             aModel.sheets.push_back( std::move( sheet ) );
         }
     }
-
 
     void decodeFreeText( const std::vector<uint8_t>& aBytes, const PADS_IO::BINARY_CURSOR& aCursor,
                          const wxString& aSourceName, size_t aSheetIndex, size_t aTextBase, uint32_t aTextCount,
@@ -6216,6 +6472,84 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
             decodePlacements( aBytes, aCursor, block, sheetIndex, aSourceName, *placementData, aModel );
             decodeConnectivity( aBytes, aCursor, block, sheetIndex, aSourceName, *connectivityData, aModel );
             ++sheetIndex;
+        }
+    }
+
+
+    void resolveHierarchicalSheetBindings( PADS_SCH_MODEL& aModel )
+    {
+        if( aModel.version != 0x000D )
+            return;
+
+        std::unordered_map<uint32_t, const MODEL_PART_TYPE*> partTypes;
+
+        for( const MODEL_PART_TYPE& partType : aModel.partTypes )
+            partTypes.emplace( partType.id.Value(), &partType );
+
+        for( MODEL_PLACEMENT& placement : aModel.placements )
+        {
+            if( !placement.hierarchical )
+                continue;
+
+            auto partType = partTypes.find( placement.partType.id.Value() );
+
+            if( partType == partTypes.end() )
+                continue;
+
+            wxString expectedPartType = wxS( "$$" );
+            expectedPartType += placement.reference.text;
+
+            /*
+             * The native direct PART-to-SHT pointer is still unresolved.
+             * sch-walk established the following correlation for the current
+             * v0x000D corpus:
+             *
+             *   - componentGroup == 0xFFFFFFFF;
+             *   - PARTTYPE == "$$" + placement reference;
+             *   - child name == placement reference;
+             *   - child parent == sheet containing the placement.
+             *
+             * Exactly one candidate is required.  Never guess when the
+             * association is absent or ambiguous.
+             */
+            if( partType->second->name.text != expectedPartType )
+                continue;
+
+            MODEL_SHEET* candidate = nullptr;
+            size_t       candidateCount = 0;
+
+            for( MODEL_SHEET& child : aModel.sheets )
+            {
+                if( !child.parent
+                    || child.parent->id != placement.sheet.id
+                    || child.name.text != placement.reference.text )
+                {
+                    continue;
+                }
+
+                candidate = &child;
+                ++candidateCount;
+            }
+
+            if( candidateCount == 1 )
+            {
+                placement.childSheet =
+                        SHEET_REFERENCE{
+                            candidate->id,
+                            placement.reference.source
+                        };
+            }
+            else
+            {
+                aModel.diagnostics.push_back(
+                        { RPT_SEVERITY_WARNING,
+                          placement.source,
+                          candidateCount == 0
+                                  ? wxS( "hierarchical placement has no uniquely matching child sheet; "
+                                         "preserving it as an ordinary placement" )
+                                  : wxS( "hierarchical placement matches multiple child sheets; "
+                                         "preserving it as an ordinary placement" ) } );
+            }
         }
     }
 
@@ -8802,6 +9136,7 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
 
     decodeSheets( aBytes, cursor, sdb, aSourceName, titleFields, model );
     decodeSheetBlocks( aBytes, cursor, sdb, aSourceName, model );
+    resolveHierarchicalSheetBindings( model );
     decodeOleImages( aBytes, sdb, aSourceName, model );
     inheritDefaultSystemFonts( model );
     assignFieldIds( model );

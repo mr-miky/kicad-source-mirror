@@ -37,6 +37,7 @@
 #include <sch_screen.h>
 #include <sch_shape.h>
 #include <sch_sheet.h>
+#include <sch_sheet_pin.h>
 #include <sch_sheet_path.h>
 #include <sch_symbol.h>
 #include <sch_text.h>
@@ -369,7 +370,7 @@ namespace
 
 
     // Each library orders its off-page decals freely, so the side comes from the decal outline around its origin
-    void applyOffpageDirection( SCH_GLOBALLABEL* aLabel, const MODEL_LABEL& aSource,
+    void applyOffpageDirection( SCH_LABEL_BASE* aLabel, const MODEL_LABEL& aSource,
                                 const MODEL_SYMBOL_DEFINITION& aDecal )
     {
         int64_t minX = std::numeric_limits<int64_t>::max();
@@ -424,7 +425,7 @@ namespace
     }
 
 
-    void fitOffpageBodyHeight( SCH_GLOBALLABEL* aLabel, const MODEL_LABEL& aSource )
+    void fitOffpageBodyHeight( SCH_LABEL_BASE* aLabel, const MODEL_LABEL& aSource )
     {
         if( !aLabel || aSource.offpageBodyHeight <= 0 )
             return;
@@ -984,9 +985,13 @@ namespace
     {
         using POINT_KEY = std::tuple<uint32_t, int64_t, int64_t>;
         using SHEET_POINT_KEY = std::tuple<uint32_t, int64_t, int64_t>;
+        using PLACEMENT_PIN_KEY = std::pair<PLACEMENT_ID, PIN_ID>;
 
         explicit MODEL_INDEX( const PADS_SCH_MODEL& aModel )
         {
+            for( const MODEL_SHEET& sheet : aModel.sheets )
+                sheetsById.emplace( sheet.id, &sheet );
+
             for( const MODEL_PLACEMENT& placement : aModel.placements )
                 placementsBySheet[placement.sheet.id].push_back( &placement );
 
@@ -1003,6 +1008,25 @@ namespace
                         {
                             connectedPinPointsBySheet[net.sheet.id].insert(
                                     { endpoint.point.x, endpoint.point.y } );
+
+                            if( endpoint.placement && endpoint.pin )
+                            {
+                                const PLACEMENT_PIN_KEY key{
+                                    endpoint.placement->id,
+                                    endpoint.pin->id
+                                };
+
+                                auto [owner, inserted] =
+                                        netsByPlacementPin.emplace( key, &net );
+
+                                if( !inserted && owner->second != &net )
+                                {
+                                    THROW_IO_ERROR(
+                                            FormatParserError(
+                                                    endpoint.source,
+                                                    wxS( "placement pin belongs to multiple source nets" ) ) );
+                                }
+                            }
                         }
                     }
 
@@ -1065,6 +1089,7 @@ namespace
             return found == aMap.end() ? empty : found->second;
         }
 
+        std::map<SHEET_ID, const MODEL_SHEET*>                       sheetsById;
         std::map<SHEET_ID, std::vector<const MODEL_PLACEMENT*>>      placementsBySheet;
         std::map<SHEET_ID, std::vector<const MODEL_NET*>>            netsBySheet;
         std::map<SHEET_ID, std::vector<const MODEL_BUS*>>            busesBySheet;
@@ -1077,11 +1102,23 @@ namespace
         std::map<POINT_KEY, std::vector<SOURCE_POINT>>               endpointAdjacency;
         std::map<SHEET_POINT_KEY, std::vector<SOURCE_POINT>>         endpointAdjacencyBySheet;
         std::map<SHEET_ID, std::set<std::pair<int64_t, int64_t>>>    connectedPinPointsBySheet;
+        std::map<PLACEMENT_PIN_KEY, const MODEL_NET*>                          netsByPlacementPin;
 
         std::map<DEFINITION_ID, const MODEL_SYMBOL_DEFINITION*>                definitionsById;
         std::map<PART_TYPE_ID, const MODEL_PART_TYPE*>                         partTypesById;
         std::map<DEFINITION_ID, std::map<PIN_ID, const MODEL_PIN_DEFINITION*>> pinsByDefinition;
     };
+
+
+    const MODEL_SHEET& sheetById( const MODEL_INDEX& aIndex, SHEET_ID aId )
+    {
+        auto sheet = aIndex.sheetsById.find( aId );
+
+        if( sheet == aIndex.sheetsById.end() )
+            THROW_IO_ERROR( wxS( "resolved sheet is missing during schematic staging" ) );
+
+        return *sheet->second;
+    }
 
 
     const MODEL_SYMBOL_DEFINITION& definitionById( const MODEL_INDEX& aIndex, DEFINITION_ID aId )
@@ -1944,6 +1981,26 @@ namespace
                 THROW_IO_ERROR( wxS( "staged child sheet filenames are not unique" ) );
         }
 
+        static size_t ValidateSheetTree(
+                const SCH_SHEET* aSheet,
+                std::set<wxString>& aFilenames )
+        {
+            ValidateChildSheet( aSheet, aFilenames );
+
+            size_t count = 1;
+
+            for( SCH_ITEM* item :
+                 aSheet->GetScreen()->Items().OfType( SCH_SHEET_T ) )
+            {
+                count += ValidateSheetTree(
+                        static_cast<const SCH_SHEET*>( item ),
+                        aFilenames );
+            }
+
+            return count;
+        }
+
+
         void Validate( bool aAppending ) const
         {
             if( replacementEmbeddedFiles
@@ -1959,21 +2016,35 @@ namespace
             if( topLevelCache )
             {
                 if( replacementScreen || appendCache || topLevelOwners.empty()
-                    || topLevelOwners.size() != topLevelSheets.size() || topLevelSheets.size() != result.counts.sheets )
+                    || topLevelOwners.size() != topLevelSheets.size() )
                 {
                     THROW_IO_ERROR( wxS( "top-level sheet staging has invalid ownership" ) );
                 }
 
+                std::set<wxString> filenames;
+                size_t             stagedSheetCount = 0;
+
                 for( const std::unique_ptr<SCH_SHEET>& sheet : topLevelOwners )
                 {
-                    if( !sheet || !sheet->GetScreen() || !sheet->GetScreen()->Items().OfType( SCH_SHEET_T ).empty() )
-                        THROW_IO_ERROR( wxS( "staged top-level sheet has invalid content" ) );
+                    if( !sheet )
+                        THROW_IO_ERROR( wxS( "staged top-level sheet is missing" ) );
 
-                    ValidateScreen( sheet->GetScreen() );
+                    stagedSheetCount +=
+                            ValidateSheetTree( sheet.get(), filenames );
                 }
 
-                if( hierarchy.size() != topLevelSheets.size() || !replacementCurrentSheet || !connectionGraph )
-                    THROW_IO_ERROR( wxS( "top-level sheet staging has incomplete hierarchy state" ) );
+                if( stagedSheetCount != result.counts.sheets )
+                {
+                    THROW_IO_ERROR(
+                            wxS( "staged hierarchy does not represent every source sheet" ) );
+                }
+
+                if( hierarchy.size() != result.counts.sheets
+                    || !replacementCurrentSheet || !connectionGraph )
+                {
+                    THROW_IO_ERROR(
+                            wxS( "top-level sheet staging has incomplete hierarchy state" ) );
+                }
 
                 return;
             }
@@ -2262,8 +2333,12 @@ namespace
     }
 
 
-    void stageSheetContent( STAGED_SCHEMATIC& aStaged, const MODEL_INDEX& aIndex,
-                            const MODEL_SHEET& aSourceSheet, SCH_SCREEN* aScreen, const SCH_SHEET_PATH& aPath )
+    void stageSheetContent(
+            STAGED_SCHEMATIC& aStaged, const MODEL_INDEX& aIndex,
+            const MODEL_SHEET& aSourceSheet, SCH_SCREEN* aScreen,
+            const SCH_SHEET_PATH& aPath,
+            const std::set<PLACEMENT_ID>* aMaterializedHierarchyPlacements = nullptr,
+            const std::set<const MODEL_LABEL*>* aHierarchicalOffpageLabels = nullptr )
     {
         PAGE_INFO page = pageInfo( aSourceSheet );
         aScreen->SetPageSettings( page );
@@ -2284,8 +2359,15 @@ namespace
 
         std::set<std::pair<int, int>> noConnectPoints;
 
-        for( const MODEL_PLACEMENT* placement : MODEL_INDEX::ForSheet( aIndex.placementsBySheet, aSourceSheet.id ) )
+        for( const MODEL_PLACEMENT* placement :
+             MODEL_INDEX::ForSheet( aIndex.placementsBySheet, aSourceSheet.id ) )
         {
+            if( aMaterializedHierarchyPlacements
+                && aMaterializedHierarchyPlacements->contains( placement->id ) )
+            {
+                continue;
+            }
+
             std::unique_ptr<SCH_SYMBOL> symbol =
                     makeSymbol( aStaged.librarySymbolVariants, aIndex, *placement, aPath, pageHeight,
                                 aStaged.result.diagnostics );
@@ -3224,6 +3306,10 @@ namespace
                 adjacentWirePoint = &adjacency->second.front();
             }
 
+            const bool hierarchicalOffpage =
+                    aHierarchicalOffpageLabels
+                    && aHierarchicalOffpageLabels->contains( labelPointer );
+
             std::unique_ptr<SCH_ITEM> item;
 
             switch( label.kind )
@@ -3235,9 +3321,22 @@ namespace
 
             case MODEL_LABEL_KIND::GLOBAL:
             {
-                if( label.netNameBusEntryRecordIndex
-                    || ( label.netNameMemberNetId
-                         && v15LocalMemberNets.contains( *label.netNameMemberNetId ) ) )
+                if( hierarchicalOffpage )
+                {
+                    auto hierarchicalLabel =
+                            std::make_unique<SCH_HIERLABEL>(
+                                    v14LabelPosition,
+                                    label.text.text );
+
+                    hierarchicalLabel->SetShape(
+                            LABEL_FLAG_SHAPE::L_UNSPECIFIED );
+
+                    item = std::move( hierarchicalLabel );
+                }
+                else if( label.netNameBusEntryRecordIndex
+                         || ( label.netNameMemberNetId
+                              && v15LocalMemberNets.contains(
+                                      *label.netNameMemberNetId ) ) )
                 {
                     // NETNAMES attached to a PADS bus entry is a normal
                     // member-net label, not an off-page/global label.
@@ -3248,8 +3347,12 @@ namespace
                 {
                     auto globalLabel =
                             std::make_unique<SCH_GLOBALLABEL>(
-                                    v14LabelPosition, label.text.text );
-                    globalLabel->SetShape( LABEL_FLAG_SHAPE::L_UNSPECIFIED );
+                                    v14LabelPosition,
+                                    label.text.text );
+
+                    globalLabel->SetShape(
+                            LABEL_FLAG_SHAPE::L_UNSPECIFIED );
+
                     item = std::move( globalLabel );
                 }
 
@@ -3320,13 +3423,30 @@ namespace
                 }
             }
 
-            if( label.kind == MODEL_LABEL_KIND::GLOBAL && label.definition.id.IsValid() )
+            if( label.kind == MODEL_LABEL_KIND::GLOBAL
+                && label.definition.id.IsValid() )
             {
-                auto* globalLabel = static_cast<SCH_GLOBALLABEL*>( item.get() );
+                auto* offpageLabel =
+                        dynamic_cast<SCH_LABEL_BASE*>( item.get() );
 
-                applyOffpageDirection( globalLabel, label,
-                                       definitionById( aIndex, label.definition.id ) );
-                fitOffpageBodyHeight( globalLabel, label );
+                if( !offpageLabel )
+                {
+                    THROW_IO_ERROR(
+                            FormatParserError(
+                                    label.source,
+                                    wxS( "off-page label materialized as an incompatible KiCad item" ) ) );
+                }
+
+                applyOffpageDirection(
+                        offpageLabel,
+                        label,
+                        definitionById(
+                                aIndex,
+                                label.definition.id ) );
+
+                fitOffpageBodyHeight(
+                        offpageLabel,
+                        label );
             }
 
             aScreen->Append( item.get() );
@@ -3378,6 +3498,388 @@ namespace
         }
     }
 
+
+    std::unique_ptr<SCH_SYMBOL> makeHierarchicalGeometrySymbol(
+            STAGED_SCHEMATIC& aStaged,
+            const MODEL_INDEX& aIndex,
+            const MODEL_SHEET& aParentSheet,
+            const MODEL_PLACEMENT& aPlacement,
+            const SCH_SHEET_PATH& aParentPath )
+    {
+        const PAGE_INFO page = pageInfo( aParentSheet );
+        const int pageHeight =
+                page.GetHeightIU( schIUScale.IU_PER_MILS );
+
+        /*
+         * Reuse the historical pseudo-symbol only as a geometry transform.
+         *
+         * Its pins already contain the complete KiCad transform:
+         *
+         *   PADS local coordinates
+         *   + placement rotation
+         *   + placement mirrors
+         *   + resolved pin length
+         *
+         * The symbol is never appended to the screen.
+         */
+        return makeSymbol(
+                aStaged.librarySymbolVariants,
+                aIndex,
+                aPlacement,
+                aParentPath,
+                pageHeight,
+                aStaged.result.diagnostics );
+    }
+
+
+    void appendHierarchicalSheetInterface(
+            STAGED_SCHEMATIC& aStaged,
+            const MODEL_INDEX& aIndex,
+            const MODEL_PLACEMENT& aPlacement,
+            const SCH_SHEET_PATH& aParentPath,
+            SCH_SYMBOL& aGeometrySymbol,
+            SCH_SHEET* aChildSheet,
+            SCH_SCREEN* aParentScreen )
+    {
+        if( !aChildSheet || !aParentScreen )
+            THROW_IO_ERROR( wxS( "cannot build hierarchy interface without sheet/screen" ) );
+
+        const MODEL_SYMBOL_DEFINITION& definition =
+                definitionById( aIndex, aPlacement.definition.id );
+
+        const std::vector<SCH_PIN*> geometryPins =
+                aGeometrySymbol.GetPins( &aParentPath );
+
+        std::vector<bool> usedGeometryPins(
+                geometryPins.size(), false );
+
+        size_t createdPins = 0;
+
+        for( const PLACED_PIN_REFERENCE& placedPin : aPlacement.pins )
+        {
+            const MODEL_PIN_DEFINITION& sourcePin =
+                    pinById(
+                            aIndex,
+                            definition,
+                            placedPin.id );
+
+            /*
+             * Match by the authored local terminal point.
+             *
+             * Do not use the displayed pin number: hierarchical PADS pins may
+             * contain "#E", whose semantics are unresolved and which is NOT a
+             * KiCad hierarchy pin number.
+             *
+             * Consume matches one-by-one so coincident physical terminals are
+             * not silently deduplicated.
+             */
+            const VECTOR2I sourceLocal =
+                    localPoint( sourcePin.position );
+
+            SCH_PIN* geometryPin = nullptr;
+
+            for( size_t i = 0; i < geometryPins.size(); ++i )
+            {
+                if( usedGeometryPins[i] )
+                    continue;
+
+                SCH_PIN* candidate = geometryPins[i];
+
+                if( !candidate
+                    || candidate->GetLocalPosition() != sourceLocal )
+                {
+                    continue;
+                }
+
+                geometryPin = candidate;
+                usedGeometryPins[i] = true;
+                break;
+            }
+
+            if( !geometryPin )
+            {
+                THROW_IO_ERROR(
+                        FormatParserError(
+                                placedPin.source,
+                                wxS( "hierarchical terminal geometry does not match temporary symbol" ) ) );
+            }
+
+            auto netIt =
+                    aIndex.netsByPlacementPin.find(
+                            { aPlacement.id, placedPin.id } );
+
+            if( netIt == aIndex.netsByPlacementPin.end()
+                || !netIt->second )
+            {
+                /*
+                 * No electrical identity has been proven for this physical
+                 * terminal.  Keep the hierarchy conversion conservative:
+                 * neither invent a port name nor reuse "#E".
+                 */
+                aStaged.result.diagnostics.push_back(
+                        { RPT_SEVERITY_WARNING,
+                          placedPin.source,
+                          wxS( "hierarchical terminal has no resolved parent net; "
+                               "sheet pin was not created" ) } );
+                continue;
+            }
+
+            const MODEL_NET& net = *netIt->second;
+
+            if( net.name.text.IsEmpty() )
+            {
+                aStaged.result.diagnostics.push_back(
+                        { RPT_SEVERITY_WARNING,
+                          net.source,
+                          wxS( "hierarchical terminal parent net has no name; "
+                               "sheet pin was not created" ) } );
+                continue;
+            }
+
+            /*
+             * SCH_PIN::GetPosition() is the authored PADS wire endpoint after
+             * the complete placement transform.
+             *
+             * SCH_PIN::GetPinRoot() is the body attachment point after the
+             * same transform and the parser-resolved pin length.
+             */
+            const VECTOR2I terminalEndpoint =
+                    geometryPin->GetPosition();
+
+            const VECTOR2I bodyRoot =
+                    geometryPin->GetPinRoot();
+
+            auto sheetPin =
+                    std::make_unique<SCH_SHEET_PIN>(
+                            aChildSheet,
+                            bodyRoot,
+                            net.name.text );
+
+            /*
+             * PADS hierarchy electrical direction is not yet independently
+             * decoded.  Preserve connectivity without inventing direction.
+             */
+            sheetPin->SetShape(
+                    LABEL_FLAG_SHAPE::L_UNSPECIFIED );
+
+            /*
+             * KiCad requires a sheet pin on the sheet perimeter.  GetPinRoot()
+             * should normally already be there; ConstrainOnEdge() also handles
+             * small source/body discrepancies without touching the old wire
+             * endpoint.
+             */
+            sheetPin->ConstrainOnEdge(
+                    bodyRoot,
+                    true );
+
+            const VECTOR2I sheetPinPosition =
+                    sheetPin->GetPosition();
+
+            SCH_SHEET_PIN* sheetPinPtr =
+                    sheetPin.release();
+
+            aChildSheet->AddPin( sheetPinPtr );
+            ++createdPins;
+
+            /*
+             * Preserve the original PADS connection endpoint exactly.
+             *
+             * The new KiCad sheet pin belongs on the body edge, so bridge the
+             * difference with a short wire instead of moving source geometry.
+             */
+            if( sheetPinPosition != terminalEndpoint )
+            {
+                auto stub =
+                        std::make_unique<SCH_LINE>(
+                                sheetPinPosition,
+                                LAYER_WIRE );
+
+                stub->SetEndPoint( terminalEndpoint );
+                stub->SetStroke(
+                        STROKE_PARAMS(
+                                0,
+                                LINE_STYLE::SOLID ) );
+
+                aParentScreen->Append( stub.get() );
+                stub.release();
+
+                ++aStaged.result.counts.wires;
+            }
+        }
+
+        if( createdPins != aPlacement.pins.size() )
+        {
+            aStaged.result.diagnostics.push_back(
+                    { RPT_SEVERITY_WARNING,
+                      aPlacement.source,
+                      wxString::Format(
+                              wxS( "hierarchical placement created %zu of %zu "
+                                   "source sheet pins" ),
+                              createdPins,
+                              aPlacement.pins.size() ) } );
+        }
+    }
+
+
+    void stageSheetTree(
+            STAGED_SCHEMATIC& aStaged,
+            const MODEL_INDEX& aIndex,
+            const MODEL_SHEET& aSourceSheet,
+            SCH_SHEET* aSheet,
+            const SCH_SHEET_PATH& aPath,
+            SCHEMATIC* aSchematic,
+            std::set<wxString>& aUsedFilenames,
+            const std::set<PLACEMENT_ID>& aMaterializedHierarchyPlacements,
+            const std::set<const MODEL_LABEL*>& aHierarchicalOffpageLabels,
+            std::set<SHEET_ID>& aRepresentedSourceSheets )
+    {
+        if( !aSheet || !aSheet->GetScreen() )
+            THROW_IO_ERROR( wxS( "cannot stage PADS sheet tree without a screen" ) );
+
+        if( !aRepresentedSourceSheets.insert( aSourceSheet.id ).second )
+        {
+            THROW_IO_ERROR(
+                    FormatParserError(
+                            aSourceSheet.source,
+                            wxS( "source sheet was instantiated more than once in staged hierarchy" ) ) );
+        }
+
+        stageSheetContent(
+                aStaged,
+                aIndex,
+                aSourceSheet,
+                aSheet->GetScreen(),
+                aPath,
+                &aMaterializedHierarchyPlacements,
+                &aHierarchicalOffpageLabels );
+
+        for( const MODEL_PLACEMENT* placement :
+             MODEL_INDEX::ForSheet(
+                     aIndex.placementsBySheet,
+                     aSourceSheet.id ) )
+        {
+            if( !aMaterializedHierarchyPlacements.contains( placement->id ) )
+                continue;
+
+            if( !placement->childSheet )
+            {
+                THROW_IO_ERROR(
+                        FormatParserError(
+                                placement->source,
+                                wxS( "materialized hierarchical placement has no child sheet" ) ) );
+            }
+
+            const MODEL_SHEET& childSource =
+                    sheetById( aIndex, placement->childSheet->id );
+
+            if( aRepresentedSourceSheets.contains( childSource.id ) )
+            {
+                THROW_IO_ERROR(
+                        FormatParserError(
+                                placement->source,
+                                wxS( "hierarchical child sheet would be instantiated more than once" ) ) );
+            }
+
+            std::unique_ptr<SCH_SYMBOL> geometrySymbol =
+                    makeHierarchicalGeometrySymbol(
+                            aStaged,
+                            aIndex,
+                            aSourceSheet,
+                            *placement,
+                            aPath );
+
+            BOX2I body =
+                    geometrySymbol->GetBodyBoundingBox();
+
+            body.Normalize();
+
+            if( body.GetWidth() <= 0
+                || body.GetHeight() <= 0 )
+            {
+                THROW_IO_ERROR(
+                        FormatParserError(
+                                placement->source,
+                                wxS( "hierarchical placement has an empty body bounding box" ) ) );
+            }
+
+            auto child =
+                    std::make_unique<SCH_SHEET>(
+                            aSheet,
+                            body.GetOrigin(),
+                            body.GetSize() );
+
+            auto* childScreen = new SCH_SCREEN( aSchematic );
+            child->SetScreen( childScreen );
+
+            child->GetField( FIELD_T::SHEET_NAME )
+                    ->SetText( childSource.name.text );
+
+            const wxString filename =
+                    sanitizedFilename(
+                            childSource.name.text,
+                            childSource.index,
+                            aUsedFilenames );
+
+            child->GetField( FIELD_T::SHEET_FILENAME )
+                    ->SetText( filename );
+
+            child->GetField( FIELD_T::SHEET_FILENAME )
+                    ->SetVisible( false );
+
+            childScreen->SetFileName( filename );
+
+            const wxString pageNumber =
+                    wxString::Format(
+                            wxS( "%zu" ),
+                            childSource.index + 1 );
+
+            childScreen->SetPageNumber( pageNumber );
+
+            child->AutoplaceFields( nullptr, AUTOPLACE_AUTO );
+
+            /*
+             * Build the parent-side hierarchy interface before inserting the
+             * sheet into the R-tree so its final sheet-pin geometry already
+             * belongs to the object when it is indexed.
+             */
+            appendHierarchicalSheetInterface(
+                    aStaged,
+                    aIndex,
+                    *placement,
+                    aPath,
+                    *geometrySymbol,
+                    child.get(),
+                    aSheet->GetScreen() );
+
+            SCH_SHEET* childPtr = child.get();
+
+            /*
+             * SCH_SCREEN::Append() transfers normal item ownership to the
+             * screen R-tree and installs the correct parent relationship.
+             */
+            aSheet->GetScreen()->Append( child.release() );
+
+            SCH_SHEET_PATH childPath( aPath );
+            childPath.push_back( childPtr );
+            childPath.SetPageNumber( pageNumber );
+
+            aStaged.hierarchy.push_back( childPath );
+
+            stageSheetTree(
+                    aStaged,
+                    aIndex,
+                    childSource,
+                    childPtr,
+                    childPath,
+                    aSchematic,
+                    aUsedFilenames,
+                    aMaterializedHierarchyPlacements,
+                    aHierarchicalOffpageLabels,
+                    aRepresentedSourceSheets );
+        }
+    }
+
+
 } // namespace
 
 
@@ -3409,6 +3911,130 @@ BUILD_RESULT PADS_SCH_BINARY_BUILDER::Build( const PADS_SCH_MODEL& aModel, SCHEM
     STAGED_SCHEMATIC staged;
     staged.result.counts.sheets = aModel.sheets.size();
     staged.connectionGraph = std::make_unique<CONNECTION_GRAPH>( aSchematic );
+
+    /*
+     * Materialize only child sheets referenced by exactly one proven
+     * hierarchical placement.
+     *
+     * Repeated-sheet instance semantics are not yet established by sch-walk.
+     * Ambiguous/repeated cases therefore keep the historical pseudo-symbol.
+     */
+    std::map<SHEET_ID, size_t> hierarchicalChildUseCount;
+
+    for( const MODEL_PLACEMENT& placement : aModel.placements )
+    {
+        if( placement.childSheet )
+            ++hierarchicalChildUseCount[placement.childSheet->id];
+    }
+
+    std::set<PLACEMENT_ID> materializedHierarchyPlacements;
+
+    for( const MODEL_PLACEMENT& placement : aModel.placements )
+    {
+        if( placement.childSheet
+            && hierarchicalChildUseCount[placement.childSheet->id] == 1 )
+        {
+            materializedHierarchyPlacements.insert( placement.id );
+        }
+    }
+
+
+    /*
+     * Identify only those child OFFPAGE objects whose electrical identity is
+     * proven by a materialized parent hierarchy terminal.
+     *
+     * Do not match by rendered net name: the outer global-net record is shared
+     * by all sheet memberships of the same PADS electrical net.
+     *
+     * Multiple physical parent terminals are intentionally allowed to resolve
+     * to the same child OFFPAGE.  FrontPanel has 134 parent terminals but only
+     * 132 distinct child-sheet/global-net associations.
+     */
+    std::set<const MODEL_LABEL*> hierarchicalOffpageLabels;
+
+    for( const MODEL_PLACEMENT& placement : aModel.placements )
+    {
+        if( !materializedHierarchyPlacements.contains( placement.id )
+            || !placement.childSheet )
+        {
+            continue;
+        }
+
+        for( const PLACED_PIN_REFERENCE& placedPin : placement.pins )
+        {
+            auto netIt =
+                    modelIndex.netsByPlacementPin.find(
+                            { placement.id, placedPin.id } );
+
+            if( netIt == modelIndex.netsByPlacementPin.end()
+                || !netIt->second )
+            {
+                continue;
+            }
+
+            const MODEL_NET& parentNet = *netIt->second;
+
+            if( !parentNet.globalNetRecordIndex )
+            {
+                staged.result.diagnostics.push_back(
+                        { RPT_SEVERITY_WARNING,
+                          parentNet.source,
+                          wxS( "hierarchical parent net has no global-net identity; "
+                               "child OFFPAGE remains global" ) } );
+
+                continue;
+            }
+
+            const MODEL_LABEL* candidate = nullptr;
+            size_t             candidateCount = 0;
+
+            for( const MODEL_LABEL* label :
+                 MODEL_INDEX::ForSheet(
+                         modelIndex.labelsBySheet,
+                         placement.childSheet->id ) )
+            {
+                if( !label
+                    || label->kind != MODEL_LABEL_KIND::GLOBAL
+                    || !label->globalNetRecordIndex
+                    || *label->globalNetRecordIndex
+                               != *parentNet.globalNetRecordIndex )
+                {
+                    continue;
+                }
+
+                const bool linksParent =
+                        std::ranges::any_of(
+                                label->linkedSheets,
+                                [&]( const SHEET_REFERENCE& aPeer )
+                                {
+                                    return aPeer.id
+                                           == placement.sheet.id;
+                                } );
+
+                if( !linksParent )
+                    continue;
+
+                candidate = label;
+                ++candidateCount;
+            }
+
+            if( candidateCount == 1 )
+            {
+                hierarchicalOffpageLabels.insert( candidate );
+            }
+            else
+            {
+                staged.result.diagnostics.push_back(
+                        { RPT_SEVERITY_WARNING,
+                          placedPin.source,
+                          candidateCount == 0
+                                  ? wxS( "hierarchical terminal has no uniquely matching "
+                                         "child OFFPAGE; child label remains global" )
+                                  : wxS( "hierarchical terminal matches multiple child "
+                                         "OFFPAGE objects; child labels remain global" ) } );
+            }
+        }
+    }
 
     if( aAppendToMe )
         staged.nextPowerOrdinal = PADS_SCH::PADS_SCH_SYMBOL_BUILDER::NextFreePowerOrdinal( aAppendToMe );
@@ -3506,33 +4132,91 @@ BUILD_RESULT PADS_SCH_BINARY_BUILDER::Build( const PADS_SCH_MODEL& aModel, SCHEM
         }
         else
         {
-            staged.topLevelCache = std::make_unique<SCH_SCREEN>( aSchematic );
+            staged.topLevelCache =
+                    std::make_unique<SCH_SCREEN>( aSchematic );
 
-            for( size_t index = 0; index < sourceSheets.size(); ++index )
+            std::set<SHEET_ID> representedSourceSheets;
+
+            auto stageTopLevel =
+                    [&]( const MODEL_SHEET& sourceSheet )
+                    {
+                        auto sheet =
+                                std::make_unique<SCH_SHEET>( aSchematic );
+
+                        auto* screen = new SCH_SCREEN( aSchematic );
+
+                        sheet->SetScreen( screen );
+                        sheet->SyncUuidToScreen();
+                        sheet->SetParent( &aSchematic->Root() );
+
+                        sheet->GetField( FIELD_T::SHEET_NAME )
+                                ->SetText( sourceSheet.name.text );
+
+                        const wxString filename =
+                                sanitizedFilename(
+                                        sourceSheet.name.text,
+                                        sourceSheet.index,
+                                        usedFilenames );
+
+                        sheet->GetField( FIELD_T::SHEET_FILENAME )
+                                ->SetText( filename );
+
+                        screen->SetFileName( filename );
+
+                        const wxString pageNumber =
+                                wxString::Format(
+                                        wxS( "%zu" ),
+                                        sourceSheet.index + 1 );
+
+                        screen->SetPageNumber( pageNumber );
+
+                        SCH_SHEET_PATH path;
+                        path.push_back( sheet.get() );
+                        path.SetPageNumber( pageNumber );
+
+                        staged.hierarchy.push_back( path );
+
+                        if( !staged.replacementCurrentSheet )
+                            staged.replacementCurrentSheet.emplace( path );
+
+                        stageSheetTree(
+                                staged,
+                                modelIndex,
+                                sourceSheet,
+                                sheet.get(),
+                                path,
+                                aSchematic,
+                                usedFilenames,
+                                materializedHierarchyPlacements,
+                                hierarchicalOffpageLabels,
+                                representedSourceSheets );
+
+                        staged.topLevelIndex.insert( sheet.get() );
+                        staged.topLevelSheets.push_back( sheet.get() );
+                        staged.topLevelOwners.push_back(
+                                std::move( sheet ) );
+                    };
+
+            /*
+             * First build the real PADS forest roots.
+             */
+            for( const MODEL_SHEET* sourceSheet : sourceSheets )
             {
-                const MODEL_SHEET& sourceSheet = *sourceSheets[index];
-                auto               sheet = std::make_unique<SCH_SHEET>( aSchematic );
-                auto               screen = new SCH_SCREEN( aSchematic );
-                sheet->SetScreen( screen );
-                sheet->SyncUuidToScreen();
-                sheet->SetParent( &aSchematic->Root() );
-                sheet->GetField( FIELD_T::SHEET_NAME )->SetText( sourceSheet.name.text );
-                wxString filename = sanitizedFilename( sourceSheet.name.text, index, usedFilenames );
-                sheet->GetField( FIELD_T::SHEET_FILENAME )->SetText( filename );
-                screen->SetFileName( filename );
-                screen->SetPageNumber( wxString::Format( wxS( "%zu" ), index + 1 ) );
-                SCH_SHEET_PATH path;
-                path.push_back( sheet.get() );
-                path.SetPageNumber( wxString::Format( wxS( "%zu" ), index + 1 ) );
-                stageSheetContent( staged, modelIndex, sourceSheet, screen, path );
-                staged.hierarchy.push_back( path );
+                if( !sourceSheet->parent )
+                    stageTopLevel( *sourceSheet );
+            }
 
-                if( index == 0 )
-                    staged.replacementCurrentSheet.emplace( path );
-
-                staged.topLevelIndex.insert( sheet.get() );
-                staged.topLevelSheets.push_back( sheet.get() );
-                staged.topLevelOwners.push_back( std::move( sheet ) );
+            /*
+             * Conservative fallback:
+             *
+             * A sheet that could not be reached through a proven hierarchy
+             * relationship remains accessible as an independent top-level
+             * sheet instead of being silently discarded.
+             */
+            for( const MODEL_SHEET* sourceSheet : sourceSheets )
+            {
+                if( !representedSourceSheets.contains( sourceSheet->id ) )
+                    stageTopLevel( *sourceSheet );
             }
         }
     }
