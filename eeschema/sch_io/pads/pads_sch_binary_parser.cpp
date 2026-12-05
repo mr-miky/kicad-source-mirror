@@ -3685,6 +3685,7 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                                   NET_MEMBERSHIP_BYTES, static_cast<int>( aDecode.sheetIndex ) );
                 net.sheet = { aModel.sheets[aDecode.sheetIndex].id, membershipSource };
                 net.name = global.name;
+                net.automaticName = ( global.kindFlags & 0x0040 ) != 0;
                 net.globalNetRecordIndex =
                         static_cast<uint32_t>( globalRecord );
                 net.properties.push_back( sourceProperty(

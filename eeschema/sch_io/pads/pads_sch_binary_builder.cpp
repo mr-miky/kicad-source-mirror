@@ -3041,6 +3041,8 @@ namespace
 
             std::set<size_t> v14GroupsWithLabels;
             std::set<size_t> v14EmittedGroupLabels;
+            std::set<size_t> v14IslandRoots;
+            std::set<size_t> v14HierarchyTerminalGroups;
 
             if( v14UseIslands )
             {
@@ -3064,6 +3066,39 @@ namespace
                         if( !inserted )
                             v14Parent[v14FindRoot( i )] = v14FindRoot( previous->second );
                     }
+                }
+
+                /*
+                 * Record the final electrical islands and identify islands
+                 * which already expose this net through a materialized native
+                 * KiCad hierarchy terminal.
+                 *
+                 * A hierarchy terminal does NOT by itself make a fallback
+                 * unnecessary when the PADS net owns several disjoint islands:
+                 * MICRO_N7 is the reference case.  Its two parent islands need
+                 * the same global label name to remain electrically joined.
+                 */
+                for( size_t i = 0; i < net->connections.size(); ++i )
+                {
+                    const size_t root = v14FindRoot( i );
+                    v14IslandRoots.insert( root );
+
+                    if( !aMaterializedHierarchyPlacements )
+                        continue;
+
+                    const bool hasHierarchyTerminal =
+                            std::ranges::any_of(
+                                    net->connections[i].endpoints,
+                                    [&]( const MODEL_CONNECTION_ENDPOINT& endpoint )
+                                    {
+                                        return endpoint.kind == MODEL_ENDPOINT_KIND::PIN
+                                               && endpoint.placement
+                                               && aMaterializedHierarchyPlacements->contains(
+                                                       endpoint.placement->id );
+                                    } );
+
+                    if( hasHierarchyTerminal )
+                        v14HierarchyTerminalGroups.insert( root );
                 }
 
                 // A visible PADS label on any wire in the island makes the
@@ -3244,16 +3279,51 @@ namespace
                         } );
                 // PADS_NETNAMES_V13_END
 
+                const size_t connectionIndex =
+                        static_cast<size_t>(
+                                &connection - net->connections.data() );
+
+                const size_t islandRoot =
+                        v14UseIslands
+                                ? v14FindRoot( connectionIndex )
+                                : connectionIndex;
+
+                /*
+                 * A synthetic fallback has two jobs:
+                 *
+                 *  1. join otherwise-disjoint PADS electrical islands carrying
+                 *     the same global-net identity;
+                 *  2. preserve an explicit PADS net name when no real KiCad
+                 *     label or native hierarchical interface supplies it.
+                 *
+                 * It is redundant when v0x000D proves that the net is a single
+                 * electrical island AND either:
+                 *
+                 *  - PADS itself marked the net name automatic (0x0040), or
+                 *  - the island already reaches a materialized SCH_SHEET_PIN.
+                 *
+                 * Do not apply this to local bus-member fallbacks: those labels
+                 * have separate bus-member naming semantics.
+                 *
+                 * In particular, do not key this decision from StartsWith("$$$").
+                 */
+                const bool suppressRedundantFallback =
+                        v14UseIslands
+                        && v14IslandRoots.size() == 1
+                        && !v15LocalMemberNets.contains( net->id )
+                        && ( net->automaticName
+                             || v14HierarchyTerminalGroups.contains(
+                                     islandRoot ) );
+
                 // Emit only once for each explicitly proven electrical island.
                 // The exact original per-connection behavior remains for v0x0009.
-                if( !hasSourceLabel && !hasNetnamesElectricalLabel
+                if( !suppressRedundantFallback
+                    && !hasSourceLabel
+                    && !hasNetnamesElectricalLabel
                     && ( !v14UseIslands
-                         || ( !v14GroupsWithLabels.contains(
-                                      v14FindRoot( static_cast<size_t>(
-                                              &connection - net->connections.data() ) ) )
+                         || ( !v14GroupsWithLabels.contains( islandRoot )
                               && v14EmittedGroupLabels.insert(
-                                      v14FindRoot( static_cast<size_t>(
-                                              &connection - net->connections.data() ) ) ).second ) ) )
+                                      islandRoot ).second ) ) )
                 {
                     // PADS_V15_LOCAL_MEMBER_FALLBACK: global bus labels
                     // carry shared member nets between sheets. Other nets keep

@@ -628,6 +628,9 @@ struct MODEL_NET
     SOURCE_PROVENANCE             source;
     SHEET_REFERENCE               sheet;
     SOURCE_STRING                 name;
+    // PADS outer global-net flag 0x0040: source-assigned automatic name.
+    // This is semantic source metadata; do not infer it from the $$$ spelling.
+    bool                          automaticName = false;
 
     // Exact outer PADS global-net record shared by sheet memberships.
     // This is the stable electrical identity needed to bind a parent
