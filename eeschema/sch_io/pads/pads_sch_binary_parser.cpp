@@ -2066,15 +2066,12 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                 definitionPin.namePresentation.visible = definitionPin.namePresentation.height != 0
                                                          && ( aCursor.U16At( terminalOffset + 24 ) & 0x8000 ) == 0;
 
-                // sch-walk 0.18 / v0x000D ASCII parity:
-                // TERMINAL +06/+08 is the pin-name presentation pair;
-                // TERMINAL +0A/+0C is the pin-number presentation pair.
-                definitionPin.nameOffset = { decodeLocalCoordinate( aCursor.U16At( terminalOffset + 6 ) ),
-                                             decodeLocalCoordinate( aCursor.U16At( terminalOffset + 8 ) ),
-                                             pinSource };
-                definitionPin.numberOffset = { decodeLocalCoordinate( aCursor.U16At( terminalOffset + 10 ) ),
-                                               decodeLocalCoordinate( aCursor.U16At( terminalOffset + 12 ) ),
+                // The first T-line pair locates the pin number; the second locates the pin name.
+                definitionPin.numberOffset = { decodeLocalCoordinate( aCursor.U16At( terminalOffset + 6 ) ),
+                                               decodeLocalCoordinate( aCursor.U16At( terminalOffset + 8 ) ),
                                                pinSource };
+                definitionPin.nameOffset = { decodeLocalCoordinate( aCursor.U16At( terminalOffset + 10 ) ),
+                                             decodeLocalCoordinate( aCursor.U16At( terminalOffset + 12 ) ), pinSource };
                 const uint16_t presentationFlags = aCursor.U16At( terminalOffset + 22 );
                 const uint16_t visibilityFlags = aCursor.U16At( terminalOffset + 24 );
                 definitionPin.presentationFlags = presentationFlags;
@@ -2085,29 +2082,19 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                 // carries the terminal quarter-turn flag.
                 definitionPin.xym = ( presentationFlags & 0x0006 ) >> 1;
 
-                definitionPin.angle =
-                        ( presentationFlags & 0x0001 ) != 0 ? 900 : 0;
+                definitionPin.angle = ( presentationFlags & 0x0001 ) != 0 ? 900 : 0;
+                definitionPin.numberAngle = ( presentationFlags & 0x0100 ) != 0 ? 900 : 0;
+                definitionPin.nameAngle = ( visibilityFlags & 0x0001 ) != 0 ? 900 : 0;
 
-                // v0x000D TERMINAL +16: pin-name presentation.
-                definitionPin.nameAngle =
-                        ( presentationFlags & 0x0100 ) != 0 ? 900 : 0;
-                definitionPin.nameJustification =
-                        terminalJustification(
-                                ( presentationFlags >> 12 ) & 0x0F,
-                                definitionPin.nameAngle != 0 );
+                definitionPin.numberJustification =
+                        terminalJustification( ( presentationFlags >> 12 ) & 0x0F, definitionPin.numberAngle != 0 );
 
                 if( ( presentationFlags & 0x00F8 ) != 0 )
-                    PADS_SCH_BINARY_PARSER::RecordUnknownEnum(
-                            wxS( "terminal side" ), presentationFlags,
-                            pinSource, aModel.diagnostics );
+                    PADS_SCH_BINARY_PARSER::RecordUnknownEnum( wxS( "terminal side" ), presentationFlags, pinSource,
+                                                               aModel.diagnostics );
 
-                // v0x000D TERMINAL +18: pin-number presentation.
-                definitionPin.numberAngle =
-                        ( visibilityFlags & 0x0001 ) != 0 ? 900 : 0;
-                definitionPin.numberJustification =
-                        terminalJustification(
-                                ( visibilityFlags >> 4 ) & 0x0F,
-                                definitionPin.numberAngle != 0 );
+                definitionPin.nameJustification =
+                        terminalJustification( ( visibilityFlags >> 4 ) & 0x0F, definitionPin.nameAngle != 0 );
                 const uint16_t nameOffsetFlags = visibilityFlags & 0x0F00;
                 definitionPin.nameOffsetAngle = ( nameOffsetFlags & 0x0100 ) != 0 ? 900 : 0;
                 definitionPin.numberOffsetAngle = ( nameOffsetFlags & 0x0200 ) != 0 ? 900 : 0;
