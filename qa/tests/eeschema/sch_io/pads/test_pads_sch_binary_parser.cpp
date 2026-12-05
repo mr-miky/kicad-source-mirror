@@ -1570,8 +1570,8 @@ BOOST_AUTO_TEST_CASE( FreeText )
     BOOST_CHECK_EQUAL( text.position.x, 20200 );
     BOOST_CHECK_EQUAL( text.position.y, 14000 );
     BOOST_CHECK_EQUAL( text.angle, 0 );
-    BOOST_CHECK_EQUAL( text.presentation.height, 97 );
-    BOOST_CHECK_EQUAL( text.presentation.width, 10 );
+    BOOST_CHECK_EQUAL( text.presentation.height, 194 );
+    BOOST_CHECK_EQUAL( text.presentation.width, 20 );
     BOOST_CHECK( text.presentation.horizontalJustification == MODEL_JUSTIFICATION::LEFT );
     BOOST_CHECK( text.presentation.verticalJustification == MODEL_JUSTIFICATION::RIGHT );
     BOOST_CHECK( !text.presentation.bold );

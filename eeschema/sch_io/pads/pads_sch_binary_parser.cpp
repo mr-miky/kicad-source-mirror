@@ -93,6 +93,7 @@ namespace
         SOURCE_PROVENANCE          source;
         SOURCE_STRING              name;
         uint32_t                   preservedIdentity = 0;
+        uint32_t                   preservedLink = 0xFFFFFFFF;
         uint32_t                   preservedRelationship = 0xFFFFFFFF;
         uint32_t                   membershipStart = 0;
         uint16_t                   membershipCount = 0;
@@ -970,6 +971,7 @@ namespace
             GLOBAL_NET_RECORD net;
             net.source = source;
             net.preservedIdentity = aCursor.U32At( offset );
+            net.preservedLink = aCursor.U32At( offset + 80 );
             net.preservedRelationship = aCursor.U32At( offset + 84 );
             net.membershipStart = aCursor.U32At( offset + 4 );
             net.aliasStringOffset = aCursor.U32At( offset + 8 );
@@ -982,10 +984,8 @@ namespace
             nameSource.length = 56;
             net.name = decodeFixedString( aBytes, offset + 24, 56, nameSource, aModel.diagnostics );
 
-            if( aCursor.U16At( offset + 20 ) != 0 || aCursor.U32At( offset + 80 ) != 0xFFFFFFFF )
-            {
-                throwDecodeError( source, wxS( "global net record has nonzero padding or a live reserved link" ) );
-            }
+            if( aCursor.U16At( offset + 20 ) != 0 )
+                throwDecodeError( source, wxS( "global net record has nonzero padding" ) );
 
             if( !net.tombstone
                 && ( net.membershipStart > membershipPool.count
@@ -1006,30 +1006,34 @@ namespace
                 claimedMemberships[membership] = true;
             }
 
-            if( net.aliasCount == 0 )
+            if( !net.tombstone )
             {
-                if( net.aliasStringOffset != 0xFFFFFFFF )
-                    throwDecodeError( source, wxS( "non-alias net has an alias-string handle" ) );
-            }
-            else
-            {
-                if( net.aliasStringOffset >= aliasHeapBytes )
-                    throwDecodeError( source, wxS( "bus-alias string handle leaves outer controller 1" ) );
-
-                size_t stringOffset = net.aliasStringOffset;
-
-                for( size_t alias = 0; alias < net.aliasCount; ++alias )
+                if( net.aliasCount == 0 )
                 {
-                    SOURCE_PROVENANCE aliasSource =
-                            sourceAt( aSourceName, aModel.version, wxS( "bus alias member" ), 1, alias,
-                                      aliasHeapBase + stringOffset, aliasHeapBytes - stringOffset, -1 );
-                    SOURCE_STRING member =
-                            decodeFixedString( aBytes, aliasHeapBase + stringOffset, aliasHeapBytes - stringOffset,
-                                               aliasSource, aModel.diagnostics );
-                    aliasSource.length = member.raw.size();
-                    member.source.length = member.raw.size();
-                    stringOffset += member.raw.size() + 1;
-                    net.aliasMembers.push_back( std::move( member ) );
+                    if( net.aliasStringOffset != 0xFFFFFFFF )
+                        throwDecodeError( source, wxS( "non-alias net has an alias-string handle" ) );
+                }
+                else
+                {
+                    if( net.aliasStringOffset >= aliasHeapBytes )
+                        throwDecodeError( source, wxS( "bus-alias string handle leaves outer controller 1" ) );
+
+                    size_t stringOffset = net.aliasStringOffset;
+
+                    for( size_t alias = 0; alias < net.aliasCount; ++alias )
+                    {
+                        SOURCE_PROVENANCE aliasSource =
+                                sourceAt( aSourceName, aModel.version, wxS( "bus alias member" ), 1, alias,
+                                          aliasHeapBase + stringOffset, aliasHeapBytes - stringOffset, -1 );
+                        SOURCE_STRING member =
+                                decodeFixedString( aBytes, aliasHeapBase + stringOffset,
+                                                   aliasHeapBytes - stringOffset, aliasSource,
+                                                   aModel.diagnostics );
+                        aliasSource.length = member.raw.size();
+                        member.source.length = member.raw.size();
+                        stringOffset += member.raw.size() + 1;
+                        net.aliasMembers.push_back( std::move( member ) );
+                    }
                 }
             }
 
@@ -2118,6 +2122,14 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                 case 0x0C00: definitionPin.numberOffsetJustification = 1; break;
                 case 0x0D00: definitionPin.numberOffsetJustification = 8; break;
                 case 0x0F00: definitionPin.numberOffsetJustification = 2; break;
+
+                case 0x0400:
+                case 0x0500:
+                    // Normal observed PADS terminal presentation states.
+                    // Preserve the raw flags until their number-offset
+                    // justification semantics are established.
+                    break;
+
                 default:
                     PADS_SCH_BINARY_PARSER::RecordUnknownEnum( wxS( "terminal number-offset presentation" ),
                                                                visibilityFlags & 0x0F00, pinSource,
@@ -3672,6 +3684,14 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                                         wxString::Format( wxS( "%u" ), global.preservedIdentity ), global.source );
                 identity.disposition = PROPERTY_DISPOSITION::PRESERVED;
                 net.properties.push_back( std::move( identity ) );
+                SOURCE_PROVENANCE linkSource = global.source;
+                linkSource.absoluteOffset += 80;
+                linkSource.length = 4;
+                SOURCE_PROPERTY link =
+                        sourceProperty( wxS( "preserved_net_link" ),
+                                        wxString::Format( wxS( "%u" ), global.preservedLink ), linkSource );
+                link.disposition = PROPERTY_DISPOSITION::PRESERVED;
+                net.properties.push_back( std::move( link ) );
                 SOURCE_PROVENANCE relationshipSource = global.source;
                 relationshipSource.absoluteOffset += 84;
                 relationshipSource.length = 4;
@@ -4182,6 +4202,14 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                                     wxString::Format( wxS( "%u" ), global.preservedIdentity ), global.source );
             identity.disposition = PROPERTY_DISPOSITION::PRESERVED;
             bus.properties.push_back( std::move( identity ) );
+            SOURCE_PROVENANCE linkSource = global.source;
+            linkSource.absoluteOffset += 80;
+            linkSource.length = 4;
+            SOURCE_PROPERTY link =
+                    sourceProperty( wxS( "preserved_net_link" ),
+                                    wxString::Format( wxS( "%u" ), global.preservedLink ), linkSource );
+            link.disposition = PROPERTY_DISPOSITION::PRESERVED;
+            bus.properties.push_back( std::move( link ) );
             SOURCE_PROVENANCE relationshipSource = global.source;
             relationshipSource.absoluteOffset += 84;
             relationshipSource.length = 4;
@@ -4503,6 +4531,24 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                 }
             }
 
+            // PADS power/ground CAEDECAL mirror flags act in the rotated
+            // symbol frame.  This differs from the $OSR_SYMS off-page
+            // convention used by ordinary global labels.
+            if( label.kind == MODEL_LABEL_KIND::POWER
+                || label.kind == MODEL_LABEL_KIND::GROUND )
+            {
+                int powerAngle =
+                        NormalizeAngle( aDecode.cursor.U16At( offset + 26 ) );
+
+                if( offpageMirrorFlags & 1 )
+                    powerAngle = NormalizeAngle( -powerAngle );
+
+                if( offpageMirrorFlags & 2 )
+                    powerAngle = NormalizeAngle( 1800 - powerAngle );
+
+                label.symbolAngle = powerAngle;
+            }
+
             if( label.kind == MODEL_LABEL_KIND::GLOBAL )
             {
                 for( uint32_t membership =
@@ -4638,54 +4684,207 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
             preserve( wxS( "preserved_net_name_tail" ),
                       wxString::Format( wxS( "%u" ), aDecode.cursor.U16At( offset + 46 ) ), 46, 2 );
 
+            const SOURCE_POINT textOffset{
+                decodeTerminalCoordinate( aDecode.cursor.U16At( offset + 20 ) ),
+                decodeTerminalCoordinate( aDecode.cursor.U16At( offset + 22 ) ),
+                source
+            };
+
+            MODEL_TEXT_PRESENTATION presentation =
+                    netNamePresentation( aDecode, offset, source, aModel );
+
             if( ( ownerHandle & 0xF000 ) == 0x4000 )
             {
-                if( globalRecord >= aDecode.globals.nets.size() || aDecode.globals.nets[globalRecord].tombstone )
-                    throwDecodeError( source, wxS( "bus net-name record targets wrong global-net object class" ) );
+                if( globalRecord >= aDecode.globals.nets.size()
+                    || aDecode.globals.nets[globalRecord].tombstone )
+                {
+                    throwDecodeError(
+                            source,
+                            wxS( "bus net-name record targets wrong global-net object class" ) );
+                }
 
                 const size_t busRecord = ownerHandle & 0x0FFF;
-                auto         bus = std::ranges::find_if( aModel.buses,
-                                                         [&]( const MODEL_BUS& aBus )
-                                                         {
-                                                     return aBus.sheet.id == aModel.sheets[aDecode.sheetIndex].id
-                                                            && aBus.source.recordIndex == busRecord;
-                                                 } );
 
-                // The second index in PADS @@@B<bus>.<anchor> names a bus
-                // polyline anchor, not a one-based index into memberNets.
-                // In particular, @@@B0.0 is valid and must not be rejected.
+                auto bus = std::ranges::find_if(
+                        aModel.buses,
+                        [&]( const MODEL_BUS& aBus )
+                        {
+                            return aBus.sheet.id
+                                           == aModel.sheets[aDecode.sheetIndex].id
+                                   && aBus.source.recordIndex == busRecord;
+                        } );
+
                 if( bus == aModel.buses.end() )
-                    throwDecodeError( source, wxS( "net-name bus owner targets wrong object class" ) );
+                    throwDecodeError(
+                            source,
+                            wxS( "net-name bus owner targets wrong object class" ) );
 
-                if( bus->name.text != aDecode.globals.nets[globalRecord].name.text )
-                    throwDecodeError( source, wxS( "net-name bus owner targets a different bus name" ) );
+                if( bus->name.text
+                    != aDecode.globals.nets[globalRecord].name.text )
+                {
+                    throwDecodeError(
+                            source,
+                            wxS( "net-name bus owner targets a different bus name" ) );
+                }
 
-                if( childHandle >= bus->vertices.size() )
-                    throwDecodeError( source, wxS( "net-name bus anchor leaves bus vertex range" ) );
+                if( bus->vertices.size() < 2 )
+                    throwDecodeError(
+                            source,
+                            wxS( "net-name bus owner has inconsistent geometry" ) );
 
-                SOURCE_PROVENANCE anchorSource = source;
-                anchorSource.absoluteOffset += 40;
-                anchorSource.length = 2;
-                SOURCE_PROPERTY anchorIndex = sourceProperty(
-                        wxS( "preserved_bus_net_name_anchor_index" ),
-                        wxString::Format( wxS( "%u" ), childHandle ), anchorSource );
-                anchorIndex.disposition = PROPERTY_DISPOSITION::PRESERVED;
-                bus->properties.push_back( std::move( anchorIndex ) );
+                // PADS @@@B<n>.0 and @@@B<n>.1 select the two logical
+                // endpoints of the bus polyline.  They are not arbitrary
+                // vertex indexes.
+                if( childHandle > 1 )
+                    throwDecodeError(
+                            source,
+                            wxS( "net-name bus endpoint selector is not 0 or 1" ) );
 
-                bus->properties.push_back( sourceProperty( wxS( "net_name_presentation_record" ),
-                                                           wxString::Format( wxS( "%llu" ), record ), source ) );
-                bus->properties.insert( bus->properties.end(), std::make_move_iterator( preservedPresentation.begin() ),
-                                        std::make_move_iterator( preservedPresentation.end() ) );
+                const SOURCE_POINT& endpoint =
+                        childHandle == 0
+                                ? bus->vertices.front()
+                                : bus->vertices.back();
+
+                presentation.properties.insert(
+                        presentation.properties.end(),
+                        std::make_move_iterator(
+                                preservedPresentation.begin() ),
+                        std::make_move_iterator(
+                                preservedPresentation.end() ) );
+
+                MODEL_LABEL label;
+                label.source = source;
+                label.sheet = {
+                    aModel.sheets[aDecode.sheetIndex].id,
+                    source
+                };
+                label.kind = MODEL_LABEL_KIND::BUS;
+                label.text = bus->name;
+
+                // PADS group buses carry a plain source name (e.g.
+                // DIGITAL_AUDIO) plus a separate member list.  KiCad names
+                // such a bus through its alias syntax, so the electrically
+                // active label must reference {ALIAS}.  Keep the original
+                // SOURCE_STRING provenance while changing only the rendered
+                // KiCad label text.
+                if( !bus->declaredMembers.empty() )
+                    label.text.text =
+                            wxS( "{" ) + bus->name.text + wxS( "}" );
+
+                const SOURCE_POINT graphicPosition{
+                    endpoint.x + textOffset.x,
+                    endpoint.y + textOffset.y,
+                    source
+                };
+
+                // KiCad SCH_LABEL uses its text position as the electrical
+                // connection point.  PADS stores the bus-name graphic offset
+                // independently from the bus geometry, so project the authored
+                // graphic position onto the nearest bus segment.
+                SOURCE_POINT labelAnchor = bus->vertices.front();
+                long double bestDistance2 =
+                        std::numeric_limits<long double>::max();
+
+                for( size_t vertex = 1; vertex < bus->vertices.size(); ++vertex )
+                {
+                    const SOURCE_POINT& a = bus->vertices[vertex - 1];
+                    const SOURCE_POINT& b = bus->vertices[vertex];
+
+                    const long double dx =
+                            static_cast<long double>( b.x - a.x );
+                    const long double dy =
+                            static_cast<long double>( b.y - a.y );
+                    const long double length2 = dx * dx + dy * dy;
+
+                    if( length2 == 0.0L )
+                        continue;
+
+                    long double t =
+                            ( static_cast<long double>(
+                                      graphicPosition.x - a.x ) * dx
+                              + static_cast<long double>(
+                                      graphicPosition.y - a.y ) * dy )
+                            / length2;
+
+                    t = std::clamp( t, 0.0L, 1.0L );
+
+                    const int64_t px =
+                            static_cast<int64_t>(
+                                    std::llround(
+                                            static_cast<long double>( a.x )
+                                            + t * dx ) );
+
+                    const int64_t py =
+                            static_cast<int64_t>(
+                                    std::llround(
+                                            static_cast<long double>( a.y )
+                                            + t * dy ) );
+
+                    const long double ex =
+                            static_cast<long double>(
+                                    graphicPosition.x - px );
+                    const long double ey =
+                            static_cast<long double>(
+                                    graphicPosition.y - py );
+                    const long double distance2 = ex * ex + ey * ey;
+
+                    if( distance2 < bestDistance2 )
+                    {
+                        bestDistance2 = distance2;
+                        labelAnchor = { px, py, source };
+                    }
+                }
+
+                label.position = labelAnchor;
+
+                label.properties.push_back(
+                        sourceProperty(
+                                wxS( "preserved_bus_net_name_graphic_position" ),
+                                wxString::Format(
+                                        wxS( "%lld,%lld" ),
+                                        graphicPosition.x,
+                                        graphicPosition.y ),
+                                source ) );
+                label.textOffset = textOffset;
+                label.textAngle =
+                        NormalizeAngle(
+                                aDecode.cursor.U16At( offset + 24 ) );
+                label.angle = label.textAngle;
+                label.presentation = std::move( presentation );
+                label.netNameBusRecordIndex =
+                        static_cast<uint32_t>( busRecord );
+
+                label.properties.push_back(
+                        sourceProperty(
+                                wxS( "bus_net_name_endpoint" ),
+                                wxString::Format(
+                                        wxS( "%u" ), childHandle ),
+                                source ) );
+
+                label.properties.push_back(
+                        sourceProperty(
+                                wxS( "net_name_text_offset" ),
+                                wxString::Format(
+                                        wxS( "%lld,%lld" ),
+                                        textOffset.x,
+                                        textOffset.y ),
+                                source ) );
+
+                bus->properties.push_back(
+                        sourceProperty(
+                                wxS( "net_name_presentation_record" ),
+                                wxString::Format(
+                                        wxS( "%llu" ), record ),
+                                source ) );
+
+                aModel.labels.push_back( std::move( label ) );
                 continue;
             }
 
             if( globalRecord >= aConnectivity.sheetNets.size() || !aConnectivity.sheetNets[globalRecord] )
                 throwDecodeError( source, wxS( "net-name record targets wrong or unresolved net object class" ) );
 
-            MODEL_NET&              ownerNet = *aConnectivity.sheetNets[globalRecord];
-            const SOURCE_POINT      textOffset{ decodeTerminalCoordinate( aDecode.cursor.U16At( offset + 20 ) ),
-                                           decodeTerminalCoordinate( aDecode.cursor.U16At( offset + 22 ) ), source };
-            MODEL_TEXT_PRESENTATION presentation = netNamePresentation( aDecode, offset, source, aModel );
+            MODEL_NET& ownerNet = *aConnectivity.sheetNets[globalRecord];
             presentation.properties.insert( presentation.properties.end(),
                                             std::make_move_iterator( preservedPresentation.begin() ),
                                             std::make_move_iterator( preservedPresentation.end() ) );
@@ -4700,6 +4899,127 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                                                               && aLabel.source.controller == 20
                                                               && aLabel.source.recordIndex == offpageRecord;
                                                    } );
+
+                // Some PADS bus members are first decoded from
+                // *OFFPAGE REFS* as controller-20 labels and only later acquire
+                // their NETNAMES presentation.  In that case the label already
+                // exists here, so the old path never marked it as a bus entry.
+                //
+                // Resolve @@@Oxx -> @@@Bxx ownership even for an existing label,
+                // and move its electrical anchor to the wire-side point.  KiCad
+                // then materializes it as the scalar label associated with the
+                // SCH_BUS_WIRE_ENTRY rather than as an ordinary off-page label.
+                if( label != aModel.labels.end() )
+                {
+                    const MODEL_BUS_ENTRY* existingBusEntry = nullptr;
+
+                    for( const MODEL_BUS& bus : aModel.buses )
+                    {
+                        if( bus.sheet.id
+                            != aModel.sheets[aDecode.sheetIndex].id )
+                        {
+                            continue;
+                        }
+
+                        auto candidate = std::ranges::find_if(
+                                bus.entries,
+                                [&]( const MODEL_BUS_ENTRY& aEntry )
+                                {
+                                    return aEntry.source.recordIndex
+                                                   == offpageRecord
+                                           && aEntry.memberNet.id
+                                                      == ownerNet.id;
+                                } );
+
+                        if( candidate == bus.entries.end() )
+                            continue;
+
+                        if( existingBusEntry )
+                        {
+                            throwDecodeError(
+                                    source,
+                                    wxS( "net-name bus-entry owner is ambiguous" ) );
+                        }
+
+                        existingBusEntry = &*candidate;
+                    }
+
+                    if( existingBusEntry )
+                    {
+                        if( !existingBusEntry->connectionRecordIndex )
+                        {
+                            throwDecodeError(
+                                    source,
+                                    wxS( "net-name bus-entry lacks connection owner" ) );
+                        }
+
+                        auto entryConnection = std::ranges::find_if(
+                                ownerNet.connections,
+                                [&]( const MODEL_CONNECTION& aConnection )
+                                {
+                                    return aConnection.source.recordIndex
+                                           == *existingBusEntry
+                                                       ->connectionRecordIndex;
+                                } );
+
+                        if( entryConnection == ownerNet.connections.end() )
+                        {
+                            throwDecodeError(
+                                    source,
+                                    wxS( "net-name bus-entry connection is missing" ) );
+                        }
+
+                        if( entryConnection->vertices.size() < 2 )
+                        {
+                            throwDecodeError(
+                                    source,
+                                    wxS( "net-name bus-entry connection has insufficient geometry" ) );
+                        }
+
+                        const bool atFirst =
+                                entryConnection->vertices.front().x
+                                                == existingBusEntry->position.x
+                                && entryConnection->vertices.front().y
+                                                   == existingBusEntry->position.y;
+
+                        const bool atLast =
+                                entryConnection->vertices.back().x
+                                                == existingBusEntry->position.x
+                                && entryConnection->vertices.back().y
+                                                   == existingBusEntry->position.y;
+
+                        if( atFirst == atLast )
+                        {
+                            throwDecodeError(
+                                    source,
+                                    wxS( "net-name bus-entry connection endpoint is ambiguous" ) );
+                        }
+
+                        const SOURCE_POINT& adjacentPoint =
+                                atFirst
+                                        ? entryConnection->vertices[1]
+                                        : entryConnection->vertices[
+                                                  entryConnection->vertices.size()
+                                                  - 2 ];
+
+                        label->position = adjacentPoint;
+                        label->textOffset = textOffset;
+                        label->textAngle =
+                                NormalizeAngle(
+                                        aDecode.cursor.U16At(
+                                                offset + 24 ) );
+                        label->angle = label->textAngle;
+
+                        label->netNameBusEntryRecordIndex =
+                                static_cast<uint32_t>(
+                                        offpageRecord );
+
+                        label->netNameMemberNetId =
+                                ownerNet.id;
+
+                        label->hasNetNamePresentation = true;
+                    }
+                }
 
                 if( label == aModel.labels.end() )
                 {
@@ -5483,8 +5803,16 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
         // "SIZEA3_TEST") separated the two concepts.
         const uint32_t pageSizeRaw = aCursor.U32At( settingsOffset + PAGE_SIZE_ENUM_OFFSET );
         aModel.settings.pageSize = pageExtent( pageSizeRaw, pageSource );
-        aModel.settings.defaultLineWidth = static_cast<int64_t>( aCursor.U32At( settingsOffset + 12 ) ) * 2;
-        aModel.settings.defaultBusWidth = static_cast<int64_t>( aCursor.U32At( settingsOffset + 16 ) ) * 2;
+        aModel.settings.defaultLineWidth =
+                static_cast<int64_t>( aCursor.U32At( settingsOffset + 12 ) ) * 2;
+        aModel.settings.defaultBusWidth =
+                static_cast<int64_t>( aCursor.U32At( settingsOffset + 16 ) ) * 2;
+
+        // PADS BUSANGLE immediately follows BUSWIDTH in the 400-byte
+        // design-settings record.  Despite the historical name this is a
+        // linear corner setback, in mils, not an angular value.
+        aModel.settings.defaultBusCornerOffset =
+                static_cast<int64_t>( aCursor.U32At( settingsOffset + 20 ) ) * 2;
 
         SOURCE_PROVENANCE fontModeSource = settingsSource;
         fontModeSource.absoluteOffset += 252;
@@ -5662,7 +5990,7 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
 
             MODEL_SHEET sheet;
             sheet.id = SHEET_ID( aCursor.U16At( recordOffset + 8 ) );
-            sheet.index = sheet.id.IsValid() ? sheet.id.Value() - 1 : std::numeric_limits<size_t>::max();
+            sheet.index = index;
             sheet.source = provenance;
             sheet.name = PADS_SCH_BINARY_PARSER::DecodeString( nameBytes, DEFAULT_CODE_PAGE, nameSource,
                                                                aModel.diagnostics );
@@ -5699,6 +6027,8 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
             sheet.pageSize = aModel.settings.pageSize;
             sheet.defaultLineWidth = aModel.settings.defaultLineWidth;
             sheet.defaultBusWidth = aModel.settings.defaultBusWidth;
+            sheet.defaultBusCornerOffset =
+                    aModel.settings.defaultBusCornerOffset;
             sheet.titleBlockFields = aTitleFields;
 
             auto title = std::ranges::find_if( sheet.titleBlockFields,
@@ -5772,8 +6102,10 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                               decodeCoordinate( aCursor.U16At( recordOffset + 14 ) ), textSource };
             text.angle = NormalizeAngle( aCursor.U16At( recordOffset + 16 ) );
             text.presentation.source = textSource;
-            text.presentation.height = aCursor.U16At( recordOffset + 22 );
-            text.presentation.width = aCursor.U8At( recordOffset + 30 );
+            text.presentation.height =
+                    decodeHalfMils( aCursor.U16At( recordOffset + 22 ) );
+            text.presentation.width =
+                    decodeHalfMils( aCursor.U8At( recordOffset + 30 ) );
             const uint8_t displayFlags = aCursor.U8At( recordOffset + 31 );
             text.presentation.visible = ( displayFlags & 1 ) == 0;
             // PADS stores the low nine-way justification selector bits in the

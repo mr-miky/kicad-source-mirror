@@ -331,6 +331,9 @@ struct DESIGN_SETTINGS
     SOURCE_POINT                 pageSize;
     int64_t                      defaultLineWidth = 0;
     int64_t                      defaultBusWidth = 0;
+    // PADS BUSANGLE: corner setback used when plotting bus bends.
+    // Stored in MODEL coordinate units (half-mils).
+    int64_t                      defaultBusCornerOffset = 0;
     MODEL_FONT_MODE              fontMode = MODEL_FONT_MODE::STROKE;
     SOURCE_STRING                defaultSystemFont;
     std::vector<SOURCE_PROPERTY> properties;
@@ -541,6 +544,8 @@ struct MODEL_SHEET
     SOURCE_POINT                   pageSize;
     int64_t                        defaultLineWidth = 0;
     int64_t                        defaultBusWidth = 0;
+    // PADS BUSANGLE inherited from the design settings.
+    int64_t                        defaultBusCornerOffset = 0;
     SOURCE_STRING                  title;
     std::vector<MODEL_GRAPHIC>     border;
     std::vector<MODEL_FIELD>       titleBlockFields;
@@ -678,6 +683,11 @@ struct MODEL_LABEL
     SOURCE_POINT                 textOffset;
     // v0x000D NETNAMES on a bus-entry: controller-20 source record, not a net-member ordinal.
     std::optional<uint32_t>      netNameBusEntryRecordIndex;
+
+    // Controller-18 BUS record owning an explicit PADS @@@B<n>.<0|1>
+    // NETNAMES presentation.
+    std::optional<uint32_t>      netNameBusRecordIndex;
+
     // Exact sheet-local MODEL_NET id, not a name guessed from geometry.
     std::optional<NET_ID>        netNameMemberNetId; // PADS_V15
 

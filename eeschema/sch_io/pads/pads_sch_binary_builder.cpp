@@ -413,6 +413,53 @@ namespace
     }
 
 
+    SPIN_STYLE padsBusEntryLabelSpinStyle( const SOURCE_POINT& aTextOffset )
+    {
+        if( std::abs( aTextOffset.x ) >= std::abs( aTextOffset.y ) )
+            return aTextOffset.x >= 0 ? SPIN_STYLE::RIGHT
+                                      : SPIN_STYLE::LEFT;
+
+        return aTextOffset.y >= 0 ? SPIN_STYLE::UP
+                                  : SPIN_STYLE::BOTTOM;
+    }
+
+
+    void fitOffpageBodyHeight( SCH_GLOBALLABEL* aLabel, const MODEL_LABEL& aSource )
+    {
+        if( !aLabel || aSource.offpageBodyHeight <= 0 )
+            return;
+
+        const int targetBody = toIU( aSource.offpageBodyHeight );
+        int       low = 1;
+        int       high = targetBody;
+        int       best = low;
+
+        while( low <= high )
+        {
+            const int candidate = low + ( high - low ) / 2;
+            aLabel->SetTextSize( VECTOR2I( candidate, candidate ) );
+
+            const BOX2I body = aLabel->GetBodyBoundingBox( nullptr );
+            const bool horizontal =
+                    aLabel->GetSpinStyle() == SPIN_STYLE::LEFT
+                    || aLabel->GetSpinStyle() == SPIN_STYLE::RIGHT;
+            const int bodyThickness = horizontal ? body.GetHeight() : body.GetWidth();
+
+            if( bodyThickness <= targetBody )
+            {
+                best = candidate;
+                low = candidate + 1;
+            }
+            else
+            {
+                high = candidate - 1;
+            }
+        }
+
+        aLabel->SetTextSize( VECTOR2I( best, best ) );
+    }
+
+
     std::unique_ptr<SCH_SHAPE> makeShape( const MODEL_GRAPHIC& aGraphic, bool aPageCoordinates, int aPageHeight )
     {
         if( aGraphic.kind == MODEL_GRAPHIC_KIND::TEXT || aGraphic.points.size() < 2 )
@@ -478,19 +525,45 @@ namespace
     }
 
 
-    std::unique_ptr<SCH_TEXT> makeGraphicText( const MODEL_GRAPHIC&            aGraphic,
-                                               std::vector<PARSER_DIAGNOSTIC>& aDiagnostics )
+    std::unique_ptr<SCH_TEXT> makeGraphicText(
+            const MODEL_GRAPHIC& aGraphic,
+            std::vector<PARSER_DIAGNOSTIC>& aDiagnostics )
     {
         if( aGraphic.points.empty() )
-            THROW_IO_ERROR( FormatParserError( aGraphic.source, wxS( "symbol text has no position" ) ) );
+            THROW_IO_ERROR( FormatParserError(
+                    aGraphic.source,
+                    wxS( "symbol text has no position" ) ) );
 
-        auto text =
-                std::make_unique<SCH_TEXT>( localPoint( aGraphic.points.front() ), aGraphic.text.text, LAYER_DEVICE );
-        text->SetTextAngle( EDA_ANGLE( aGraphic.angle, TENTHS_OF_A_DEGREE_T ) );
-        applyTextPresentation( text.get(), aGraphic.presentation, aGraphic.presentation.visible, aDiagnostics );
+        auto text = std::make_unique<SCH_TEXT>(
+                localPoint( aGraphic.points.front() ),
+                aGraphic.text.text,
+                LAYER_DEVICE );
+
+        text->SetTextAngle(
+                EDA_ANGLE( aGraphic.angle, TENTHS_OF_A_DEGREE_T ) );
+
+        applyTextPresentation(
+                text.get(),
+                aGraphic.presentation,
+                aGraphic.presentation.visible,
+                aDiagnostics );
+
+        // PADS anchors embedded symbol text by a justified point on the
+        // rendered text cell.  KiCad keeps library text right-reading as
+        // symbol instances rotate, so preserve the rendered position by
+        // converting that edge/corner anchor to the geometric text center.
+        const BOX2I box = text->GetTextBox( nullptr );
+
+        text->SetPosition(
+                VECTOR2I(
+                        box.GetX() + box.GetWidth() / 2,
+                        box.GetY() + box.GetHeight() / 2 ) );
+
+        text->SetHorizJustify( GR_TEXT_H_ALIGN_CENTER );
+        text->SetVertJustify( GR_TEXT_V_ALIGN_CENTER );
+
         return text;
     }
-
 
     std::unique_ptr<SCH_TEXT> makePageText( const SOURCE_STRING& aText, const SOURCE_POINT& aPosition, int aAngle,
                                             const MODEL_TEXT_PRESENTATION& aPresentation, int aPageHeight,
@@ -642,15 +715,10 @@ namespace
         symbol->SetLibId( libId );
         symbol->SetLibSymbol( library.release() );
         symbol->SetPosition( pagePoint( aLabel.position, aPageHeight ) );
-        // PADS controller-20 off-page mirror flags are independent of the
-        // text-angle reflection already performed by the binary parser.
-        // Use the same X/Y mirror mapping as ordinary MODEL_PLACEMENT symbols.
-        if( aLabel.offpageMirrorFlags & 1 )
-            orientation |= SYM_MIRROR_Y;
 
-        if( aLabel.offpageMirrorFlags & 2 )
-            orientation |= SYM_MIRROR_X;
-
+        // symbolAngle is already the final PADS power/ground orientation:
+        // the binary parser has folded the OFFPAGE mirror flags into it.
+        // Applying those flags again here would mirror the symbol twice.
         symbol->SetOrientation( orientation );
         const wxString reference = wxString::Format( wxS( "#PWR%04d" ), aOrdinal );
         symbol->SetRef( &aPath, reference );
@@ -665,11 +733,17 @@ namespace
             value->SetText( aLabel.text.text );
             if( aLabel.hasNetNamePresentation )
             {
-                // NETNAMES owns the instance text presentation.
+                // NETNAMES stores its offset in the local CAEDECAL frame.
+                // Transform it through the final power-symbol orientation.
                 value->SetPosition( symbol->GetPosition()
                                     + localPoint( aLabel.textOffset ) );
+                // NETNAMES text angle is authored in the page frame, while
+                // SCH_FIELD orientation is relative to the parent symbol.
+                const int localTextAngle =
+                        NormalizeAngle( aLabel.textAngle - aLabel.symbolAngle );
+
                 value->SetTextAngle(
-                        EDA_ANGLE( aLabel.textAngle, TENTHS_OF_A_DEGREE_T ) );
+                        EDA_ANGLE( localTextAngle, TENTHS_OF_A_DEGREE_T ) );
                 applyTextPresentation( value, aLabel.presentation,
                                        aLabel.presentation.visible, aDiagnostics );
             }
@@ -2392,11 +2466,109 @@ namespace
             if( bus->vertices.size() < 2 )
                 THROW_IO_ERROR( FormatParserError( bus->source, wxS( "bus has inconsistent geometry" ) ) );
 
-            for( size_t vertex = 1; vertex < bus->vertices.size(); ++vertex )
+            // PADS BUSANGLE is a linear corner setback.  The binary parser
+            // converts the source mil value to MODEL half-mil coordinates.
+            const int64_t padsBusCornerOffset =
+                    aSourceSheet.defaultBusCornerOffset;
+
+            std::vector<SOURCE_POINT> renderedBusVertices;
+            renderedBusVertices.reserve( bus->vertices.size() * 2 );
+            renderedBusVertices.push_back( bus->vertices.front() );
+
+            for( size_t vertex = 1;
+                 vertex + 1 < bus->vertices.size();
+                 ++vertex )
             {
-                auto line = std::make_unique<SCH_LINE>( pagePoint( bus->vertices[vertex - 1], pageHeight ), LAYER_BUS );
-                line->SetEndPoint( pagePoint( bus->vertices[vertex], pageHeight ) );
-                line->SetStroke( STROKE_PARAMS( toIU( aSourceSheet.defaultBusWidth ), LINE_STYLE::SOLID ) );
+                const SOURCE_POINT& previous =
+                        bus->vertices[vertex - 1];
+                const SOURCE_POINT& corner =
+                        bus->vertices[vertex];
+                const SOURCE_POINT& next =
+                        bus->vertices[vertex + 1];
+
+                const int64_t inX = corner.x - previous.x;
+                const int64_t inY = corner.y - previous.y;
+                const int64_t outX = next.x - corner.x;
+                const int64_t outY = next.y - corner.y;
+
+                const bool incomingHorizontal =
+                        inY == 0 && inX != 0;
+                const bool incomingVertical =
+                        inX == 0 && inY != 0;
+                const bool outgoingHorizontal =
+                        outY == 0 && outX != 0;
+                const bool outgoingVertical =
+                        outX == 0 && outY != 0;
+
+                const bool rightAngle =
+                        ( incomingHorizontal && outgoingVertical )
+                        || ( incomingVertical && outgoingHorizontal );
+
+                if( !rightAngle )
+                {
+                    renderedBusVertices.push_back( corner );
+                    continue;
+                }
+
+                const int64_t incomingLength =
+                        std::abs( inX ) + std::abs( inY );
+                const int64_t outgoingLength =
+                        std::abs( outX ) + std::abs( outY );
+
+                // Never consume more than half of either adjacent segment.
+                const int64_t offset =
+                        std::min(
+                                padsBusCornerOffset,
+                                std::min(
+                                        incomingLength / 2,
+                                        outgoingLength / 2 ) );
+
+                if( offset <= 0 )
+                {
+                    renderedBusVertices.push_back( corner );
+                    continue;
+                }
+
+                const auto sign = []( int64_t aValue ) -> int64_t
+                {
+                    return ( aValue > 0 ) - ( aValue < 0 );
+                };
+
+                SOURCE_POINT before = corner;
+                SOURCE_POINT after = corner;
+
+                before.x -= sign( inX ) * offset;
+                before.y -= sign( inY ) * offset;
+
+                after.x += sign( outX ) * offset;
+                after.y += sign( outY ) * offset;
+
+                renderedBusVertices.push_back( before );
+                renderedBusVertices.push_back( after );
+            }
+
+            renderedBusVertices.push_back( bus->vertices.back() );
+
+            for( size_t vertex = 1;
+                 vertex < renderedBusVertices.size();
+                 ++vertex )
+            {
+                auto line = std::make_unique<SCH_LINE>(
+                        pagePoint(
+                                renderedBusVertices[vertex - 1],
+                                pageHeight ),
+                        LAYER_BUS );
+
+                line->SetEndPoint(
+                        pagePoint(
+                                renderedBusVertices[vertex],
+                                pageHeight ) );
+
+                line->SetStroke(
+                        STROKE_PARAMS(
+                                toIU( aSourceSheet.defaultBusWidth ),
+                                LINE_STYLE::SOLID ) );
+
                 aScreen->Append( line.get() );
                 line.release();
                 ++aStaged.result.counts.buses;
@@ -2441,26 +2613,33 @@ namespace
                 busLabel = wxS( "{" ) + bus->name.text + wxS( "}" );
             }
 
-            // PADS_V15_GLOBAL_BUS_LABEL: same source global net record on
-            // multiple sheets -> global KiCad bus; otherwise retain local.
-            if( bus->globalNetRecordIndex
-                && v15SharedBusRecords.contains( *bus->globalNetRecordIndex ) )
-            {
-                auto label = std::make_unique<SCH_GLOBALLABEL>(
-                        pagePoint( bus->vertices.front(), pageHeight ), busLabel );
-                label->SetShape( LABEL_FLAG_SHAPE::L_UNSPECIFIED );
-                aScreen->Append( label.get() );
-                label.release();
-            }
-            else
+            const bool hasExplicitBusNetName =
+                    std::ranges::any_of(
+                            MODEL_INDEX::ForSheet(
+                                    aIndex.labelsBySheet,
+                                    aSourceSheet.id ),
+                            [&]( const MODEL_LABEL* aLabel )
+                            {
+                                return aLabel->kind
+                                               == MODEL_LABEL_KIND::BUS
+                                       && aLabel->netNameBusRecordIndex
+                                       && *aLabel->netNameBusRecordIndex
+                                                  == bus->source.recordIndex;
+                            } );
+
+            if( !hasExplicitBusNetName )
             {
                 auto label = std::make_unique<SCH_LABEL>(
-                        pagePoint( bus->vertices.front(), pageHeight ), busLabel );
+                        pagePoint(
+                                bus->vertices.front(),
+                                pageHeight ),
+                        busLabel );
+
                 aScreen->Append( label.get() );
                 label.release();
-            }
 
-            ++aStaged.result.counts.labels;
+                ++aStaged.result.counts.labels;
+            }
 
             for( const MODEL_BUS_ENTRY& entry : bus->entries )
             {
@@ -2527,29 +2706,181 @@ namespace
                     adjacentPoint = adjacency->second.front();
                 }
 
-                const VECTOR2I start = pagePoint( entry.position, pageHeight );
+                // PADS stores the logical wire/bus intersection at
+                // entry.position.  The visible ripper is generated from
+                // BUSANGLE while the member wire itself approaches the bus
+                // perpendicularly.
+                //
+                // PADS convention:
+                //   horizontal member wire -> ripper bends UP
+                //   vertical member wire   -> ripper bends RIGHT
+                //
+                // Work in PADS/MODEL coordinates here; pagePoint() performs
+                // the Y-axis conversion to KiCad coordinates afterwards.
+                const int64_t wireDx =
+                        adjacentPoint.x - entry.position.x;
+                const int64_t wireDy =
+                        adjacentPoint.y - entry.position.y;
 
-                const VECTOR2I end = pagePoint( adjacentPoint, pageHeight );
-                const VECTOR2I delta = end - start;
-                const int      span = std::max( std::abs( delta.x ), std::abs( delta.y ) );
-                const int      entrySpan = std::min( span, schIUScale.MilsToIU( DEFAULT_SCH_ENTRY_SIZE ) );
-                // A stub longer than a third of an inch overflows this product in 32 bits
-                auto clamped = [&]( int aDelta )
+                const bool wireHorizontal =
+                        wireDy == 0 && wireDx != 0;
+                const bool wireVertical =
+                        wireDx == 0 && wireDy != 0;
+
+                if( !wireHorizontal && !wireVertical )
                 {
-                    return static_cast<int>( static_cast<int64_t>( aDelta ) * entrySpan / span );
+                    THROW_IO_ERROR(
+                            FormatParserError(
+                                    entry.source,
+                                    wxS( "PADS bus-entry member wire is not "
+                                         "orthogonal at the bus" ) ) );
+                }
+
+                bool    foundPerpendicularBusSegment = false;
+                int64_t busAvailable = 0;
+
+                for( size_t segment = 1;
+                     segment < bus->vertices.size();
+                     ++segment )
+                {
+                    const SOURCE_POINT& a =
+                            bus->vertices[segment - 1];
+                    const SOURCE_POINT& b =
+                            bus->vertices[segment];
+
+                    if( wireHorizontal )
+                    {
+                        // Horizontal member wire requires a vertical bus.
+                        const bool containsEntry =
+                                a.x == b.x
+                                && entry.position.x == a.x
+                                && entry.position.y >= std::min( a.y, b.y )
+                                && entry.position.y <= std::max( a.y, b.y );
+
+                        if( containsEntry )
+                        {
+                            foundPerpendicularBusSegment = true;
+
+                            // Horizontal net -> PADS ripper goes UP.
+                            busAvailable =
+                                    std::max(
+                                            busAvailable,
+                                            std::max( a.y, b.y )
+                                                    - entry.position.y );
+                        }
+                    }
+                    else
+                    {
+                        // Vertical member wire requires a horizontal bus.
+                        const bool containsEntry =
+                                a.y == b.y
+                                && entry.position.y == a.y
+                                && entry.position.x >= std::min( a.x, b.x )
+                                && entry.position.x <= std::max( a.x, b.x );
+
+                        if( containsEntry )
+                        {
+                            foundPerpendicularBusSegment = true;
+
+                            // Vertical net -> PADS ripper goes RIGHT.
+                            busAvailable =
+                                    std::max(
+                                            busAvailable,
+                                            std::max( a.x, b.x )
+                                                    - entry.position.x );
+                        }
+                    }
+                }
+
+                if( !foundPerpendicularBusSegment )
+                {
+                    THROW_IO_ERROR(
+                            FormatParserError(
+                                    entry.source,
+                                    wxS( "PADS bus-entry does not lie on a "
+                                         "perpendicular bus segment" ) ) );
+                }
+
+                if( busAvailable <= 0 )
+                {
+                    THROW_IO_ERROR(
+                            FormatParserError(
+                                    entry.source,
+                                    wxS( "PADS bus-entry has no room in its "
+                                         "canonical UP/RIGHT ripper direction" ) ) );
+                }
+
+                const int64_t wireAvailable =
+                        std::abs( wireDx ) + std::abs( wireDy );
+
+                const int64_t offset =
+                        std::min(
+                                aSourceSheet.defaultBusCornerOffset,
+                                std::min(
+                                        wireAvailable,
+                                        busAvailable ) );
+
+                if( offset <= 0 )
+                {
+                    THROW_IO_ERROR(
+                            FormatParserError(
+                                    entry.source,
+                                    wxS( "PADS bus-entry has zero BUSANGLE "
+                                         "ripper extent" ) ) );
+                }
+
+                const auto sign = []( int64_t aValue ) -> int64_t
+                {
+                    return ( aValue > 0 ) - ( aValue < 0 );
                 };
 
-                const VECTOR2I entryEnd = span == 0 ? end : start + VECTOR2I( clamped( delta.x ), clamped( delta.y ) );
-                auto entryItem = std::make_unique<SCH_BUS_WIRE_ENTRY>( start );
+                SOURCE_POINT busAnchor = entry.position;
+                SOURCE_POINT wireAnchor = entry.position;
+
+                if( wireHorizontal )
+                {
+                    // Wire retreats toward its first authored vertex.
+                    wireAnchor.x += sign( wireDx ) * offset;
+
+                    // PADS horizontal-net convention: UP.
+                    busAnchor.y += offset;
+                }
+                else
+                {
+                    // Wire retreats toward its first authored vertex.
+                    wireAnchor.y += sign( wireDy ) * offset;
+
+                    // PADS vertical-net convention: RIGHT.
+                    busAnchor.x += offset;
+                }
+
+                const VECTOR2I start =
+                        pagePoint( busAnchor, pageHeight );
+
+                const VECTOR2I entryEnd =
+                        pagePoint( wireAnchor, pageHeight );
+
+                const VECTOR2I end =
+                        pagePoint( adjacentPoint, pageHeight );
+
+                auto entryItem =
+                        std::make_unique<SCH_BUS_WIRE_ENTRY>( start );
+
                 entryItem->SetSize( entryEnd - start );
                 aScreen->Append( entryItem.get() );
                 entryItem.release();
 
                 if( entryEnd != end )
                 {
-                    auto wire = std::make_unique<SCH_LINE>( entryEnd, LAYER_WIRE );
+                    auto wire =
+                            std::make_unique<SCH_LINE>(
+                                    entryEnd, LAYER_WIRE );
+
                     wire->SetEndPoint( end );
-                    wire->SetStroke( STROKE_PARAMS( 0, LINE_STYLE::SOLID ) );
+                    wire->SetStroke(
+                            STROKE_PARAMS(
+                                    0, LINE_STYLE::SOLID ) );
+
                     aScreen->Append( wire.get() );
                     wire.release();
                     ++aStaged.result.counts.wires;
@@ -2904,19 +3235,24 @@ namespace
 
             case MODEL_LABEL_KIND::GLOBAL:
             {
-                if( label.netNameMemberNetId
-                    && v15LocalMemberNets.contains( *label.netNameMemberNetId ) )
+                if( label.netNameBusEntryRecordIndex
+                    || ( label.netNameMemberNetId
+                         && v15LocalMemberNets.contains( *label.netNameMemberNetId ) ) )
                 {
-                    // PADS_V15_LOCAL_NETNAME: normal KiCad bus member label.
-                    item = std::make_unique<SCH_LABEL>( v14LabelPosition, label.text.text );
+                    // NETNAMES attached to a PADS bus entry is a normal
+                    // member-net label, not an off-page/global label.
+                    item = std::make_unique<SCH_LABEL>(
+                            v14LabelPosition, label.text.text );
                 }
                 else
                 {
                     auto globalLabel =
-                            std::make_unique<SCH_GLOBALLABEL>( v14LabelPosition, label.text.text );
+                            std::make_unique<SCH_GLOBALLABEL>(
+                                    v14LabelPosition, label.text.text );
                     globalLabel->SetShape( LABEL_FLAG_SHAPE::L_UNSPECIFIED );
                     item = std::move( globalLabel );
                 }
+
                 break;
             }
 
@@ -2960,10 +3296,37 @@ namespace
 
             }
 
+            // A PADS NETNAMES record can become a local KiCad
+            // SCH_LABEL through more than one path:
+            //
+            //  - an explicitly resolved bus entry
+            //  - a member net known to be local to a bus
+            //
+            // Do not key the presentation fix only on
+            // netNameBusEntryRecordIndex.  The concrete KiCad type is the
+            // authoritative distinction here: GLOBAL source semantics that
+            // materialized as SCH_LABEL are local electrical NETNAMES.
+            //
+            // SetSpinStyle() must run after applyTextPresentation(), because
+            // that function changes angle/justification.
+            if( label.kind == MODEL_LABEL_KIND::GLOBAL )
+            {
+                if( auto* localLabel =
+                            dynamic_cast<SCH_LABEL*>( item.get() ) )
+                {
+                    localLabel->SetSpinStyle(
+                            padsBusEntryLabelSpinStyle(
+                                    label.textOffset ) );
+                }
+            }
+
             if( label.kind == MODEL_LABEL_KIND::GLOBAL && label.definition.id.IsValid() )
             {
-                applyOffpageDirection( static_cast<SCH_GLOBALLABEL*>( item.get() ), label,
+                auto* globalLabel = static_cast<SCH_GLOBALLABEL*>( item.get() );
+
+                applyOffpageDirection( globalLabel, label,
                                        definitionById( aIndex, label.definition.id ) );
+                fitOffpageBodyHeight( globalLabel, label );
             }
 
             aScreen->Append( item.get() );
@@ -2978,6 +3341,7 @@ namespace
             std::unique_ptr<SCH_TEXT> text =
                     makePageText( sourceText.text, sourceText.position, sourceText.angle, sourceText.presentation,
                                   pageHeight, aStaged.result.diagnostics );
+
             aScreen->Append( text.get() );
             text.release();
             ++aStaged.result.counts.texts;
@@ -3270,8 +3634,19 @@ VECTOR2I PADS_SCH_BINARY_BUILDER::TextSize( const MODEL_TEXT_PRESENTATION& aPres
         }
     }
 
-    const ADVANCED_CFG& cfg = ADVANCED_CFG::GetCfg();
-    return { KiROUND( height * cfg.m_PadsSchTextWidthScale ), KiROUND( height * cfg.m_PadsSchTextHeightScale ) };
+    // PADS binary schematic Stroke text uses MODEL_TEXT_PRESENTATION
+    // dimensions in half-mils.  Keep the binary calibration separate
+    // from the historical ASCII schematic importer scale factors.
+    //
+    // This restores the visual calibration previously used by the
+    // binary importer before TextSize() was centralized.
+    constexpr double PADS_BINARY_STROKE_TEXT_WIDTH_SCALE  = 0.72;
+    constexpr double PADS_BINARY_STROKE_TEXT_HEIGHT_SCALE = 0.68;
+
+    return {
+        KiROUND( height * PADS_BINARY_STROKE_TEXT_WIDTH_SCALE ),
+        KiROUND( height * PADS_BINARY_STROKE_TEXT_HEIGHT_SCALE )
+    };
 }
 
 } // namespace PADS_SCH_BINARY
