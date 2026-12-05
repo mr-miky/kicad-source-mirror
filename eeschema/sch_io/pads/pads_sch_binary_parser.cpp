@@ -2066,12 +2066,14 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                 definitionPin.namePresentation.visible = definitionPin.namePresentation.height != 0
                                                          && ( aCursor.U16At( terminalOffset + 24 ) & 0x8000 ) == 0;
 
-                // The first T-line pair locates the pin number; the second locates the pin name.
-                definitionPin.numberOffset = { decodeLocalCoordinate( aCursor.U16At( terminalOffset + 6 ) ),
-                                               decodeLocalCoordinate( aCursor.U16At( terminalOffset + 8 ) ),
+                // PADS Logic v0x000D TERMINAL T presentation:
+                // +06/+08 = pin-name pair, +0A/+0C = pin-number pair.
+                definitionPin.nameOffset = { decodeLocalCoordinate( aCursor.U16At( terminalOffset + 6 ) ),
+                                             decodeLocalCoordinate( aCursor.U16At( terminalOffset + 8 ) ),
+                                             pinSource };
+                definitionPin.numberOffset = { decodeLocalCoordinate( aCursor.U16At( terminalOffset + 10 ) ),
+                                               decodeLocalCoordinate( aCursor.U16At( terminalOffset + 12 ) ),
                                                pinSource };
-                definitionPin.nameOffset = { decodeLocalCoordinate( aCursor.U16At( terminalOffset + 10 ) ),
-                                             decodeLocalCoordinate( aCursor.U16At( terminalOffset + 12 ) ), pinSource };
                 const uint16_t presentationFlags = aCursor.U16At( terminalOffset + 22 );
                 const uint16_t visibilityFlags = aCursor.U16At( terminalOffset + 24 );
                 definitionPin.presentationFlags = presentationFlags;
@@ -2083,18 +2085,24 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                 definitionPin.xym = ( presentationFlags & 0x0006 ) >> 1;
 
                 definitionPin.angle = ( presentationFlags & 0x0001 ) != 0 ? 900 : 0;
-                definitionPin.numberAngle = ( presentationFlags & 0x0100 ) != 0 ? 900 : 0;
-                definitionPin.nameAngle = ( visibilityFlags & 0x0001 ) != 0 ? 900 : 0;
 
-                definitionPin.numberJustification =
-                        terminalJustification( ( presentationFlags >> 12 ) & 0x0F, definitionPin.numberAngle != 0 );
+                // TERMINAL +16 owns the pin-name presentation.
+                definitionPin.nameAngle =
+                        ( presentationFlags & 0x0100 ) != 0 ? 900 : 0;
+                definitionPin.nameJustification =
+                        terminalJustification( ( presentationFlags >> 12 ) & 0x0F,
+                                               definitionPin.nameAngle != 0 );
 
                 if( ( presentationFlags & 0x00F8 ) != 0 )
                     PADS_SCH_BINARY_PARSER::RecordUnknownEnum( wxS( "terminal side" ), presentationFlags, pinSource,
                                                                aModel.diagnostics );
 
-                definitionPin.nameJustification =
-                        terminalJustification( ( visibilityFlags >> 4 ) & 0x0F, definitionPin.nameAngle != 0 );
+                // TERMINAL +18 owns the pin-number presentation.
+                definitionPin.numberAngle =
+                        ( visibilityFlags & 0x0001 ) != 0 ? 900 : 0;
+                definitionPin.numberJustification =
+                        terminalJustification( ( visibilityFlags >> 4 ) & 0x0F,
+                                               definitionPin.numberAngle != 0 );
                 const uint16_t nameOffsetFlags = visibilityFlags & 0x0F00;
                 definitionPin.nameOffsetAngle = ( nameOffsetFlags & 0x0100 ) != 0 ? 900 : 0;
                 definitionPin.numberOffsetAngle = ( nameOffsetFlags & 0x0200 ) != 0 ? 900 : 0;
