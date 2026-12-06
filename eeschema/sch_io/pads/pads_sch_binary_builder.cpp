@@ -738,13 +738,12 @@ namespace
                 // Transform it through the final power-symbol orientation.
                 value->SetPosition( symbol->GetPosition()
                                     + localPoint( aLabel.textOffset ) );
-                // NETNAMES text angle is authored in the page frame, while
-                // SCH_FIELD orientation is relative to the parent symbol.
-                const int localTextAngle =
-                        NormalizeAngle( aLabel.textAngle - aLabel.symbolAngle );
-
+                // NETNAMES stores the authored text angle independently from
+                // the OFFPAGE/power-symbol orientation.  SCH_FIELD keeps text
+                // readable across 180-degree parent symbol rotations, so do
+                // not subtract the power-symbol angle here.
                 value->SetTextAngle(
-                        EDA_ANGLE( localTextAngle, TENTHS_OF_A_DEGREE_T ) );
+                        EDA_ANGLE( aLabel.textAngle, TENTHS_OF_A_DEGREE_T ) );
                 applyTextPresentation( value, aLabel.presentation,
                                        aLabel.presentation.visible, aDiagnostics );
             }
@@ -896,6 +895,8 @@ namespace
     };
 
 
+#if defined( PADS_ENABLE_EXPLICIT_DIO_V_PIN_NAMES ) && PADS_ENABLE_EXPLICIT_DIO_V_PIN_NAMES
+
     VECTOR2I padsTerminalNameOffset( const MODEL_PIN_DEFINITION& aPin )
     {
         const double radians = static_cast<double>( aPin.angle ) * M_PI / 1800.0;
@@ -979,6 +980,8 @@ namespace
 
         return text;
     }
+
+#endif // PADS_ENABLE_EXPLICIT_DIO_V_PIN_NAMES
 
 
     struct MODEL_INDEX
@@ -1469,6 +1472,7 @@ namespace
         // transform the authored local offset into the placed symbol's sheet orientation.
         VECTOR2I fieldOffset =
                 aSymbol->GetTransform().TransformCoordinate( localPoint( aSource.position ) );
+
         field->SetPosition( aSymbol->GetPosition() + fieldOffset );
         field->SetTextAngle( EDA_ANGLE( aSource.angle, TENTHS_OF_A_DEGREE_T ) );
         MODEL_TEXT_PRESENTATION fieldPresentation = aSource.presentation;
@@ -3365,16 +3369,6 @@ namespace
             const VECTOR2I v14LabelPosition = v14Relocated == v14BusLabelAnchors.end()
                                                 ? pagePoint( label.position, pageHeight )
                                                 : v14Relocated->second;
-
-            const SOURCE_POINT* adjacentWirePoint = nullptr;
-            auto adjacency = aIndex.endpointAdjacencyBySheet.find(
-                    { aSourceSheet.id.Value(), label.position.x, label.position.y } );
-
-            if( adjacency != aIndex.endpointAdjacencyBySheet.end()
-                && !adjacency->second.empty() )
-            {
-                adjacentWirePoint = &adjacency->second.front();
-            }
 
             const bool hierarchicalOffpage =
                     aHierarchicalOffpageLabels

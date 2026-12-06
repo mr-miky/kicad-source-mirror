@@ -674,19 +674,23 @@ types:
         doc: Exact presentation bytes; the paired ASCII fields do not distinguish their semantics, so importer disposition is PRESERVED.
       - id: global_net_record
         type: u4
-      - id: text_x_offset_quarter_mil
+      - id: text_x_offset_raw
         type: s2
-      - id: text_y_offset_quarter_mil
+        doc: Signed NETNAMES text X offset; paired ASCII value is raw times 2 mil.
+      - id: text_y_offset_raw
         type: s2
+        doc: Signed NETNAMES text Y offset; paired ASCII value is raw times 2 mil.
       - id: rotation_tenths_degree
         type: u2
       - id: justification
         type: u2
         doc: The low byte is the Logic 9.0 justification code; paired vendor fields prove the high byte carries unrelated packed data.
-      - id: secondary_x_offset_quarter_mil
+      - id: preserved_word_1c
         type: s2
-      - id: secondary_y_offset_quarter_mil
+        doc: Zero in all 866 records of the audited v0x000D corpus; semantics unproved.
+      - id: preserved_word_1e
         type: s2
+        doc: Zero in all 866 records of the audited v0x000D corpus; semantics unproved.
       - id: preserved_presentation_20
         type: u2
         doc: Exact paired-ASCII presentation word with unproved semantics; importer disposition is PRESERVED.
@@ -697,16 +701,21 @@ types:
       - id: owner_handle
         type: u2
         doc: "Typed owner: 0x2xxx controller-20 off-page record, 0x4xxx controller-18 bus record, otherwise controller-15 placement record."
-      - id: owner_child_handle
+      - id: owner_subindex
         type: u2
-        doc: Bus member ordinal for 0x4xxx owners; placement-local pin ordinal for controller-15 owners.
-      - id: predecessor_record
+        doc: >-
+          Owner-local subindex. BUS-owned values fit the associated vertex range, but the
+          corpus does not distinguish vertex from segment selection. Special OFFPAGE and
+          bus-entry owners use zero in the audited corpus.
+      - id: preserved_secondary_link_2a
         type: u2
-      - id: successor_record
+        doc: Raw secondary link; observed as valid indexes, 0xfffc or 0xffff. Semantics unproved.
+      - id: preserved_word_2c
         type: u2
-      - id: preserved_tail
+        doc: 0xffff in the audited v0x000D corpus; preserve without assigning semantics.
+      - id: preserved_word_2e
         type: u2
-        doc: Exact record tail; paired ASCII does not expose semantics, so importer disposition is PRESERVED.
+        doc: Zero in the audited v0x000D corpus; preserve without assigning semantics.
 
   bus_controller:
     params:
@@ -735,11 +744,14 @@ types:
       - id: preserved_relationship_14
         type: u4
         doc: Exact bus relationship word; generated bus diffs do not identify an exported property, so importer disposition is PRESERVED.
-      - id: tail_bus_entry_handle
+      - id: bus_entry_list_head
         type: u2
-      - id: preserved_relationship_1a
+        doc: Head of the BUS-entry list; validated against native v0x000D ownership chains.
+      - id: net_name_list_head
         type: u2
-        doc: Exact bus relationship word; generated bus diffs do not identify an exported property, so importer disposition is PRESERVED.
+        doc: >-
+          Head of the BUS-owned NETNAMES list. Verified for all 66 buses in the paired
+          FrontPanel corpus; empty lists retain the native terminator.
       - id: bounds_x1_biased_quarter_mil
         type: u2
       - id: bounds_y1_biased_quarter_mil
@@ -1071,18 +1083,24 @@ types:
         doc: Exact placed-pin link prefix; controller-16 ordinal diffs prove only the adjacent pin ordinal, so importer disposition is PRESERVED.
       - id: definition_pin_ordinal
         type: u2
-      - id: number_offset_x_half_mil_divided_by_2
+      - id: name_presentation_x_raw
         type: s2
-        doc: Paired Logic 9 placement pin records prove this signed value times two is the pin-number X offset in source half-mils.
-      - id: number_offset_y_half_mil_divided_by_2
+        doc: >-
+          Effective placed pin-name presentation X offset. Paired ASCII value is raw times
+          2 mil. Normally equal to TERMINAL +06, but instance overrides exist; this is a
+          replacement candidate, not an additive delta.
+      - id: name_presentation_y_raw
         type: s2
-        doc: Paired Logic 9 placement pin records prove this signed value times two is the pin-number Y offset in source half-mils.
-      - id: number_presentation_flags
+        doc: >-
+          Effective placed pin-name presentation Y offset. Paired ASCII value is raw times
+          2 mil. Normally equal to TERMINAL +08, but instance overrides exist.
+      - id: presentation_flags
         type: u2
         doc: >-
-          Bit 0 rotates the pin number. A native-reopened controlled fixture proves bits 4-7
-          encode Logic 9 justification codes 0-15 through nibble values
-          0,2,8,A,1,3,9,B,4,6,C,E,5,7,D,F. Remaining bits are retained.
+          For observed records bit 0 selects a 90-degree presentation angle and bit 5
+          participates in justification. Bit 0x0100 strongly correlates with an explicit
+          CONNECTION endpoint but has known exceptions; it is not an authoritative
+          connection or visibility flag. Preserve all remaining bits.
 
   placement_field_controller:
     params:
@@ -1101,10 +1119,12 @@ types:
       - id: preserved_field_link
         size: 6
         doc: Exact custom-field link bytes; generated field diffs prove the adjacent font and presentation fields only, so importer disposition is PRESERVED.
-      - id: x_half_mil
+      - id: x_offset_raw
         type: s2
-      - id: y_half_mil
+        doc: CAEDECAL-local field X offset; paired ASCII coordinate is raw times 2 mil.
+      - id: y_offset_raw
         type: s2
+        doc: CAEDECAL-local field Y offset; paired ASCII coordinate is raw times 2 mil.
       - id: rotation_tenths_degree
         type: u2
       - id: justification
@@ -1248,10 +1268,12 @@ types:
 
   symbol_vertex_record:
     seq:
-      - id: x_quarter_mil
+      - id: x_raw
         type: s2
-      - id: y_quarter_mil
+        doc: Signed symbol-local coordinate count; paired geometry uses 2 mil per count.
+      - id: y_raw
         type: s2
+        doc: Signed symbol-local coordinate count; paired geometry uses 2 mil per count.
       - id: arc_marker
         type: s2
 
@@ -1267,21 +1289,31 @@ types:
 
   symbol_arc_record:
     seq:
-      - id: sweep_angle_tenths_degree
+      - id: angle_word_00
         type: u2
-      - id: direction_marker
+        doc: >-
+          Preserved angular word. The v0.20 endpoint-fit candidate interprets this as start
+          angle in tenths of a degree, but direct native/ASCII proof remains incomplete.
+      - id: angle_word_02
         type: s2
+        doc: >-
+          Preserved signed angular word. The v0.20 endpoint-fit candidate interprets this as
+          signed sweep in tenths of a degree; do not promote that candidate to a format rule yet.
       - id: preserved_arc_word_04
         type: s2
         doc: Exact arc marker between direction and bounds; generated clockwise/counterclockwise arcs do not prove semantics, so importer disposition is PRESERVED.
-      - id: bounding_x1_half_mil_divided_by_2
+      - id: bounding_x1_raw
         type: s2
-      - id: bounding_y1_half_mil_divided_by_2
+        doc: Signed ellipse-bound coordinate count; 2 mil per count.
+      - id: bounding_y1_raw
         type: s2
-      - id: bounding_x2_half_mil_divided_by_2
+        doc: Signed ellipse-bound coordinate count; 2 mil per count.
+      - id: bounding_x2_raw
         type: s2
-      - id: bounding_y2_half_mil_divided_by_2
+        doc: Signed ellipse-bound coordinate count; 2 mil per count.
+      - id: bounding_y2_raw
         type: s2
+        doc: Signed ellipse-bound coordinate count; 2 mil per count.
 
   used_decal_controller:
     params:
@@ -1392,30 +1424,30 @@ types:
         type: s2
       - id: y_half_mil_divided_by_2
         type: s2
-      - id: pin_number_x_mils
+      - id: name_presentation_x_raw
         type: s2
-        doc: Pin-number X location relative to the terminal, stored at half the ASCII mil value.
-      - id: pin_number_y_mils
+        doc: Pin-name presentation X offset. Paired ASCII value is raw times 2 mil.
+      - id: name_presentation_y_raw
         type: s2
-        doc: Pin-number Y location relative to the terminal, stored at half the ASCII mil value.
-      - id: pin_name_x_mils
+        doc: Pin-name presentation Y offset. Paired ASCII value is raw times 2 mil.
+      - id: number_presentation_x_raw
         type: s2
-        doc: Pin-name X location relative to the terminal, stored at half the ASCII mil value.
-      - id: pin_name_y_mils
+        doc: Pin-number presentation X offset. Paired ASCII value is raw times 2 mil.
+      - id: number_presentation_y_raw
         type: s2
-        doc: Pin-name Y location relative to the terminal, stored at half the ASCII mil value.
-      - id: pin_property_label_x_mils
+        doc: Pin-number presentation Y offset. Paired ASCII value is raw times 2 mil.
+      - id: additional_name_offset_x_raw
         type: s2
-        doc: Pin-property label X location from the ASCII P-line.
-      - id: pin_property_label_y_mils
+        doc: Additional pin-name X offset. Paired ASCII value is raw times 2 mil.
+      - id: additional_name_offset_y_raw
         type: s2
-        doc: Pin-property label Y location from the ASCII P-line.
-      - id: net_name_label_x_mils
+        doc: Additional pin-name Y offset. Paired ASCII value is raw times 2 mil.
+      - id: additional_number_offset_x_raw
         type: s2
-        doc: Net-name label X location from the ASCII P-line.
-      - id: net_name_label_y_mils
+        doc: Additional pin-number X offset. Paired ASCII value is raw times 2 mil.
+      - id: additional_number_offset_y_raw
         type: s2
-        doc: Net-name label Y location from the ASCII P-line.
+        doc: Additional pin-number Y offset. Paired ASCII value is raw times 2 mil.
       - id: side_and_name_presentation_flags
         type: u2
         doc: >-
@@ -1453,9 +1485,12 @@ types:
         type: u4
       - id: pin_prefix_index
         type: u4
-      - id: preserved_part_type_word_34
+      - id: signal_pin_prefix_index
         type: u4
-        doc: Exact part-type word; multigate and connector diffs prove adjacent prefix indexes only, so importer disposition is PRESERVED.
+        doc: >-
+          First default SIGPIN record in sheet controller 12. Together with signal_pin_count
+          this selects the PARTTYPE default signal-pin span; empty spans need not have a
+          meaningful start value.
       - id: preserved_part_type_word_38
         type: u4
         doc: Exact part-type word; multigate and connector diffs prove adjacent prefix indexes only, so importer disposition is PRESERVED.
@@ -1516,8 +1551,9 @@ types:
         type: u1
       - id: electrical_type
         type: u1
-      - id: pin_flags
+      - id: preserved_pin_tail
         type: u2
+        doc: Raw PIN tail; zero in all observed ordinary PIN definitions. Semantics unproved.
 
   signal_pin_controller:
     params:
