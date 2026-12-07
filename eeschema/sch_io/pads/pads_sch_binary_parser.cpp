@@ -1608,6 +1608,11 @@ namespace
         size_t partEndpoints = 0;
         size_t offpageEndpoints = 0;
         size_t tiedotEndpoints = 0;
+        size_t partGraphicalResolved = 0;
+        size_t partIdentityCandidates = 0;
+        size_t partNumericSuffixExcluded = 0;
+        size_t partNonidentityCandidates = 0;
+        size_t partInvalidGlobalParts = 0;
     };
 
 
@@ -1622,6 +1627,11 @@ namespace
         constexpr size_t V6_NET_BYTES = 24;
         constexpr size_t CONNECTION_BYTES = 32;
         constexpr size_t VERTEX_BYTES = 4;
+        constexpr size_t V6_PART_BYTES = 112;
+        constexpr size_t V6_CAEDECAL_BYTES = 88;
+        constexpr size_t V6_PARTTYPE_BYTES = 76;
+        constexpr size_t V6_GATE_BYTES = 12;
+        constexpr size_t V6_LOCAL16_BYTES = 8;
         constexpr uint16_t LEGACY_COORDINATE_ORIGIN = 0xC180;
 
         const auto& cursor = aSdb.Cursor();
@@ -1630,8 +1640,52 @@ namespace
         const auto& membershipPool = aSdb.Pools()[4];
         const auto& netPool = aSdb.Pools()[8];
         const auto& nameHeapPool = aSdb.Pools()[1];
+        const auto& globalPartPool = aSdb.Pools()[6];
+
+        const size_t partBase = aControllers.offsets[15];
+        const size_t decalBase = aControllers.offsets[7];
+        const size_t partTypeBase = aControllers.offsets[9];
+        const size_t gateBase = aControllers.offsets[10];
+        const size_t local16Base = aControllers.offsets[16];
 
         LEGACY_V6_CONNECTIVITY_MODEL_COUNTS counts;
+
+        /*
+         * Exact v6 walker audit predicate:
+         *
+         *     bool(re.search(r'-[0-9]+$', ref))
+         *
+         * PART reference begins at +0x46 and is bounded by the
+         * 112-byte PART record.  Python '$' also accepts one final
+         * newline, so reproduce that behavior exactly.
+         */
+        auto hasNumericReferenceSuffix =
+                [&]( size_t aPartOffset ) -> bool
+        {
+            const size_t begin = aPartOffset + 0x46;
+            const size_t limit = aPartOffset + V6_PART_BYTES;
+
+            size_t end = begin;
+
+            while( end < limit && aBytes[end] != 0 )
+                ++end;
+
+            if( end > begin && aBytes[end - 1] == '\n' )
+                --end;
+
+            size_t pos = end;
+
+            while( pos > begin
+                   && aBytes[pos - 1] >= '0'
+                   && aBytes[pos - 1] <= '9' )
+            {
+                --pos;
+            }
+
+            return pos < end
+                   && pos > begin
+                   && aBytes[pos - 1] == '-';
+        };
 
         if( membershipPool.usedBytes
             != uint64_t( membershipPool.count ) * NET_MEMBERSHIP_BYTES )
@@ -2040,8 +2094,28 @@ namespace
 
                 MODEL_CONNECTION_ENDPOINT endpoint;
                 endpoint.source = endpointSource;
-                endpoint.kind =
-                        MODEL_ENDPOINT_KIND::INVALID;
+
+                /*
+                 * Walker identifies v6 endpoint owner classes:
+                 *   0 = PART
+                 *   2 = OFFPAGE
+                 *   3 = TIEDOT
+                 *
+                 * PART remains unresolved until its graphical terminal
+                 * ordinal can be mapped to a MODEL pin.  OFFPAGE and
+                 * TIEDOT are electrical point endpoints in the MODEL.
+                 */
+                switch( objectClass )
+                {
+                case 2:
+                case 3:
+                    endpoint.kind = MODEL_ENDPOINT_KIND::POINT;
+                    break;
+
+                default:
+                    endpoint.kind = MODEL_ENDPOINT_KIND::INVALID;
+                    break;
+                }
 
                 if( !connection.vertices.empty() )
                 {
@@ -2107,6 +2181,328 @@ namespace
                                 wxS( "%u" ),
                                 terminalSubindices[endpointIndex] ),
                         subindexSource );
+
+                /*
+                 * v6 PART endpoint candidate mapping.
+                 *
+                 * Keep graphical identity and candidate logical identity
+                 * separate.  Walker has not established permutation
+                 * direction for nonidentity Local16 vectors, nor authoritative
+                 * physical pin identity.  Therefore this block never promotes
+                 * the endpoint to MODEL_ENDPOINT_KIND::PIN.
+                 */
+                if( objectClass == 0
+                    && objectRecord < pools[15].count )
+                {
+                    const size_t partOffset =
+                            partBase
+                            + size_t( objectRecord )
+                                      * V6_PART_BYTES;
+
+                    const uint16_t selectedDecal =
+                            cursor.U16At(
+                                    partOffset + 0x32 );
+
+                    const uint16_t terminalSubindex =
+                            terminalSubindices[
+                                    endpointIndex ];
+
+                    bool graphicalResolved = false;
+                    uint32_t graphicalTerminalRecord = 0;
+
+                    if( selectedDecal < pools[7].count )
+                    {
+                        const size_t decalOffset =
+                                decalBase
+                                + size_t( selectedDecal )
+                                          * V6_CAEDECAL_BYTES;
+
+                        const uint8_t terminalCount =
+                                cursor.U8At(
+                                        decalOffset + 0x2A );
+
+                        const uint32_t terminalStart =
+                                cursor.U32At(
+                                        decalOffset + 0x2C );
+
+                        if( terminalSubindex < terminalCount
+                            && terminalStart < pools[8].count
+                            && terminalCount
+                                    <= pools[8].count
+                                               - terminalStart )
+                        {
+                            graphicalResolved = true;
+                            graphicalTerminalRecord =
+                                    terminalStart
+                                    + terminalSubindex;
+
+                            ++counts.partGraphicalResolved;
+
+                            preserve(
+                                    wxS( "legacy_v6_graphical_terminal_record" ),
+                                    wxString::Format(
+                                            wxS( "%u" ),
+                                            graphicalTerminalRecord ),
+                                    subindexSource );
+                        }
+                    }
+
+                    const uint16_t globalPart =
+                            cursor.U16At(
+                                    partOffset + 0x30 );
+
+                    if( globalPart >= globalPartPool.count )
+                    {
+                        ++counts.partInvalidGlobalParts;
+
+                        preserve(
+                                wxS( "legacy_v6_endpoint_pin_candidate_status" ),
+                                wxS( "invalid_global_part" ),
+                                endpointSource );
+                    }
+                    else if( hasNumericReferenceSuffix(
+                                     partOffset ) )
+                    {
+                        ++counts.partNumericSuffixExcluded;
+
+                        preserve(
+                                wxS( "legacy_v6_endpoint_pin_candidate_status" ),
+                                wxS( "numeric_suffix_excluded" ),
+                                endpointSource );
+                    }
+                    else if( graphicalResolved )
+                    {
+                        auto placement =
+                                std::ranges::find_if(
+                                        aModel.placements,
+                                        [&]( const MODEL_PLACEMENT&
+                                                     aPlacement )
+                                        {
+                                            return
+                                                    aPlacement.source.sheet
+                                                            == static_cast<int>(
+                                                                    aSheetIndex )
+                                                    && aPlacement.source.recordIndex
+                                                            == objectRecord;
+                                        } );
+
+                        /*
+                         * materializeLegacyV6Placements() sets unit to
+                         * matchedGate->unit, where unit == gateOrdinal + 1.
+                         * Reuse that already-guarded Eeschema decision instead
+                         * of re-running CAEDECAL/slot gate selection here.
+                         */
+                        if( placement
+                                    != aModel.placements.end()
+                            && placement->unit != 0 )
+                        {
+                            const uint16_t partTypeRecord =
+                                    cursor.U16At(
+                                            partOffset
+                                            + 0x2E );
+
+                            if( partTypeRecord
+                                    < pools[9].count )
+                            {
+                                const size_t partTypeOffset =
+                                        partTypeBase
+                                        + size_t(
+                                                  partTypeRecord )
+                                                  * V6_PARTTYPE_BYTES;
+
+                                const uint32_t gateStart =
+                                        cursor.U32At(
+                                                partTypeOffset
+                                                + 0x2C );
+
+                                const uint32_t pinStart =
+                                        cursor.U32At(
+                                                partTypeOffset
+                                                + 0x30 );
+
+                                const uint16_t gateCount =
+                                        cursor.U16At(
+                                                partTypeOffset
+                                                + 0x40 );
+
+                                const size_t gateOrdinal =
+                                        size_t(
+                                                placement->unit
+                                                - 1 );
+
+                                if( gateStart
+                                            <= pools[10].count
+                                    && gateCount
+                                            <= pools[10].count
+                                                       - gateStart
+                                    && gateOrdinal
+                                            < gateCount )
+                                {
+                                    size_t logicalPinBase =
+                                            pinStart;
+
+                                    bool pinSpanValid =
+                                            logicalPinBase
+                                            <= pools[11].count;
+
+                                    for( size_t prior = 0;
+                                         pinSpanValid
+                                         && prior
+                                                    < gateOrdinal;
+                                         ++prior )
+                                    {
+                                        const size_t priorGateOffset =
+                                                gateBase
+                                                + ( gateStart
+                                                    + prior )
+                                                          * V6_GATE_BYTES;
+
+                                        const uint16_t priorPinCount =
+                                                cursor.U16At(
+                                                        priorGateOffset
+                                                        + 0x08 );
+
+                                        if( priorPinCount
+                                                > pools[11].count
+                                                          - logicalPinBase )
+                                        {
+                                            pinSpanValid = false;
+                                            break;
+                                        }
+
+                                        logicalPinBase +=
+                                                priorPinCount;
+                                    }
+
+                                    const size_t gateOffset =
+                                            gateBase
+                                            + ( gateStart
+                                                + gateOrdinal )
+                                                      * V6_GATE_BYTES;
+
+                                    const uint16_t gatePinCount =
+                                            cursor.U16At(
+                                                    gateOffset
+                                                    + 0x08 );
+
+                                    if( pinSpanValid
+                                        && logicalPinBase
+                                                <= pools[11].count
+                                        && gatePinCount
+                                                <= pools[11].count
+                                                          - logicalPinBase )
+                                    {
+                                        const uint32_t local16Start =
+                                                cursor.U32At(
+                                                        partOffset
+                                                        + 0x04 );
+
+                                        const uint16_t placementTerminalCount =
+                                                cursor.U16At(
+                                                        partOffset
+                                                        + 0x3A );
+
+                                        if( placementTerminalCount
+                                                    == gatePinCount
+                                            && terminalSubindex
+                                                    < placementTerminalCount
+                                            && local16Start
+                                                    <= pools[16].count
+                                            && placementTerminalCount
+                                                    <= pools[16].count
+                                                               - local16Start )
+                                        {
+                                            std::vector<bool> seen(
+                                                    placementTerminalCount,
+                                                    false );
+
+                                            bool permutation = true;
+                                            bool identity = true;
+                                            uint16_t mappedOrdinal = 0;
+
+                                            for( size_t ordinal = 0;
+                                                 ordinal
+                                                        < placementTerminalCount;
+                                                 ++ordinal )
+                                            {
+                                                const size_t local16Offset =
+                                                        local16Base
+                                                        + ( local16Start
+                                                            + ordinal )
+                                                                  * V6_LOCAL16_BYTES;
+
+                                                const uint16_t value =
+                                                        cursor.U16At(
+                                                                local16Offset
+                                                                + 0x06 );
+
+                                                if( ordinal
+                                                        == terminalSubindex )
+                                                {
+                                                    mappedOrdinal =
+                                                            value;
+                                                }
+
+                                                if( value
+                                                            >= placementTerminalCount
+                                                    || seen[value] )
+                                                {
+                                                    permutation = false;
+                                                    break;
+                                                }
+
+                                                seen[value] = true;
+
+                                                if( value != ordinal )
+                                                    identity = false;
+                                            }
+
+                                            if( permutation )
+                                            {
+                                                if( identity )
+                                                {
+                                                    ++counts.partIdentityCandidates;
+
+                                                    const size_t logicalPinIndex =
+                                                            logicalPinBase
+                                                            + terminalSubindex;
+
+                                                    preserve(
+                                                            wxS( "legacy_v6_endpoint_pin_candidate_status" ),
+                                                            wxS( "ordinary_identity_candidate" ),
+                                                            endpointSource );
+
+                                                    preserve(
+                                                            wxS( "legacy_v6_candidate_logical_pin_index" ),
+                                                            wxString::Format(
+                                                                    wxS( "%zu" ),
+                                                                    logicalPinIndex ),
+                                                            endpointSource );
+
+                                                    preserve(
+                                                            wxS( "legacy_v6_candidate_local16_ordinal" ),
+                                                            wxString::Format(
+                                                                    wxS( "%u" ),
+                                                                    mappedOrdinal ),
+                                                            endpointSource );
+                                                }
+                                                else
+                                                {
+                                                    ++counts.partNonidentityCandidates;
+
+                                                    preserve(
+                                                            wxS( "legacy_v6_endpoint_pin_candidate_status" ),
+                                                            wxS( "nonidentity_direction_unresolved" ),
+                                                            endpointSource );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 connection.endpoints.push_back(
                         std::move( endpoint ) );
@@ -12152,6 +12548,11 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
         size_t modelPartEndpoints = 0;
         size_t modelOffpageEndpoints = 0;
         size_t modelTiedotEndpoints = 0;
+        size_t modelPartGraphicalResolved = 0;
+        size_t modelPartIdentityCandidates = 0;
+        size_t modelPartNumericSuffixExcluded = 0;
+        size_t modelPartNonidentityCandidates = 0;
+        size_t modelPartInvalidGlobalParts = 0;
 
         for( const SCH_SDB_BLOCK& block : sdb.Blocks() )
         {
@@ -12226,6 +12627,16 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
             modelPartEndpoints += connectivityModelCounts.partEndpoints;
             modelOffpageEndpoints += connectivityModelCounts.offpageEndpoints;
             modelTiedotEndpoints += connectivityModelCounts.tiedotEndpoints;
+            modelPartGraphicalResolved +=
+                    connectivityModelCounts.partGraphicalResolved;
+            modelPartIdentityCandidates +=
+                    connectivityModelCounts.partIdentityCandidates;
+            modelPartNumericSuffixExcluded +=
+                    connectivityModelCounts.partNumericSuffixExcluded;
+            modelPartNonidentityCandidates +=
+                    connectivityModelCounts.partNonidentityCandidates;
+            modelPartInvalidGlobalParts +=
+                    connectivityModelCounts.partInvalidGlobalParts;
 
             definitions += symbolAudit.definitions;
             decalDefinitions += symbolAudit.decalDefinitions;
@@ -12294,7 +12705,12 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
                              "model_connection_endpoints=%zu "
                              "model_part_endpoints=%zu "
                              "model_offpage_endpoints=%zu "
-                             "model_tiedot_endpoints=%zu" ),
+                             "model_tiedot_endpoints=%zu "
+                             "model_part_graphical_resolved=%zu "
+                             "model_part_identity_candidates=%zu "
+                             "model_part_numeric_suffix_excluded=%zu "
+                             "model_part_nonidentity_candidates=%zu "
+                             "model_part_invalid_global_parts=%zu" ),
                         modelSheets,
                         modelDefinitions, modelGraphics,
                         modelPins,
@@ -12313,7 +12729,12 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
                         modelConnectionEndpoints,
                         modelPartEndpoints,
                         modelOffpageEndpoints,
-                        modelTiedotEndpoints );
+                        modelTiedotEndpoints,
+                        modelPartGraphicalResolved,
+                        modelPartIdentityCandidates,
+                        modelPartNumericSuffixExcluded,
+                        modelPartNonidentityCandidates,
+                        modelPartInvalidGlobalParts );
 
         THROW_IO_ERROR( legacySummary + modelSummary );
     }
