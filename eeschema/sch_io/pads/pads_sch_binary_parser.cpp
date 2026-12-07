@@ -1609,6 +1609,7 @@ namespace
         size_t offpageEndpoints = 0;
         size_t tiedotEndpoints = 0;
         size_t partGraphicalResolved = 0;
+        size_t partPinEndpoints = 0;
         size_t partIdentityCandidates = 0;
         size_t partNumericSuffixExcluded = 0;
         size_t partNonidentityCandidates = 0;
@@ -1647,6 +1648,14 @@ namespace
         const size_t partTypeBase = aControllers.offsets[9];
         const size_t gateBase = aControllers.offsets[10];
         const size_t local16Base = aControllers.offsets[16];
+
+        const uint32_t placementIdBase =
+                static_cast<uint32_t>(
+                        aSheetIndex * 0x100000 + 1 );
+
+        const uint32_t pinIdBase =
+                static_cast<uint32_t>(
+                        aSheetIndex * 0x100000 + 0x10000 );
 
         LEGACY_V6_CONNECTIVITY_MODEL_COUNTS counts;
 
@@ -2237,6 +2246,65 @@ namespace
                                     + terminalSubindex;
 
                             ++counts.partGraphicalResolved;
+
+                            const PLACEMENT_ID placementId(
+                                    placementIdBase
+                                    + objectRecord );
+
+                            const PIN_ID graphicalPinId(
+                                    pinIdBase
+                                    + graphicalTerminalRecord );
+
+                            auto graphicalPlacement =
+                                    std::ranges::find_if(
+                                            aModel.placements,
+                                            [&]( const MODEL_PLACEMENT&
+                                                         aPlacement )
+                                            {
+                                                return aPlacement.id
+                                                       == placementId;
+                                            } );
+
+                            if( graphicalPlacement
+                                    == aModel.placements.end() )
+                            {
+                                throwDecodeError(
+                                        endpointSource,
+                                        wxS( "v6 PART endpoint placement is not materialized" ) );
+                            }
+
+                            const bool placementHasPin =
+                                    std::ranges::any_of(
+                                            graphicalPlacement->pins,
+                                            [&]( const PIN_REFERENCE& aPin )
+                                            {
+                                                return aPin.id
+                                                       == graphicalPinId;
+                                            } );
+
+                            if( !placementHasPin )
+                            {
+                                throwDecodeError(
+                                        endpointSource,
+                                        wxS( "v6 PART endpoint graphical pin is not present on placement" ) );
+                            }
+
+                            endpoint.kind =
+                                    MODEL_ENDPOINT_KIND::PIN;
+
+                            endpoint.placement =
+                                    PLACEMENT_REFERENCE{
+                                        placementId,
+                                        endpointSource
+                                    };
+
+                            endpoint.pin =
+                                    PIN_REFERENCE{
+                                        graphicalPinId,
+                                        subindexSource
+                                    };
+
+                            ++counts.partPinEndpoints;
 
                             preserve(
                                     wxS( "legacy_v6_graphical_terminal_record" ),
@@ -3699,6 +3767,7 @@ namespace
         size_t resolvedGates = 0;
         size_t unresolvedGates = 0;
         size_t ambiguousGates = 0;
+        size_t placedPins = 0;
     };
 
 
@@ -3727,6 +3796,10 @@ namespace
         const uint32_t definitionIdBase =
                 static_cast<uint32_t>(
                         aSheetIndex * 0x100000 + 1 );
+
+        const uint32_t pinIdBase =
+                static_cast<uint32_t>(
+                        aSheetIndex * 0x100000 + 0x10000 );
 
         for( size_t record = 0;
              record < pools[15].count;
@@ -3821,6 +3894,80 @@ namespace
 
             placement.definition =
                     { definitionId, source };
+
+            /*
+             * v6 CONNECTION endpoint terminal subindices identify graphical
+             * CAEDECAL TERMINAL ordinals. Materialize those same graphical
+             * PIN_IDs on the placement so MODEL_ENDPOINT_KIND::PIN can refer
+             * to the selected symbol geometry without conflating it with the
+             * separate Local11 logical-pin identity.
+             */
+            const uint8_t selectedTerminalCount =
+                    aCursor.U8At(
+                            decalOffset + 0x2A );
+
+            const uint32_t selectedTerminalStart =
+                    aCursor.U32At(
+                            decalOffset + 0x2C );
+
+            if( selectedTerminalStart > pools[8].count
+                || selectedTerminalCount
+                        > pools[8].count
+                                  - selectedTerminalStart )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 placement CAEDECAL terminal slice is out of range" ) );
+            }
+
+            auto selectedDefinition =
+                    std::ranges::find_if(
+                            aModel.definitions,
+                            [&]( const MODEL_SYMBOL_DEFINITION& aDefinition )
+                            {
+                                return aDefinition.id == definitionId;
+                            } );
+
+            if( selectedDefinition == aModel.definitions.end() )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 placement definition is not materialized" ) );
+            }
+
+            placement.pins.reserve(
+                    selectedTerminalCount );
+
+            for( size_t pinOrdinal = 0;
+                 pinOrdinal < selectedTerminalCount;
+                 ++pinOrdinal )
+            {
+                const PIN_ID pinId(
+                        pinIdBase
+                        + selectedTerminalStart
+                        + pinOrdinal );
+
+                const bool pinExists =
+                        std::ranges::any_of(
+                                selectedDefinition->pins,
+                                [&]( const MODEL_PIN_DEFINITION& aPin )
+                                {
+                                    return aPin.id == pinId;
+                                } );
+
+                if( !pinExists )
+                {
+                    throwDecodeError(
+                            source,
+                            wxS( "v6 placement graphical pin is not materialized in selected definition" ) );
+                }
+
+                placement.pins.emplace_back(
+                        pinId,
+                        source );
+
+                ++counts.placedPins;
+            }
 
             placement.position =
                     {
@@ -12541,6 +12688,7 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
         size_t modelResolvedGates = 0;
         size_t modelUnresolvedGates = 0;
         size_t modelAmbiguousGates = 0;
+        size_t modelPlacedPins = 0;
         size_t modelNets = 0;
         size_t modelConnections = 0;
         size_t modelConnectionVertices = 0;
@@ -12549,6 +12697,7 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
         size_t modelOffpageEndpoints = 0;
         size_t modelTiedotEndpoints = 0;
         size_t modelPartGraphicalResolved = 0;
+        size_t modelPartPinEndpoints = 0;
         size_t modelPartIdentityCandidates = 0;
         size_t modelPartNumericSuffixExcluded = 0;
         size_t modelPartNonidentityCandidates = 0;
@@ -12609,6 +12758,7 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
             modelResolvedGates += placementModelCounts.resolvedGates;
             modelUnresolvedGates += placementModelCounts.unresolvedGates;
             modelAmbiguousGates += placementModelCounts.ambiguousGates;
+            modelPlacedPins += placementModelCounts.placedPins;
 
             const LEGACY_V6_CONNECTIVITY_MODEL_COUNTS
                     connectivityModelCounts =
@@ -12629,6 +12779,8 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
             modelTiedotEndpoints += connectivityModelCounts.tiedotEndpoints;
             modelPartGraphicalResolved +=
                     connectivityModelCounts.partGraphicalResolved;
+            modelPartPinEndpoints +=
+                    connectivityModelCounts.partPinEndpoints;
             modelPartIdentityCandidates +=
                     connectivityModelCounts.partIdentityCandidates;
             modelPartNumericSuffixExcluded +=
@@ -12699,6 +12851,7 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
                              "model_resolved_gates=%zu "
                              "model_unresolved_gates=%zu "
                              "model_ambiguous_gates=%zu "
+                             "model_placed_pins=%zu "
                              "model_nets=%zu "
                              "model_connections=%zu "
                              "model_connection_vertices=%zu "
@@ -12707,6 +12860,7 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
                              "model_offpage_endpoints=%zu "
                              "model_tiedot_endpoints=%zu "
                              "model_part_graphical_resolved=%zu "
+                             "model_part_pin_endpoints=%zu "
                              "model_part_identity_candidates=%zu "
                              "model_part_numeric_suffix_excluded=%zu "
                              "model_part_nonidentity_candidates=%zu "
@@ -12723,6 +12877,7 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
                         modelResolvedGates,
                         modelUnresolvedGates,
                         modelAmbiguousGates,
+                        modelPlacedPins,
                         modelNets,
                         modelConnections,
                         modelConnectionVertices,
@@ -12731,6 +12886,7 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
                         modelOffpageEndpoints,
                         modelTiedotEndpoints,
                         modelPartGraphicalResolved,
+                        modelPartPinEndpoints,
                         modelPartIdentityCandidates,
                         modelPartNumericSuffixExcluded,
                         modelPartNonidentityCandidates,
