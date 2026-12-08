@@ -1240,15 +1240,6 @@ namespace
                         schIUScale.MilsToIU(
                                 V6_PIN_TEXT_MILS ) );
 
-                wxLogMessage(
-                        wxS( "PADS V6 BUILDER PIN unit=%d "
-                             "number='%s' name='%s' "
-                             "number_size=%d name_size=%d" ),
-                        aUnit,
-                        pin->GetNumber(),
-                        pin->GetName(),
-                        pin->GetNumberTextSize(),
-                        pin->GetNameTextSize() );
             }
             else if( aGate && aPinOrdinal < aGate->logicalPins.size() )
             {
@@ -3625,9 +3616,12 @@ namespace
                                 aIndex,
                                 label.definition.id ) );
 
-                fitOffpageBodyHeight(
-                        offpageLabel,
-                        label );
+                if( label.source.version != 0x0006 )
+                {
+                    fitOffpageBodyHeight(
+                            offpageLabel,
+                            label );
+                }
             }
 
             aScreen->Append( item.get() );
