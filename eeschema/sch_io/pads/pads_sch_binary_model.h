@@ -261,6 +261,18 @@ struct PLACED_PIN_REFERENCE : PIN_REFERENCE
 {
     using PIN_REFERENCE::PIN_REFERENCE;
 
+    // Placement-specific logical identity.
+    //
+    // The graphical PIN_ID remains the stable CAEDECAL TERMINAL identity.
+    // Legacy formats may map that graphical terminal to a different logical
+    // PIN for each placement, so never write this data back into the shared
+    // MODEL_PIN_DEFINITION.
+    bool         hasLogicalIdentity = false;
+    SOURCE_STRING logicalNumber;
+    SOURCE_STRING logicalName;
+    uint32_t      logicalElectricalType = 0;
+    uint8_t       logicalSwapGroup = 0;
+
     SOURCE_POINT numberOffset;
     int          numberAngle = 0;
     uint16_t     numberJustification = 0;
@@ -574,6 +586,19 @@ struct MODEL_PLACEMENT
     std::vector<PLACED_PIN_REFERENCE> pins;
     uint32_t                      unit = 1;
     SOURCE_STRING                 reference;
+
+    // Native placed REF-DES presentation.
+    //
+    // For v0006 referencePosition is already in absolute sheet MODEL
+    // coordinates.  The PART transform must NOT be applied again by the
+    // builder.
+    bool                          hasReferencePlacement = false;
+    SOURCE_POINT                  referencePosition;
+    int                           referenceAngleRaw = 0;
+    uint16_t                      referenceJustificationRaw = 0;
+    uint16_t                      referenceHeightRaw = 0;
+    uint8_t                       referenceWidthRaw = 0;
+
     SOURCE_POINT                  position;
     int                           angle = 0;
     bool                          mirrored = false;

@@ -835,6 +835,15 @@ namespace
     std::unique_ptr<SCH_PIN> makePin( const MODEL_PIN_DEFINITION& aPin, LIB_SYMBOL* aParent )
     {
         auto pin = std::make_unique<SCH_PIN>( aParent );
+
+        wxLogDebug(
+                wxS( "PADS PIN: def=%u number='%s' name='%s' pos=(%lld,%lld)" ),
+                aPin.id.Value(),
+                aPin.number.text,
+                aPin.name.text,
+                static_cast<long long>( aPin.position.x ),
+                static_cast<long long>( aPin.position.y ) );
+
         pin->SetNumber( aPin.number.text );
         pin->SetName( aPin.name.text );
         pin->SetPosition( localPoint( aPin.position ) );
@@ -1190,7 +1199,9 @@ namespace
             }
         }
 
-        auto addPin = [&]( const PIN_REFERENCE& aPinReference, size_t aPinOrdinal )
+        auto addPin = [&]( const PIN_REFERENCE& aPinReference,
+                           size_t aPinOrdinal,
+                           const PLACED_PIN_REFERENCE* aPlacedPin = nullptr )
         {
             const MODEL_PIN_DEFINITION& sourcePin =
                     pinById( aIndex, aDefinition, aPinReference.id );
@@ -1198,9 +1209,52 @@ namespace
             std::unique_ptr<SCH_PIN> pin = makePin( sourcePin, aLibrary );
             wxString                 displayName = sourcePin.name.text;
 
-            if( aGate && aPinOrdinal < aGate->logicalPins.size() )
+            if( aPlacedPin && aPlacedPin->hasLogicalIdentity )
             {
-                const MODEL_GATE_PIN& logicalPin = aGate->logicalPins[aPinOrdinal];
+                pin->SetNumber( aPlacedPin->logicalNumber.text );
+                displayName = aPlacedPin->logicalName.text;
+                pin->SetName( displayName );
+                pin->SetType(
+                        pinType(
+                                aPlacedPin->logicalElectricalType ) );
+
+                /*
+                 * v0006 logical PIN text is placement-specific and is decoded
+                 * from Local11 after the graphical CAEDECAL TERMINAL has
+                 * already been materialized.
+                 *
+                 * The v6 graphical pin definition does not yet carry native
+                 * name/number presentation metrics, so makePin() may have
+                 * produced an effectively invisible text size.
+                 *
+                 * Diagnostic/default presentation until Walker closes native
+                 * v6 pin text metrics.
+                 */
+                constexpr int V6_PIN_TEXT_MILS = 50;
+
+                pin->SetNumberTextSize(
+                        schIUScale.MilsToIU(
+                                V6_PIN_TEXT_MILS ) );
+
+                pin->SetNameTextSize(
+                        schIUScale.MilsToIU(
+                                V6_PIN_TEXT_MILS ) );
+
+                wxLogMessage(
+                        wxS( "PADS V6 BUILDER PIN unit=%d "
+                             "number='%s' name='%s' "
+                             "number_size=%d name_size=%d" ),
+                        aUnit,
+                        pin->GetNumber(),
+                        pin->GetName(),
+                        pin->GetNumberTextSize(),
+                        pin->GetNameTextSize() );
+            }
+            else if( aGate && aPinOrdinal < aGate->logicalPins.size() )
+            {
+                const MODEL_GATE_PIN& logicalPin =
+                        aGate->logicalPins[aPinOrdinal];
+
                 pin->SetNumber( logicalPin.number.text );
                 displayName = logicalPin.name.text;
                 pin->SetName( displayName );
@@ -1247,8 +1301,18 @@ namespace
 
         if( aPlacementPins && !aPlacementPins->empty() )
         {
-            for( size_t pinOrdinal = 0; pinOrdinal < aPlacementPins->size(); ++pinOrdinal )
-                addPin( ( *aPlacementPins )[pinOrdinal], pinOrdinal );
+            for( size_t pinOrdinal = 0;
+                 pinOrdinal < aPlacementPins->size();
+                 ++pinOrdinal )
+            {
+                const PLACED_PIN_REFERENCE& placedPin =
+                        ( *aPlacementPins )[pinOrdinal];
+
+                addPin(
+                        placedPin,
+                        pinOrdinal,
+                        &placedPin );
+            }
         }
         else if( aGate && !aGate->pins.empty() )
         {
@@ -1382,6 +1446,15 @@ namespace
             library->AddDrawItem( pin.release() );
         }
 
+        const bool v6LogicalPinPresentation =
+                aPlacement.source.version == 0x0006
+                && std::ranges::any_of(
+                        aPlacement.pins,
+                        []( const PLACED_PIN_REFERENCE& aPin )
+                        {
+                            return aPin.hasLogicalIdentity;
+                        } );
+
 #if defined( PADS_ENABLE_EXPLICIT_DIO_V_PIN_NAMES ) && PADS_ENABLE_EXPLICIT_DIO_V_PIN_NAMES
         // Experimental opt-in workaround for PADS symbols such as DIO-V:
         // render pin names as explicit SCH_TEXT at the authored PADS positions.
@@ -1409,10 +1482,13 @@ namespace
         library->SetShowPinNames( aPlacement.pinNamesVisible && !usePadsPinNamePlacement );
 #else
         // Default behavior: native KiCad pin-name rendering only.
-        library->SetShowPinNames( aPlacement.pinNamesVisible );
+        library->SetShowPinNames(
+                aPlacement.pinNamesVisible );
 #endif
 
-        library->SetShowPinNumbers( aPlacement.pinNumbersVisible );
+        library->SetShowPinNumbers(
+                aPlacement.pinNumbersVisible );
+
         return library;
     }
 
@@ -1557,6 +1633,30 @@ namespace
         symbol->SetUnit( unit );
         symbol->SetRef( &aPath, reference );
         symbol->AddHierarchicalReference( aPath.Path(), reference, unit );
+
+
+        /*
+         * v0006 placed REF-DES anchor.
+         *
+         * referencePosition is already transformed into absolute MODEL/page
+         * coordinates by the parser.  Do not pass it through the symbol
+         * transform again or PART rotation/mirror would be applied twice.
+         *
+         * Walker v0.35.8 closes the anchor but not yet the final rendered
+         * justification, glyph rotation/mirror compensation or width
+         * semantics.  Therefore only native position is applied here.
+         */
+        if( aPlacement.hasReferencePlacement )
+        {
+            if( SCH_FIELD* field =
+                        symbol->GetField( FIELD_T::REFERENCE ) )
+            {
+                field->SetPosition(
+                        pagePoint(
+                                aPlacement.referencePosition,
+                                aPageHeight ) );
+            }
+        }
 
         // PART-TYPE is an inline placement field. Value, when present, is a
         // separate component attribute/custom field. Do not use PART-TYPE as
@@ -2713,7 +2813,13 @@ namespace
                                                   == bus->source.recordIndex;
                             } );
 
-            if( !hasExplicitBusNetName )
+            /*
+             * A legacy BUS may be materialized before its NETNAME chain has
+             * established a source bus name.  Draw its geometry, but never
+             * fabricate an empty KiCad bus label.
+             */
+            if( !busLabel.IsEmpty()
+                && !hasExplicitBusNetName )
             {
                 auto label = std::make_unique<SCH_LABEL>(
                         pagePoint(
@@ -3024,9 +3130,20 @@ namespace
 
         for( const MODEL_NET* net : MODEL_INDEX::ForSheet( aIndex.netsBySheet, aSourceSheet.id ) )
         {
-            // PADS_V14_ELECTRICAL_ISLANDS_BEGIN: only v0x000D. The legacy v9
-            // label fallback must retain its previous behavior.
-            const bool v14UseIslands = aSourceSheet.source.version == 0x000D;
+            /*
+             * Electrical-island grouping operates entirely on the normalized
+             * MODEL_CONNECTION geometry; it does not depend on a later-format
+             * binary record layout.
+             *
+             * Use it for v0006 as well as v000D so one synthetic connectivity
+             * fallback is emitted per proven electrical island instead of one
+             * per source CONNECTION record.
+             *
+             * Keep v0009 on its historical behavior.
+             */
+            const bool v14UseIslands =
+                    aSourceSheet.source.version == 0x0006
+                    || aSourceSheet.source.version == 0x000D;
             std::vector<size_t> v14Parent( net->connections.size() );
 
             for( size_t i = 0; i < v14Parent.size(); ++i )

@@ -286,6 +286,38 @@ namespace
     }
 
 
+    /*
+     * PADS Logic v0006 geometry uses 2 mil per encoded coordinate count.
+     *
+     * Absolute coordinates retain the 16-bit wrapping origin 0xC180.
+     * Symbol/TERMINAL local coordinates are signed 16-bit values with no
+     * absolute-origin subtraction.
+     *
+     * Keep these helpers v6-specific: later formats use the historical
+     * generic coordinate decoders and must not be changed by this import.
+     */
+    int64_t decodeLegacyV6Coordinate( uint16_t aRaw )
+    {
+        constexpr uint16_t V6_COORDINATE_ORIGIN = 0xC180;
+
+        const uint16_t relative =
+                static_cast<uint16_t>(
+                        aRaw - V6_COORDINATE_ORIGIN );
+
+        return static_cast<int64_t>(
+                       static_cast<int16_t>( relative ) )
+                * 2;
+    }
+
+
+    int64_t decodeLegacyV6LocalCoordinate( uint16_t aRaw )
+    {
+        return static_cast<int64_t>(
+                       static_cast<int16_t>( aRaw ) )
+                * 2;
+    }
+
+
     int64_t decodeDatabaseCoordinate( int32_t aRaw, const SOURCE_PROVENANCE& aSource )
     {
         if( aRaw < std::numeric_limits<int16_t>::min() || aRaw > std::numeric_limits<int16_t>::max() )
@@ -2608,6 +2640,572 @@ namespace
     }
 
 
+    void materializeLegacyV6OffpageSpecials(
+            const std::vector<uint8_t>& aBytes,
+            const PADS_SCH_SDB& aSdb,
+            const LEGACY_SHEET_CONTROLLERS& aControllers,
+            size_t aSheetIndex,
+            const wxString& aSourceName,
+            PADS_SCH_MODEL& aModel )
+    {
+        constexpr size_t V6_DEFINITION_BYTES = 76;
+        constexpr size_t V6_CAEDECAL_BYTES = 88;
+        constexpr size_t V6_PARTTYPE_BYTES = 76;
+        constexpr size_t V6_GATE_BYTES = 12;
+        constexpr size_t V6_LOGICAL_PIN_BYTES = 6;
+        constexpr size_t V6_OFFPAGE_BYTES = 28;
+        constexpr size_t V6_CONNECTION_BYTES = 32;
+        constexpr size_t V6_NETNAME_BYTES = 28;
+
+        const auto& cursor = aSdb.Cursor();
+        const auto& pools = aControllers.pools;
+
+        const size_t definitionBase = aControllers.offsets[3];
+        const size_t decalBase = aControllers.offsets[7];
+        const size_t partTypeBase = aControllers.offsets[9];
+        const size_t gateBase = aControllers.offsets[10];
+        const size_t logicalPinBase = aControllers.offsets[11];
+        const size_t offpageBase = aControllers.offsets[20];
+        const size_t connectionBase = aControllers.offsets[21];
+        const size_t netNameBase = aControllers.offsets[23];
+
+        const uint32_t definitionIdBase =
+                static_cast<uint32_t>(
+                        aSheetIndex * 0x100000 + 1 );
+
+        auto preserve =
+                []( MODEL_LABEL& aLabel,
+                    const wxString& aName,
+                    const wxString& aValue,
+                    const SOURCE_PROVENANCE& aSource )
+                {
+                    SOURCE_PROPERTY property =
+                            sourceProperty(
+                                    aName, aValue, aSource );
+
+                    property.disposition =
+                            PROPERTY_DISPOSITION::PRESERVED;
+
+                    aLabel.properties.push_back(
+                            std::move( property ) );
+                };
+
+        for( size_t record = 0;
+             record < pools[20].count;
+             ++record )
+        {
+            const size_t offset =
+                    offpageBase
+                    + record * V6_OFFPAGE_BYTES;
+
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "offpage special" ), 21,
+                            record, offset,
+                            V6_OFFPAGE_BYTES,
+                            static_cast<int>( aSheetIndex ) );
+
+            const uint16_t decalRecord =
+                    cursor.U16At( offset + 0x00 );
+
+            const uint16_t partTypeRecord =
+                    cursor.U16At( offset + 0x02 );
+
+            const uint16_t connectionRecord =
+                    cursor.U16At( offset + 0x04 );
+
+            const uint16_t netNameRecord =
+                    cursor.U16At( offset + 0x06 );
+
+            const uint16_t rawX =
+                    cursor.U16At( offset + 0x12 );
+
+            const uint16_t rawY =
+                    cursor.U16At( offset + 0x14 );
+
+            const uint16_t rotation =
+                    cursor.U16At( offset + 0x16 );
+
+            /*
+             * Walker RESPONSE-009:
+             * mirror and variant are BYTE fields.
+             * +0x19 and +0x1B are independent raw bytes.
+             */
+            const uint8_t mirror =
+                    cursor.U8At( offset + 0x18 );
+
+            const uint8_t raw19 =
+                    cursor.U8At( offset + 0x19 );
+
+            const uint8_t variant =
+                    cursor.U8At( offset + 0x1A );
+
+            const uint8_t raw1B =
+                    cursor.U8At( offset + 0x1B );
+
+            if( partTypeRecord >= pools[9].count )
+                continue;
+
+            const size_t partTypeOffset =
+                    partTypeBase
+                    + size_t( partTypeRecord )
+                              * V6_PARTTYPE_BYTES;
+
+            SOURCE_PROVENANCE partTypeSource =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "offpage PARTTYPE" ), 10,
+                            partTypeRecord, partTypeOffset,
+                            V6_PARTTYPE_BYTES,
+                            static_cast<int>( aSheetIndex ) );
+
+            SOURCE_STRING partTypeName =
+                    decodeFixedString(
+                            aBytes,
+                            partTypeOffset,
+                            40,
+                            partTypeSource,
+                            aModel.diagnostics );
+
+            MODEL_LABEL_KIND kind =
+                    MODEL_LABEL_KIND::UNSUPPORTED;
+
+            uint8_t expectedElectricalType = 0;
+
+            if( partTypeName.text == wxS( "$GND_SYMS" ) )
+            {
+                kind = MODEL_LABEL_KIND::GROUND;
+                expectedElectricalType = 0x47; // G
+            }
+            else if( partTypeName.text == wxS( "$PWR_SYMS" ) )
+            {
+                kind = MODEL_LABEL_KIND::POWER;
+                expectedElectricalType = 0x50; // P
+            }
+            else if( partTypeName.text == wxS( "$OSR_SYMS" ) )
+            {
+                kind = MODEL_LABEL_KIND::GLOBAL;
+                // S or L checked below.
+            }
+            else
+            {
+                /*
+                 * RESPONSE-009 explicitly forbids classifying unknown
+                 * PARTTYPEs as OSR by default.
+                 */
+                continue;
+            }
+
+            if( decalRecord >= pools[7].count )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE CAEDECAL is out of range" ) );
+            }
+
+            const uint32_t gateStart =
+                    cursor.U32At( partTypeOffset + 0x2C );
+
+            const uint32_t pinStart =
+                    cursor.U32At( partTypeOffset + 0x30 );
+
+            const uint16_t gateCount =
+                    cursor.U16At( partTypeOffset + 0x40 );
+
+            if( gateStart > pools[10].count
+                || gateCount
+                           > pools[10].count - gateStart
+                || variant >= gateCount )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE gate variant leaves PARTTYPE span" ) );
+            }
+
+            const size_t selectedGateRecord =
+                    gateStart + variant;
+
+            const size_t selectedGateOffset =
+                    gateBase
+                    + selectedGateRecord
+                              * V6_GATE_BYTES;
+
+            if( cursor.U16At( selectedGateOffset + 0x00 )
+                    != decalRecord )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE direct CAEDECAL disagrees with selected GATE" ) );
+            }
+
+            if( cursor.U16At( selectedGateOffset + 0x02 )
+                            != 0xFFFF
+                || cursor.U16At(
+                           selectedGateOffset + 0x04 )
+                            != 0xFFFF
+                || cursor.U16At(
+                           selectedGateOffset + 0x06 )
+                            != 0xFFFF )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE GATE is not a single-decal gate" ) );
+            }
+
+            if( cursor.U16At( selectedGateOffset + 0x08 )
+                    != 1 )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE GATE does not own exactly one logical PIN" ) );
+            }
+
+            /*
+             * Locate the selected logical PIN:
+             *
+             * PARTTYPE pin start +
+             * sum(pin counts of gates preceding the selected variant).
+             */
+            uint64_t logicalPinRecord = pinStart;
+
+            for( size_t gateOrdinal = 0;
+                 gateOrdinal < variant;
+                 ++gateOrdinal )
+            {
+                const size_t gateOffset =
+                        gateBase
+                        + size_t( gateStart + gateOrdinal )
+                                  * V6_GATE_BYTES;
+
+                logicalPinRecord +=
+                        cursor.U16At( gateOffset + 0x08 );
+            }
+
+            if( logicalPinRecord >= pools[11].count )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE logical PIN is out of range" ) );
+            }
+
+            const size_t logicalPinOffset =
+                    logicalPinBase
+                    + size_t( logicalPinRecord )
+                              * V6_LOGICAL_PIN_BYTES;
+
+            const uint8_t electricalType =
+                    cursor.U8At( logicalPinOffset + 0x05 );
+
+            if( kind == MODEL_LABEL_KIND::GLOBAL )
+            {
+                if( electricalType != 0x53
+                    && electricalType != 0x4C )
+                {
+                    throwDecodeError(
+                            source,
+                            wxS( "v6 $OSR_SYMS electrical type is neither S nor L" ) );
+                }
+            }
+            else if( electricalType
+                     != expectedElectricalType )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE electrical type disagrees with PARTTYPE family" ) );
+            }
+
+            const size_t decalOffset =
+                    decalBase
+                    + size_t( decalRecord )
+                              * V6_CAEDECAL_BYTES;
+
+            const uint16_t definitionRecord =
+                    cursor.U16At( decalOffset + 0x30 );
+
+            if( definitionRecord >= pools[3].count )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE CAEDECAL definition is out of range" ) );
+            }
+
+            /*
+             * RESPONSE-009: all audited special CAEDECALs own exactly
+             * one graphical terminal at signed local (0,0).
+             */
+            const uint8_t terminalCount =
+                    cursor.U8At( decalOffset + 0x2A );
+
+            const uint32_t terminalStart =
+                    cursor.U32At( decalOffset + 0x2C );
+
+            if( terminalCount != 1
+                || terminalStart >= pools[8].count )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE CAEDECAL terminal span is invalid" ) );
+            }
+
+            const size_t terminalOffset =
+                    aControllers.offsets[8]
+                    + size_t( terminalStart ) * 14;
+
+            if( cursor.U16At( terminalOffset + 0x00 ) != 0
+                || cursor.U16At(
+                           terminalOffset + 0x02 ) != 0 )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE terminal is not at local origin" ) );
+            }
+
+            /*
+             * Validate the exact incident CONNECTION selected by +0x04.
+             */
+            if( connectionRecord >= pools[21].count )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE CONNECTION head is out of range" ) );
+            }
+
+            const size_t connectionOffset =
+                    connectionBase
+                    + size_t( connectionRecord )
+                              * V6_CONNECTION_BYTES;
+
+            const uint16_t ownerHandle =
+                    static_cast<uint16_t>(
+                            0x2000u | record );
+
+            const uint16_t endpoint0 =
+                    cursor.U16At( connectionOffset + 0x00 );
+
+            const uint16_t endpoint1 =
+                    cursor.U16At( connectionOffset + 0x02 );
+
+            if( endpoint0 != ownerHandle
+                && endpoint1 != ownerHandle )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE CONNECTION does not reciprocally own OFFPAGE" ) );
+            }
+
+            const uint16_t globalNetRecord =
+                    cursor.U16At( connectionOffset + 0x10 );
+
+            /*
+             * Find the exact already-materialized sheet MODEL_NET
+             * by source Global NET identity.
+             */
+            auto modelNet =
+                    std::ranges::find_if(
+                            aModel.nets,
+                            [&]( const MODEL_NET& aNet )
+                            {
+                                return aNet.sheet.id
+                                               == aModel.sheets[
+                                                      aSheetIndex ].id
+                                       && aNet.globalNetRecordIndex
+                                       && *aNet.globalNetRecordIndex
+                                                  == globalNetRecord;
+                            } );
+
+            if( modelNet == aModel.nets.end() )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE targets unresolved sheet Global NET" ) );
+            }
+
+            /*
+             * Optional NETNAME ownership check.
+             *
+             * +0x06 uses FFFF for no head.  When present RESPONSE-009
+             * validates the one-record chain against owner and Global NET.
+             */
+            if( netNameRecord != 0xFFFF )
+            {
+                if( netNameRecord >= pools[23].count )
+                {
+                    throwDecodeError(
+                            source,
+                            wxS( "v6 special OFFPAGE NETNAME head is out of range" ) );
+                }
+
+                const size_t netNameOffset =
+                        netNameBase
+                        + size_t( netNameRecord )
+                                  * V6_NETNAME_BYTES;
+
+                if( cursor.U16At( netNameOffset + 0x02 )
+                                != ownerHandle
+                    || cursor.U16At(
+                               netNameOffset + 0x04 )
+                                != globalNetRecord
+                    || cursor.U16At(
+                               netNameOffset + 0x00 )
+                                != static_cast<uint16_t>(
+                                       ownerHandle ^ 0xFFFFu ) )
+                {
+                    throwDecodeError(
+                            source,
+                            wxS( "v6 special OFFPAGE NETNAME reciprocal ownership mismatch" ) );
+                }
+            }
+
+            const DEFINITION_ID definitionId(
+                    definitionIdBase
+                    + definitionRecord );
+
+            auto definition =
+                    std::ranges::find(
+                            aModel.definitions,
+                            definitionId,
+                            &MODEL_SYMBOL_DEFINITION::id );
+
+            if( definition == aModel.definitions.end() )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 special OFFPAGE definition is not materialized" ) );
+            }
+
+            MODEL_LABEL label;
+            label.source = source;
+
+            label.sheet =
+                    {
+                        aModel.sheets[aSheetIndex].id,
+                        source
+                    };
+
+            label.kind = kind;
+
+            /*
+             * Electrical name comes from CONNECTION -> Global NET.
+             * Never use the native graphic/decal voltage name here.
+             */
+            label.text = modelNet->name;
+
+            label.position =
+                    {
+                        decodeLegacyV6Coordinate( rawX ),
+                        decodeLegacyV6Coordinate( rawY ),
+                        source
+                    };
+
+            /*
+             * Preserve the native selected definition and variant.
+             * Geometry is therefore GND/AGND/CHGND/etc., not a generic
+             * synthetic KiCad power shape.
+             */
+            label.definition =
+                    {
+                        definitionId,
+                        source
+                    };
+
+            label.decalName =
+                    definition->name;
+
+            label.symbolVariant = variant;
+
+            /*
+             * Walker validates the numeric OFFPAGE rotation/mirror fields,
+             * but does not claim a new matrix-composition proof here.
+             * Preserve the exact numeric rotation for the existing builder.
+             */
+            label.symbolAngle =
+                    NormalizeAngle(
+                            static_cast<int>( rotation ) );
+
+            label.globalNetRecordIndex =
+                    static_cast<uint32_t>(
+                            globalNetRecord );
+
+            preserve(
+                    label,
+                    wxS( "legacy_v6_offpage_parttype" ),
+                    partTypeName.text,
+                    partTypeSource );
+
+            preserve(
+                    label,
+                    wxS( "legacy_v6_offpage_decal_record" ),
+                    wxString::Format(
+                            wxS( "%u" ),
+                            decalRecord ),
+                    source );
+
+            preserve(
+                    label,
+                    wxS( "legacy_v6_offpage_connection_record" ),
+                    wxString::Format(
+                            wxS( "%u" ),
+                            connectionRecord ),
+                    source );
+
+            preserve(
+                    label,
+                    wxS( "legacy_v6_offpage_netname_record" ),
+                    netNameRecord == 0xFFFF
+                            ? wxS( "FFFF" )
+                            : wxString::Format(
+                                      wxS( "%u" ),
+                                      netNameRecord ),
+                    source );
+
+            preserve(
+                    label,
+                    wxS( "legacy_v6_offpage_mirror" ),
+                    wxString::Format(
+                            wxS( "%u" ),
+                            mirror ),
+                    source );
+
+            preserve(
+                    label,
+                    wxS( "legacy_v6_offpage_raw_19" ),
+                    wxString::Format(
+                            wxS( "%u" ),
+                            raw19 ),
+                    source );
+
+            preserve(
+                    label,
+                    wxS( "legacy_v6_offpage_variant" ),
+                    wxString::Format(
+                            wxS( "%u" ),
+                            variant ),
+                    source );
+
+            preserve(
+                    label,
+                    wxS( "legacy_v6_offpage_raw_1b" ),
+                    wxString::Format(
+                            wxS( "%u" ),
+                            raw1B ),
+                    source );
+
+            preserve(
+                    label,
+                    wxS( "legacy_v6_offpage_electrical_type" ),
+                    wxString::Format(
+                            wxS( "0x%02X" ),
+                            electricalType ),
+                    source );
+
+            aModel.labels.push_back(
+                    std::move( label ) );
+        }
+    }
+
+
+
     size_t materializeLegacyV6Sheets(
             const std::vector<uint8_t>& aBytes,
             const PADS_SCH_SDB& aSdb,
@@ -2690,6 +3288,23 @@ namespace
             sheet.index = sheetIndex;
             sheet.source = source;
 
+            /*
+             * Temporary v0006 presentation default:
+             * use an A3 landscape custom/User page until the native v6
+             * sheet-size mapping is materialized.
+             *
+             * MODEL pageSize uses half-mils.
+             *
+             * 420 mm = 16535.43 mil -> 33071 half-mil units
+             * 297 mm = 11692.91 mil -> 23386 half-mil units
+             */
+            sheet.pageSize =
+                    {
+                        33071,
+                        23386,
+                        source
+                    };
+
             sheet.name =
                     decodeFixedString(
                             aBytes,
@@ -2705,6 +3320,454 @@ namespace
         }
 
         return sheetIndex;
+    }
+
+
+
+    void materializeLegacyV6SizedTitleBlock(
+            const std::vector<uint8_t>& aBytes,
+            const PADS_IO::BINARY_CURSOR& aCursor,
+            const LEGACY_SHEET_CONTROLLERS& aControllers,
+            size_t aSheetIndex,
+            const wxString& aSourceName,
+            PADS_SCH_MODEL& aModel )
+    {
+        /*
+         * Schema Walker RESPONSE-006.
+         *
+         * This is NOT a general v0006 USER FIELDS decoder.
+         *
+         * It recognizes only the corpus-validated legacy worksheet template
+         * named "SIZED" and recovers semantic title-block values from free
+         * sheet-local TEXT anchors falling strictly inside its verified cells.
+         *
+         * Native project user-field definitions and native sheet-specific
+         * name/value assignments remain unidentified.
+         */
+        constexpr size_t V6_TEXT_BYTES       = 24;
+        constexpr size_t V6_DEFINITION_BYTES = 76;
+
+        const auto& pools = aControllers.pools;
+
+        if( aSheetIndex >= aModel.sheets.size() )
+            throwDecodeError(
+                    aModel.source,
+                    wxS( "v6 title-block sheet index is unavailable" ) );
+
+        if( pools[1].usedBytes
+            != uint64_t( pools[1].count ) * V6_TEXT_BYTES )
+        {
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "text controller" ), 2,
+                            0, aControllers.offsets[1],
+                            pools[1].usedBytes,
+                            static_cast<int>( aSheetIndex ) );
+
+            throwDecodeError(
+                    source,
+                    wxS( "v6 Local1 is not 24-byte TEXT records" ) );
+        }
+
+        if( pools[3].usedBytes
+            != uint64_t( pools[3].count ) * V6_DEFINITION_BYTES )
+        {
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "definition controller" ), 4,
+                            0, aControllers.offsets[3],
+                            pools[3].usedBytes,
+                            static_cast<int>( aSheetIndex ) );
+
+            throwDecodeError(
+                    source,
+                    wxS( "v6 Local3 is not 76-byte DEFINITION records" ) );
+        }
+
+        const size_t textBase =
+                aControllers.offsets[1];
+
+        const size_t heapBase =
+                aControllers.offsets[2];
+
+        const size_t definitionBase =
+                aControllers.offsets[3];
+
+        /*
+         * Identify the exact SIZED worksheet definition.
+         */
+        std::optional<size_t> sizedDefinition;
+
+        for( size_t record = 0;
+             record < pools[3].count;
+             ++record )
+        {
+            const size_t offset =
+                    definitionBase
+                    + record * V6_DEFINITION_BYTES;
+
+            SOURCE_PROVENANCE nameSource =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "definition name" ), 4,
+                            record, offset, 40,
+                            static_cast<int>( aSheetIndex ) );
+
+            SOURCE_STRING name =
+                    decodeFixedString(
+                            aBytes,
+                            offset,
+                            40,
+                            nameSource,
+                            aModel.diagnostics );
+
+            if( name.text == wxS( "SIZED" ) )
+            {
+                if( sizedDefinition )
+                {
+                    throwDecodeError(
+                            nameSource,
+                            wxS( "v6 sheet contains multiple SIZED definitions" ) );
+                }
+
+                sizedDefinition = record;
+            }
+        }
+
+        if( !sizedDefinition )
+            return;
+
+        const size_t sizedOffset =
+                definitionBase
+                + *sizedDefinition * V6_DEFINITION_BYTES;
+
+        /*
+         * Walker-validated SIZED origin.
+         */
+        const uint16_t originX =
+                aCursor.U16At( sizedOffset + 0x2C );
+
+        const uint16_t originY =
+                aCursor.U16At( sizedOffset + 0x2E );
+
+        const uint16_t ownedTextCount =
+                aCursor.U16At( sizedOffset + 0x30 );
+
+        uint16_t textRecord =
+                aCursor.U16At( sizedOffset + 0x32 );
+
+        std::set<size_t> definitionOwnedTexts;
+
+        /*
+         * Definition-owned TEXT records form a predecessor chain at +0x10.
+         * The final predecessor is the complement of the definition index.
+         */
+        const uint16_t stop =
+                static_cast<uint16_t>(
+                        *sizedDefinition ^ 0xFFFF );
+
+        for( size_t ordinal = 0;
+             ordinal < ownedTextCount;
+             ++ordinal )
+        {
+            if( textRecord == stop )
+            {
+                SOURCE_PROVENANCE source =
+                        sourceAt(
+                                aSourceName, 0x0006,
+                                wxS( "SIZED text chain" ), 2,
+                                textRecord, sizedOffset,
+                                V6_DEFINITION_BYTES,
+                                static_cast<int>( aSheetIndex ) );
+
+                throwDecodeError(
+                        source,
+                        wxS( "v6 SIZED TEXT chain terminates early" ) );
+            }
+
+            if( textRecord >= pools[1].count )
+            {
+                SOURCE_PROVENANCE source =
+                        sourceAt(
+                                aSourceName, 0x0006,
+                                wxS( "SIZED text chain" ), 2,
+                                textRecord, textBase,
+                                pools[1].usedBytes,
+                                static_cast<int>( aSheetIndex ) );
+
+                throwDecodeError(
+                        source,
+                        wxS( "v6 SIZED TEXT chain leaves Local1" ) );
+            }
+
+            if( !definitionOwnedTexts.insert( textRecord ).second )
+            {
+                SOURCE_PROVENANCE source =
+                        sourceAt(
+                                aSourceName, 0x0006,
+                                wxS( "SIZED text chain" ), 2,
+                                textRecord,
+                                textBase
+                                    + size_t( textRecord )
+                                              * V6_TEXT_BYTES,
+                                V6_TEXT_BYTES,
+                                static_cast<int>( aSheetIndex ) );
+
+                throwDecodeError(
+                        source,
+                        wxS( "v6 SIZED TEXT chain contains a cycle" ) );
+            }
+
+            const size_t offset =
+                    textBase
+                    + size_t( textRecord )
+                              * V6_TEXT_BYTES;
+
+            textRecord =
+                    aCursor.U16At( offset + 0x10 );
+        }
+
+        if( textRecord != stop )
+        {
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "SIZED text chain" ), 2,
+                            textRecord, sizedOffset,
+                            V6_DEFINITION_BYTES,
+                            static_cast<int>( aSheetIndex ) );
+
+            throwDecodeError(
+                    source,
+                    wxS( "v6 SIZED TEXT chain has unexpected terminator" ) );
+        }
+
+        struct CELL
+        {
+            const wxChar* name;
+            int16_t       xmin;
+            int16_t       xmax;
+            int16_t       ymin;
+            int16_t       ymax;
+        };
+
+        /*
+         * Strict interior bounds from Walker RESPONSE-006.
+         * Coordinates are raw SIZED-local encoded units.
+         */
+        static constexpr CELL cells[] =
+        {
+            { wxS( "Company Name" ),
+              13500, 16000, 1000, 1245 },
+
+            { wxS( "Title" ),
+              13500, 16000, 600, 1000 },
+
+            { wxS( "Drawing Number" ),
+              14450, 15750, 125, 600 },
+
+            { wxS( "Revision" ),
+              15750, 16000, 125, 600 },
+
+            { wxS( "Drawn Date" ),
+              13000, 13500, 600, 800 }
+        };
+
+        MODEL_SHEET& sheet =
+                aModel.sheets[aSheetIndex];
+
+        for( size_t record = 0;
+             record < pools[1].count;
+             ++record )
+        {
+            if( definitionOwnedTexts.contains( record ) )
+                continue;
+
+            const size_t offset =
+                    textBase
+                    + record * V6_TEXT_BYTES;
+
+            const uint32_t stringOffset =
+                    aCursor.U32At( offset + 0x00 );
+
+            if( stringOffset >= pools[2].usedBytes )
+                continue;
+
+            const uint16_t rawX =
+                    aCursor.U16At( offset + 0x04 );
+
+            const uint16_t rawY =
+                    aCursor.U16At( offset + 0x06 );
+
+            /*
+             * Walker formula:
+             *
+             *   dx = s16((raw_x - origin_x) mod 65536)
+             *   dy = s16((raw_y - origin_y) mod 65536)
+             */
+            const int16_t dx =
+                    static_cast<int16_t>(
+                            static_cast<uint16_t>(
+                                    rawX - originX ) );
+
+            const int16_t dy =
+                    static_cast<int16_t>(
+                            static_cast<uint16_t>(
+                                    rawY - originY ) );
+
+            const CELL* matched = nullptr;
+
+            for( const CELL& cell : cells )
+            {
+                if( dx > cell.xmin
+                    && dx < cell.xmax
+                    && dy > cell.ymin
+                    && dy < cell.ymax )
+                {
+                    if( matched )
+                    {
+                        SOURCE_PROVENANCE source =
+                                sourceAt(
+                                        aSourceName, 0x0006,
+                                        wxS( "SIZED title value" ), 2,
+                                        record, offset,
+                                        V6_TEXT_BYTES,
+                                        static_cast<int>(
+                                                aSheetIndex ) );
+
+                        throwDecodeError(
+                                source,
+                                wxS( "v6 SIZED value anchor matches multiple cells" ) );
+                    }
+
+                    matched = &cell;
+                }
+            }
+
+            if( !matched )
+                continue;
+
+            size_t length = 0;
+
+            while( stringOffset + length < pools[2].usedBytes
+                   && aBytes[
+                          heapBase
+                          + stringOffset
+                          + length ] != 0 )
+            {
+                ++length;
+            }
+
+            if( stringOffset + length >= pools[2].usedBytes )
+            {
+                SOURCE_PROVENANCE source =
+                        sourceAt(
+                                aSourceName, 0x0006,
+                                wxS( "SIZED title value string" ), 3,
+                                stringOffset,
+                                heapBase + stringOffset,
+                                pools[2].usedBytes - stringOffset,
+                                static_cast<int>( aSheetIndex ) );
+
+                throwDecodeError(
+                        source,
+                        wxS( "v6 SIZED title value is not NUL terminated" ) );
+            }
+
+            SOURCE_PROVENANCE textSource =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "SIZED title value" ), 2,
+                            record, offset,
+                            V6_TEXT_BYTES,
+                            static_cast<int>( aSheetIndex ) );
+
+            SOURCE_PROVENANCE valueSource =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "SIZED title value string" ), 3,
+                            stringOffset,
+                            heapBase + stringOffset,
+                            length,
+                            static_cast<int>( aSheetIndex ) );
+
+            const auto first =
+                    aBytes.begin()
+                    + static_cast<std::ptrdiff_t>(
+                            heapBase + stringOffset );
+
+            const auto last =
+                    first
+                    + static_cast<std::ptrdiff_t>( length );
+
+            const std::vector<uint8_t> valueBytes(
+                    first,
+                    last );
+
+            SOURCE_STRING value =
+                    PADS_SCH_BINARY_PARSER::DecodeString(
+                            valueBytes,
+                            DEFAULT_CODE_PAGE,
+                            valueSource,
+                            aModel.diagnostics );
+
+            if( value.text.IsEmpty() )
+                continue;
+
+            if( std::ranges::any_of(
+                        sheet.titleBlockFields,
+                        [&]( const MODEL_FIELD& aField )
+                        {
+                            return aField.name.text
+                                   == matched->name;
+                        } ) )
+            {
+                throwDecodeError(
+                        textSource,
+                        wxS( "v6 SIZED title field has multiple value anchors" ) );
+            }
+
+            MODEL_FIELD field;
+            field.source = textSource;
+
+            field.name.source = textSource;
+            field.name.text = matched->name;
+
+            field.value =
+                    std::move( value );
+
+            field.visible = false;
+            field.presentation.source = textSource;
+
+            SOURCE_PROPERTY inferred =
+                    sourceProperty(
+                            wxS( "legacy_v6_sized_geometric_field" ),
+                            wxS( "1" ),
+                            textSource );
+
+            inferred.disposition =
+                    PROPERTY_DISPOSITION::PRESERVED;
+
+            field.properties.push_back(
+                    std::move( inferred ) );
+
+            sheet.titleBlockFields.push_back(
+                    std::move( field ) );
+        }
+
+        auto title =
+                std::ranges::find_if(
+                        sheet.titleBlockFields,
+                        []( const MODEL_FIELD& aField )
+                        {
+                            return aField.name.text
+                                   == wxS( "Title" );
+                        } );
+
+        if( title != sheet.titleBlockFields.end() )
+            sheet.title = title->value;
     }
 
 
@@ -2724,6 +3787,7 @@ namespace
             const wxString& aSourceName,
             PADS_SCH_MODEL& aModel )
     {
+        constexpr size_t V6_TEXT_BYTES = 24;
         constexpr size_t V6_DEFINITION_BYTES = 76;
         constexpr size_t V6_PRIMITIVE_BYTES = 6;
         constexpr size_t V6_VERTEX_BYTES = 6;
@@ -2733,6 +3797,8 @@ namespace
 
         const auto& pools = aControllers.pools;
 
+        const size_t textBase = aControllers.offsets[1];
+        const size_t textHeapBase = aControllers.offsets[2];
         const size_t definitionBase = aControllers.offsets[3];
         const size_t primitiveBase = aControllers.offsets[4];
         const size_t vertexBase = aControllers.offsets[5];
@@ -2902,10 +3968,18 @@ namespace
                 graphic.lineStyle = MODEL_LINE_STYLE::DEFAULT;
 
                 /*
-                 * Width units and style semantics are deliberately not
-                 * invented here. Keep the exact source values.
+                 * Schema Walker v0.35.4:
+                 *
+                 * Local4 PRIMITIVE +0x04 is the individual stroke width
+                 * expressed directly in mil.
+                 *
+                 * MODEL geometry uses half-mil units, therefore only the
+                 * representation conversion mil -> half-mil is applied here.
+                 * Do not apply coordinate scaling, LINEWIDTH settings or a
+                 * pen-table lookup.
                  */
-                graphic.strokeWidth = 0;
+                graphic.strokeWidth =
+                        static_cast<int64_t>( widthRaw ) * 2;
 
                 SOURCE_PROPERTY styleProperty =
                         sourceProperty(
@@ -3002,10 +4076,10 @@ namespace
 
                     graphic.points.push_back(
                             {
-                                decodeLocalCoordinate(
+                                decodeLegacyV6LocalCoordinate(
                                         aCursor.U16At(
                                                 vertexOffset + 0x00 ) ),
-                                decodeLocalCoordinate(
+                                decodeLegacyV6LocalCoordinate(
                                         aCursor.U16At(
                                                 vertexOffset + 0x02 ) ),
                                 vertexSource
@@ -3161,10 +4235,10 @@ namespace
 
                     segment.arcBoundsStart =
                             {
-                                decodeLocalCoordinate(
+                                decodeLegacyV6LocalCoordinate(
                                         aCursor.U16At(
                                                 arcOffset + 0x06 ) ),
-                                decodeLocalCoordinate(
+                                decodeLegacyV6LocalCoordinate(
                                         aCursor.U16At(
                                                 arcOffset + 0x08 ) ),
                                 arcSource
@@ -3172,10 +4246,10 @@ namespace
 
                     segment.arcBoundsEnd =
                             {
-                                decodeLocalCoordinate(
+                                decodeLegacyV6LocalCoordinate(
                                         aCursor.U16At(
                                                 arcOffset + 0x0A ) ),
-                                decodeLocalCoordinate(
+                                decodeLegacyV6LocalCoordinate(
                                         aCursor.U16At(
                                                 arcOffset + 0x0C ) ),
                                 arcSource
@@ -3240,6 +4314,216 @@ namespace
 
                     ++counts.graphics;
                 }
+            }
+
+
+            /*
+             * Schema Walker v0.35.5:
+             *
+             * Definition-owned v0006 TEXT:
+             *   Local1 stride 24
+             *   +0x00  string offset into Local2
+             *   +0x04/+0x06 local signed XY
+             *   +0x10 predecessor
+             *
+             * DEFINITION:
+             *   +0x30 associated TEXT count
+             *   +0x32 last associated TEXT
+             *
+             * Walk exactly textCount records; terminator is
+             * definition-record XOR 0xFFFF.
+             *
+             * Presentation fields are intentionally preserved raw only:
+             * v0.35.5 validates their ASCII tuple correspondence but does
+             * not yet assign complete field semantics.
+             */
+            const uint16_t textCount =
+                    aCursor.U16At( offset + 0x30 );
+
+            uint16_t textRecord =
+                    aCursor.U16At( offset + 0x32 );
+
+            const uint16_t textStop =
+                    static_cast<uint16_t>(
+                            record ^ 0xFFFF );
+
+            std::set<uint16_t> visitedTextRecords;
+
+            for( size_t textOrdinal = 0;
+                 textOrdinal < textCount;
+                 ++textOrdinal )
+            {
+                if( textRecord == textStop )
+                {
+                    throwDecodeError(
+                            source,
+                            wxS( "v6 definition TEXT chain terminates early" ) );
+                }
+
+                if( textRecord >= pools[1].count )
+                {
+                    throwDecodeError(
+                            source,
+                            wxS( "v6 definition TEXT chain leaves Local1" ) );
+                }
+
+                if( !visitedTextRecords.insert( textRecord ).second )
+                {
+                    throwDecodeError(
+                            source,
+                            wxS( "v6 definition TEXT chain contains a cycle" ) );
+                }
+
+                const size_t textOffset =
+                        textBase
+                        + size_t( textRecord ) * V6_TEXT_BYTES;
+
+                SOURCE_PROVENANCE textSource =
+                        sourceAt(
+                                aSourceName, 0x0006,
+                                wxS( "definition text" ), 2,
+                                textRecord,
+                                textOffset,
+                                V6_TEXT_BYTES,
+                                static_cast<int>( aSheetIndex ) );
+
+                const uint32_t stringOffset =
+                        aCursor.U32At( textOffset + 0x00 );
+
+                if( stringOffset >= pools[2].usedBytes )
+                {
+                    throwDecodeError(
+                            textSource,
+                            wxS( "v6 definition TEXT string offset leaves Local2" ) );
+                }
+
+                const size_t stringAbsolute =
+                        textHeapBase + stringOffset;
+
+                const size_t heapEnd =
+                        textHeapBase + pools[2].usedBytes;
+
+                size_t stringEnd = stringAbsolute;
+
+                while( stringEnd < heapEnd
+                       && aBytes[stringEnd] != 0 )
+                {
+                    ++stringEnd;
+                }
+
+                if( stringEnd == heapEnd )
+                {
+                    throwDecodeError(
+                            textSource,
+                            wxS( "v6 definition TEXT string is unterminated" ) );
+                }
+
+                SOURCE_PROVENANCE stringSource =
+                        sourceAt(
+                                aSourceName, 0x0006,
+                                wxS( "definition text string" ), 3,
+                                textRecord,
+                                stringAbsolute,
+                                stringEnd - stringAbsolute,
+                                static_cast<int>( aSheetIndex ) );
+
+                const std::vector<uint8_t> stringBytes(
+                        aBytes.begin()
+                            + static_cast<std::ptrdiff_t>(
+                                    stringAbsolute ),
+                        aBytes.begin()
+                            + static_cast<std::ptrdiff_t>(
+                                    stringEnd ) );
+
+                MODEL_GRAPHIC textGraphic;
+                textGraphic.source = textSource;
+                textGraphic.kind = MODEL_GRAPHIC_KIND::TEXT;
+
+                textGraphic.text =
+                        PADS_SCH_BINARY_PARSER::DecodeString(
+                                stringBytes,
+                                DEFAULT_CODE_PAGE,
+                                stringSource,
+                                aModel.diagnostics );
+
+                textGraphic.points.push_back(
+                        {
+                            decodeLegacyV6LocalCoordinate(
+                                    aCursor.U16At(
+                                            textOffset + 0x04 ) ),
+                            decodeLegacyV6LocalCoordinate(
+                                    aCursor.U16At(
+                                            textOffset + 0x06 ) ),
+                            textSource
+                        } );
+
+                textGraphic.presentation.source = textSource;
+
+                /*
+                 * v0.35.5 candidate presentation tuple:
+                 *   u16(+0x08)/10
+                 *   u16(+0x0A)
+                 *   u16(+0x0E)
+                 *   u8 (+0x16)
+                 *
+                 * Preserve without assigning semantic meaning yet.
+                 */
+                const struct
+                {
+                    const wxChar* name;
+                    uint32_t      value;
+                } rawPresentation[] =
+                {
+                    {
+                        wxS( "legacy_v6_text_presentation_raw_08" ),
+                        aCursor.U16At( textOffset + 0x08 )
+                    },
+                    {
+                        wxS( "legacy_v6_text_presentation_raw_0a" ),
+                        aCursor.U16At( textOffset + 0x0A )
+                    },
+                    {
+                        wxS( "legacy_v6_text_presentation_raw_0e" ),
+                        aCursor.U16At( textOffset + 0x0E )
+                    },
+                    {
+                        wxS( "legacy_v6_text_presentation_raw_16" ),
+                        aCursor.U8At( textOffset + 0x16 )
+                    }
+                };
+
+                for( const auto& raw : rawPresentation )
+                {
+                    SOURCE_PROPERTY property =
+                            sourceProperty(
+                                    raw.name,
+                                    wxString::Format(
+                                            wxS( "%u" ),
+                                            raw.value ),
+                                    textSource );
+
+                    property.disposition =
+                            PROPERTY_DISPOSITION::PRESERVED;
+
+                    textGraphic.properties.push_back(
+                            std::move( property ) );
+                }
+
+                definition.graphics.push_back(
+                        std::move( textGraphic ) );
+
+                ++counts.graphics;
+
+                textRecord =
+                        aCursor.U16At(
+                                textOffset + 0x10 );
+            }
+
+            if( textRecord != textStop )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 definition TEXT chain does not end at owner complement" ) );
             }
 
             aModel.definitions.push_back(
@@ -3323,10 +4607,10 @@ namespace
 
                 definitionPin.position =
                         {
-                            decodeTerminalCoordinate(
+                            decodeLegacyV6LocalCoordinate(
                                     aCursor.U16At(
                                             terminalOffset + 0x00 ) ),
-                            decodeTerminalCoordinate(
+                            decodeLegacyV6LocalCoordinate(
                                     aCursor.U16At(
                                             terminalOffset + 0x02 ) ),
                             pinSource
@@ -3400,6 +4684,190 @@ namespace
                 definitionPin.properties.push_back(
                         std::move( flags ) );
 
+
+                /*
+                 * Schema Walker v0.35.2 v0006 PINDECAL direction.
+                 *
+                 * TERMINAL +0x0C is a sheet-local CAEDECAL handle.
+                 * 0xFF means that no PINDECAL is present.
+                 *
+                 * TERMINAL +0x0D participates in the corpus-validated
+                 * deterministic D4 rotation:
+                 *
+                 *   PINVRTS (handle 7):
+                 *       bit 2 -> 0/180 degrees
+                 *
+                 *   other observed PINDECALs:
+                 *       bit 0 clear: bit 1 -> 0/180 degrees
+                 *       bit 0 set:   bit 2 -> 90/270 degrees
+                 *
+                 * No reflection semantics are inferred here.
+                 *
+                 * The PINDECAL establishes the pin direction.  The actual
+                 * SCH_PIN length is preferably obtained by intersecting that
+                 * ray with the already-materialized symbol body.  Only when
+                 * that fails is the Walker-validated cached PINDECAL bbox used
+                 * as a geometric fallback.
+                 */
+                const uint8_t pinDecalHandle =
+                        aCursor.U8At( terminalOffset + 0x0C );
+
+                const uint8_t terminalFlags =
+                        aCursor.U8At( terminalOffset + 0x0D );
+
+                if( pinDecalHandle != 0xFF )
+                {
+                    if( pinDecalHandle >= pools[7].count )
+                    {
+                        throwDecodeError(
+                                pinSource,
+                                wxS( "v6 TERMINAL PINDECAL handle leaves CAEDECAL controller" ) );
+                    }
+
+                    const size_t pinDecalOffset =
+                            decalBase
+                            + size_t( pinDecalHandle )
+                                      * V6_CAEDECAL_BYTES;
+
+                    const uint8_t pinDecalTerminalCount =
+                            aCursor.U8At(
+                                    pinDecalOffset + 0x2A );
+
+                    if( pinDecalTerminalCount != 0 )
+                    {
+                        throwDecodeError(
+                                pinSource,
+                                wxS( "v6 TERMINAL PINDECAL unexpectedly owns TERMINAL records" ) );
+                    }
+
+                    const uint16_t pinDecalDefinitionRecord =
+                            aCursor.U16At(
+                                    pinDecalOffset + 0x30 );
+
+                    if( pinDecalDefinitionRecord == 0xFFFF
+                        || pinDecalDefinitionRecord
+                                   >= definitionsByRecord.size()
+                        || !definitionsByRecord[
+                                   pinDecalDefinitionRecord] )
+                    {
+                        throwDecodeError(
+                                pinSource,
+                                wxS( "v6 TERMINAL PINDECAL definition is unresolved" ) );
+                    }
+
+                    MODEL_SYMBOL_DEFINITION& pinDecalDefinition =
+                            *definitionsByRecord[
+                                    pinDecalDefinitionRecord];
+
+                    definitionPin.decalName =
+                            pinDecalDefinition.name;
+
+                    unsigned quarterTurns = 0;
+
+                    if( pinDecalHandle == 7 )
+                    {
+                        // Native PINVRTS direction is vertical.
+                        quarterTurns =
+                                ( terminalFlags & 0x04 ) ? 2 : 0;
+                    }
+                    else if( terminalFlags & 0x01 )
+                    {
+                        quarterTurns =
+                                ( terminalFlags & 0x04 ) ? 3 : 1;
+                    }
+                    else
+                    {
+                        quarterTurns =
+                                ( terminalFlags & 0x02 ) ? 2 : 0;
+                    }
+
+                    definitionPin.angle =
+                            static_cast<int>(
+                                    quarterTurns * 900 );
+
+                    definitionPin.xym = 0;
+
+                    /*
+                     * Cached PINDECAL bbox is signed local geometry.
+                     * It is NOT used to determine the electrical identity.
+                     *
+                     * We use only its extent along the Walker-established
+                     * native PINDECAL axis as a conservative fallback length.
+                     */
+                    const int64_t pinDecalXMin =
+                            decodeLegacyV6LocalCoordinate(
+                                    aCursor.U16At(
+                                            pinDecalOffset + 0x4C ) );
+
+                    const int64_t pinDecalYMin =
+                            decodeLegacyV6LocalCoordinate(
+                                    aCursor.U16At(
+                                            pinDecalOffset + 0x4E ) );
+
+                    const int64_t pinDecalXMax =
+                            decodeLegacyV6LocalCoordinate(
+                                    aCursor.U16At(
+                                            pinDecalOffset + 0x50 ) );
+
+                    const int64_t pinDecalYMax =
+                            decodeLegacyV6LocalCoordinate(
+                                    aCursor.U16At(
+                                            pinDecalOffset + 0x52 ) );
+
+                    int64_t fallbackLength = 0;
+
+                    if( pinDecalHandle == 7 )
+                    {
+                        fallbackLength =
+                                std::max(
+                                        std::abs( pinDecalYMin ),
+                                        std::abs( pinDecalYMax ) );
+                    }
+                    else
+                    {
+                        fallbackLength =
+                                std::max(
+                                        std::abs( pinDecalXMin ),
+                                        std::abs( pinDecalXMax ) );
+                    }
+
+                    /*
+                     * The direction helper only requires a non-zero vector.
+                     * Preserve the native orientation here; angle is applied
+                     * by binaryPinBodyRootDistance() and later by the builder.
+                     */
+                    if( fallbackLength <= 0 )
+                        fallbackLength = 1;
+
+                    definitionPin.pinDecalVector =
+                            pinDecalHandle == 7
+                                    ? SOURCE_POINT{
+                                              0,
+                                              -fallbackLength,
+                                              pinSource }
+                                    : SOURCE_POINT{
+                                              fallbackLength,
+                                              0,
+                                              pinSource };
+
+                    definitionPin.pinDecalGeometryResolved =
+                            true;
+
+                    /*
+                     * The PINDECAL is the native PADS terminal geometry.
+                     *
+                     * Use its Walker-validated cached axial extent as the
+                     * primary SCH_PIN length.  Do not replace it with the
+                     * distance to whichever symbol-body primitive happens to
+                     * be hit by a ray.
+                     *
+                     * This preserves distinctions such as PIN/PINSHORT/
+                     * PINVRTS/PINB/PCLK directly from the source library.
+                     */
+                    definitionPin.length =
+                            fallbackLength;
+                }
+
                 definition.pins.push_back(
                         std::move( definitionPin ) );
 
@@ -3410,6 +4878,156 @@ namespace
         return counts;
     }
 
+
+
+
+    void materializeLegacyV6SizedWorksheetGeometry(
+            const PADS_IO::BINARY_CURSOR& aCursor,
+            const LEGACY_SHEET_CONTROLLERS& aControllers,
+            size_t aSheetIndex,
+            PADS_SCH_MODEL& aModel )
+    {
+        /*
+         * Walker RESPONSE-006:
+         *
+         * SIZED is a native graphical worksheet definition.
+         * For the retained fixture its primitive/vertex geometry is verified
+         * byte-identical across all three sheets.
+         *
+         * This materializer deliberately copies geometry only.
+         * Definition-owned TEXT presentation remains separate until the v6
+         * TEXT presentation fields are independently closed.
+         */
+        constexpr size_t V6_DEFINITION_BYTES = 76;
+
+        if( aSheetIndex >= aModel.sheets.size() )
+            throwDecodeError(
+                    aModel.source,
+                    wxS( "v6 worksheet sheet index is unavailable" ) );
+
+        const size_t definitionBase =
+                aControllers.offsets[3];
+
+        const MODEL_SYMBOL_DEFINITION* sized = nullptr;
+        size_t sizedRecord = 0;
+
+        for( const MODEL_SYMBOL_DEFINITION& definition :
+             aModel.definitions )
+        {
+            if( definition.source.version != 0x0006
+                || definition.source.sheet
+                           != static_cast<int>( aSheetIndex )
+                || definition.name.text != wxS( "SIZED" ) )
+            {
+                continue;
+            }
+
+            if( sized )
+                throwDecodeError(
+                        definition.source,
+                        wxS( "v6 sheet contains multiple materialized SIZED definitions" ) );
+
+            if( definition.source.absoluteOffset < definitionBase )
+            {
+                throwDecodeError(
+                        definition.source,
+                        wxS( "v6 SIZED definition precedes Local3 base" ) );
+            }
+
+            const size_t relativeOffset =
+                    definition.source.absoluteOffset - definitionBase;
+
+            if( relativeOffset % V6_DEFINITION_BYTES != 0 )
+            {
+                throwDecodeError(
+                        definition.source,
+                        wxS( "v6 SIZED definition is not aligned to Local3 records" ) );
+            }
+
+            const size_t record =
+                    relativeOffset / V6_DEFINITION_BYTES;
+
+            if( record >= aControllers.pools[3].count )
+            {
+                throwDecodeError(
+                        definition.source,
+                        wxS( "v6 SIZED definition record leaves Local3" ) );
+            }
+
+            sized = &definition;
+            sizedRecord = record;
+        }
+
+        if( !sized )
+            return;
+
+        if( sizedRecord >= aControllers.pools[3].count )
+        {
+            throwDecodeError(
+                    sized->source,
+                    wxS( "v6 SIZED definition record leaves Local3" ) );
+        }
+
+        const size_t sizedOffset =
+                definitionBase
+                + sizedRecord * V6_DEFINITION_BYTES;
+
+        /*
+         * Local definition graphics are relative to the definition origin.
+         * Convert the verified native SIZED origin into page coordinates.
+         */
+        const int64_t originX =
+                decodeLegacyV6Coordinate(
+                        aCursor.U16At(
+                                sizedOffset + 0x2C ) );
+
+        const int64_t originY =
+                decodeLegacyV6Coordinate(
+                        aCursor.U16At(
+                                sizedOffset + 0x2E ) );
+
+        MODEL_WORKSHEET worksheet;
+        worksheet.source = sized->source;
+        worksheet.sheet =
+                {
+                    aModel.sheets[aSheetIndex].id,
+                    sized->source
+                };
+        worksheet.name = sized->name;
+
+        worksheet.graphics.reserve(
+                sized->graphics.size() );
+
+        for( const MODEL_GRAPHIC& sourceGraphic :
+             sized->graphics )
+        {
+            MODEL_GRAPHIC graphic = sourceGraphic;
+
+            /*
+             * SIZED primitive coordinates are local to the definition.
+             */
+            for( SOURCE_POINT& point : graphic.points )
+            {
+                point.x += originX;
+                point.y += originY;
+            }
+
+            if( graphic.kind == MODEL_GRAPHIC_KIND::ARC )
+            {
+                graphic.arcBoundsStart.x += originX;
+                graphic.arcBoundsStart.y += originY;
+
+                graphic.arcBoundsEnd.x += originX;
+                graphic.arcBoundsEnd.y += originY;
+            }
+
+            worksheet.graphics.push_back(
+                    std::move( graphic ) );
+        }
+
+        aModel.worksheets.push_back(
+                std::move( worksheet ) );
+    }
 
 
     struct LEGACY_V6_PART_MODEL_COUNTS
@@ -3761,6 +5379,250 @@ namespace
 
 
 
+
+    void materializeLegacyV6Buses(
+            const PADS_IO::BINARY_CURSOR& aCursor,
+            const LEGACY_SHEET_CONTROLLERS& aControllers,
+            size_t aSheetIndex,
+            const wxString& aSourceName,
+            PADS_SCH_MODEL& aModel )
+    {
+        /*
+         * Schema Walker v0.35.x — v0006 BUS geometry.
+         *
+         * Local controller 18, stride 36:
+         *
+         *   +0x0C  vertex start
+         *   +0x10  OFFPAGE chain head
+         *   +0x12  NETNAME chain head
+         *   +0x14  cached bbox[4] u16
+         *   +0x1C  candidate previous BUS
+         *   +0x1E  vertex count
+         *   +0x20  raw flag
+         *
+         * BUS vertices share Local22 with CONNECTION geometry.
+         * v6 vertex records are 4 bytes, absolute X/Y at +0/+2.
+         *
+         * This first materializer deliberately creates geometry only:
+         * no inferred bus name, no member-net shorting and no synthetic
+         * electrical BUS identity.
+         */
+        constexpr size_t V6_BUS_BYTES = 36;
+        constexpr size_t V6_VERTEX_BYTES = 4;
+
+        const auto& pools = aControllers.pools;
+
+        if( pools[18].usedBytes
+            != uint64_t( pools[18].count ) * V6_BUS_BYTES )
+        {
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "bus controller" ), 19,
+                            0, aControllers.offsets[18],
+                            pools[18].usedBytes,
+                            static_cast<int>( aSheetIndex ) );
+
+            throwDecodeError(
+                    source,
+                    wxS( "v6 BUS controller is not 36-byte records" ) );
+        }
+
+        if( pools[22].usedBytes
+            != uint64_t( pools[22].count ) * V6_VERTEX_BYTES )
+        {
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "vertex controller" ), 23,
+                            0, aControllers.offsets[22],
+                            pools[22].usedBytes,
+                            static_cast<int>( aSheetIndex ) );
+
+            throwDecodeError(
+                    source,
+                    wxS( "v6 vertex controller is not 4-byte records" ) );
+        }
+
+        const size_t busBase = aControllers.offsets[18];
+        const size_t vertexBase = aControllers.offsets[22];
+
+        auto decodeV6Absolute =
+                []( uint16_t aRaw ) -> int64_t
+        {
+            constexpr uint16_t ORIGIN = 0xC180;
+
+            const uint16_t relative =
+                    static_cast<uint16_t>(
+                            aRaw - ORIGIN );
+
+            return static_cast<int64_t>(
+                           static_cast<int16_t>( relative ) )
+                    * 2;
+        };
+
+        for( size_t record = 0;
+             record < pools[18].count;
+             ++record )
+        {
+            const size_t offset =
+                    busBase + record * V6_BUS_BYTES;
+
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "bus" ), 19,
+                            record, offset,
+                            V6_BUS_BYTES,
+                            static_cast<int>( aSheetIndex ) );
+
+            /*
+             * Walker deliberately leaves the serialized width of the start
+             * field as u16/u32-compatible in the legacy corpus.  Use the
+             * proven low 16-bit value here rather than claiming a general
+             * u32 layout.
+             */
+            const uint16_t vertexStart =
+                    aCursor.U16At( offset + 0x0C );
+
+            const uint8_t vertexCount =
+                    aCursor.U8At( offset + 0x1E );
+
+            if( vertexCount < 2 )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 BUS has fewer than two vertices" ) );
+            }
+
+            if( vertexStart > pools[22].count
+                || vertexCount
+                           > pools[22].count - vertexStart )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 BUS vertex span leaves controller 23" ) );
+            }
+
+            MODEL_BUS bus;
+
+            bus.id =
+                    BUS_ID(
+                            static_cast<uint32_t>(
+                                    aSheetIndex * 0x100000
+                                    + record + 1 ) );
+
+            bus.source = source;
+
+            bus.sheet =
+                    {
+                        SHEET_ID(
+                                static_cast<uint32_t>(
+                                        aSheetIndex + 1 ) ),
+                        source
+                    };
+
+            bus.vertices.reserve( vertexCount );
+
+            for( size_t vertex = 0;
+                 vertex < vertexCount;
+                 ++vertex )
+            {
+                const size_t ordinal =
+                        size_t( vertexStart ) + vertex;
+
+                const size_t vertexOffset =
+                        vertexBase
+                        + ordinal * V6_VERTEX_BYTES;
+
+                SOURCE_PROVENANCE vertexSource =
+                        sourceAt(
+                                aSourceName, 0x0006,
+                                wxS( "bus vertex" ), 23,
+                                ordinal,
+                                vertexOffset,
+                                V6_VERTEX_BYTES,
+                                static_cast<int>(
+                                        aSheetIndex ) );
+
+                bus.vertices.push_back(
+                        {
+                            decodeV6Absolute(
+                                    aCursor.U16At(
+                                            vertexOffset + 0x00 ) ),
+                            decodeV6Absolute(
+                                    aCursor.U16At(
+                                            vertexOffset + 0x02 ) ),
+                            vertexSource
+                        } );
+            }
+
+            /*
+             * Preserve the Walker-established linked-list/raw fields without
+             * assigning electrical meaning yet.
+             */
+            auto preserveU16 =
+                    [&]( const wxString& aName,
+                         size_t aFieldOffset )
+            {
+                SOURCE_PROVENANCE propertySource = source;
+                propertySource.absoluteOffset += aFieldOffset;
+                propertySource.length = 2;
+
+                SOURCE_PROPERTY property =
+                        sourceProperty(
+                                aName,
+                                wxString::Format(
+                                        wxS( "%u" ),
+                                        aCursor.U16At(
+                                                offset
+                                                + aFieldOffset ) ),
+                                propertySource );
+
+                property.disposition =
+                        PROPERTY_DISPOSITION::PRESERVED;
+
+                bus.properties.push_back(
+                        std::move( property ) );
+            };
+
+            preserveU16(
+                    wxS( "legacy_v6_bus_offpage_head" ),
+                    0x10 );
+
+            preserveU16(
+                    wxS( "legacy_v6_bus_netname_head" ),
+                    0x12 );
+
+            preserveU16(
+                    wxS( "legacy_v6_bus_previous_candidate" ),
+                    0x1C );
+
+            SOURCE_PROVENANCE flagSource = source;
+            flagSource.absoluteOffset += 0x20;
+            flagSource.length = 1;
+
+            SOURCE_PROPERTY flag =
+                    sourceProperty(
+                            wxS( "legacy_v6_bus_flag_raw" ),
+                            wxString::Format(
+                                    wxS( "%u" ),
+                                    aCursor.U8At(
+                                            offset + 0x20 ) ),
+                            flagSource );
+
+            flag.disposition =
+                    PROPERTY_DISPOSITION::PRESERVED;
+
+            bus.properties.push_back(
+                    std::move( flag ) );
+
+            aModel.buses.push_back(
+                    std::move( bus ) );
+        }
+    }
+
+
     struct LEGACY_V6_PLACEMENT_MODEL_COUNTS
     {
         size_t placements = 0;
@@ -3771,8 +5633,206 @@ namespace
     };
 
 
+
+    void validateLegacyV6GlobalPartReferences(
+            const PADS_SCH_SDB& aSdb,
+            const LEGACY_SHEET_CONTROLLERS& aControllers,
+            size_t aSheetIndex,
+            const wxString& aSourceName )
+    {
+        constexpr size_t V6_PART_BYTES = 112;
+        constexpr size_t V6_GLOBAL_PART_BYTES = 16;
+        constexpr size_t V6_PROPERTY_HANDLE_BYTES = 4;
+
+        const auto& cursor = aSdb.Cursor();
+        const auto& localPools = aControllers.pools;
+        const auto& globalPartPool = aSdb.Pools()[6];
+        const auto& propertyHandlePool = aSdb.Pools()[7];
+
+        if( localPools[15].usedBytes
+            != uint64_t( localPools[15].count ) * V6_PART_BYTES )
+        {
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "PART directory" ), 16, 0,
+                            aControllers.offsets[15],
+                            localPools[15].usedBytes,
+                            static_cast<int>( aSheetIndex ) );
+
+            throwDecodeError(
+                    source,
+                    wxS( "v6 controller 15 is not 112-byte PART records" ) );
+        }
+
+        if( globalPartPool.usedBytes
+            != uint64_t( globalPartPool.count )
+                       * V6_GLOBAL_PART_BYTES )
+        {
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "Global PART directory" ), 6, 0,
+                            outerControllerOffset( aSdb, 6 ),
+                            globalPartPool.usedBytes, -1 );
+
+            throwDecodeError(
+                    source,
+                    wxS( "v6 Outer 6 is not 16-byte Global PART records" ) );
+        }
+
+        if( propertyHandlePool.usedBytes
+            != uint64_t( propertyHandlePool.count )
+                       * V6_PROPERTY_HANDLE_BYTES )
+        {
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "Global PART property handles" ), 7, 0,
+                            outerControllerOffset( aSdb, 7 ),
+                            propertyHandlePool.usedBytes, -1 );
+
+            throwDecodeError(
+                    source,
+                    wxS( "v6 Outer 7 is not 4-byte property handles" ) );
+        }
+
+        const size_t partBase =
+                aControllers.offsets[15];
+
+        const size_t globalPartBase =
+                outerControllerOffset( aSdb, 6 );
+
+        std::vector<size_t> referenceCounts(
+                globalPartPool.count, 0 );
+
+        /*
+         * Walker v0.35.6:
+         *
+         * The authoritative activity guard is the actual Local15 +0x30
+         * reference set.  Do not mask the index and do not infer activity
+         * from Outer6 contents.
+         */
+        for( size_t record = 0;
+             record < localPools[15].count;
+             ++record )
+        {
+            const size_t offset =
+                    partBase + record * V6_PART_BYTES;
+
+            const uint16_t globalPart =
+                    cursor.U16At( offset + 0x30 );
+
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "PART" ), 16,
+                            record, offset, V6_PART_BYTES,
+                            static_cast<int>( aSheetIndex ) );
+
+            if( globalPart >= globalPartPool.count )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 PART Global PART index is out of range" ) );
+            }
+
+            ++referenceCounts[globalPart];
+        }
+
+        for( size_t record = 0;
+             record < globalPartPool.count;
+             ++record )
+        {
+            const size_t offset =
+                    globalPartBase
+                    + record * V6_GLOBAL_PART_BYTES;
+
+            SOURCE_PROVENANCE source =
+                    sourceAt(
+                            aSourceName, 0x0006,
+                            wxS( "Global PART" ), 6,
+                            record, offset, V6_GLOBAL_PART_BYTES, -1 );
+
+            const bool referenced =
+                    referenceCounts[record] != 0;
+
+            const uint32_t marker =
+                    cursor.U32At( offset + 0x04 );
+
+            const bool markerUnused =
+                    marker == 0xFFFFFFFFu;
+
+            /*
+             * Corpus-wide invariant in Walker v0.35.6:
+             *
+             *   referenced == !markerUnused
+             *
+             * The reference set remains authoritative.  If a future file
+             * contradicts the marker correlation, keep parsing the referenced
+             * object rather than silently dropping it.
+             */
+            if( referenced == markerUnused )
+            {
+                SOURCE_PROPERTY contradiction =
+                        sourceProperty(
+                                wxS( "legacy_v6_global_part_marker_contradiction" ),
+                                wxString::Format(
+                                        wxS( "record=%zu referenced=%u marker=0x%08X" ),
+                                        record,
+                                        referenced ? 1u : 0u,
+                                        marker ),
+                                source );
+
+                contradiction.disposition =
+                        PROPERTY_DISPOSITION::PRESERVED;
+
+                /*
+                 * Do not turn the marker mismatch into a structural failure:
+                 * Walker explicitly makes the Local15 reference set
+                 * authoritative.
+                 */
+            }
+
+            /*
+             * Non-referenced Global PART records are retained raw by the
+             * source model but their potentially stale property spans are
+             * deliberately not dereferenced.
+             */
+            if( !referenced )
+                continue;
+
+            const uint32_t propertyStart =
+                    cursor.U32At( offset + 0x00 );
+
+            const uint8_t propertyCount =
+                    cursor.U8At( offset + 0x0F );
+
+            /*
+             * Walker v0.35.6 exact span rule:
+             *
+             * Empty spans are valid regardless of stale start.  Only a
+             * positive count authorizes validation/dereference of start.
+             */
+            if( propertyCount == 0 )
+                continue;
+
+            if( propertyStart >= propertyHandlePool.count
+                || propertyCount
+                           > propertyHandlePool.count
+                                     - propertyStart )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 referenced Global PART property span is out of range" ) );
+            }
+        }
+    }
+
+
     LEGACY_V6_PLACEMENT_MODEL_COUNTS materializeLegacyV6Placements(
             const std::vector<uint8_t>& aBytes,
+            const PADS_SCH_SDB& aSdb,
             const PADS_IO::BINARY_CURSOR& aCursor,
             const LEGACY_SHEET_CONTROLLERS& aControllers,
             size_t aSheetIndex,
@@ -3781,13 +5841,229 @@ namespace
     {
         constexpr size_t V6_PART_BYTES = 112;
         constexpr size_t V6_CAEDECAL_BYTES = 88;
+        constexpr size_t V6_GATE_BYTES = 12;
+        constexpr size_t V6_LOGICAL_PIN_BYTES = 6;
+        constexpr size_t V6_LOCAL16_BYTES = 8;
+        constexpr size_t V6_LOCAL17_BYTES = 14;
+        constexpr size_t V6_GLOBAL_PART_BYTES = 16;
+        constexpr size_t V6_PROPERTY_HANDLE_BYTES = 4;
+
+        // Schema Walker v0.29+ corpus-validated v0006 PART placement fields.
+        constexpr size_t V6_PART_X_OFFSET      = 0x0C;
+        constexpr size_t V6_PART_Y_OFFSET      = 0x0E;
+        constexpr size_t V6_PART_ROT_OFFSET    = 0x10;
+        constexpr size_t V6_PART_MIRROR_OFFSET = 0x12;
+        constexpr size_t V6_PART_PRESENTATION_FLAGS_OFFSET = 0x6F;
 
         const auto& pools = aControllers.pools;
 
+        const auto& globalPartPool =
+                aSdb.Pools()[6];
+
+        const auto& propertyHandlePool =
+                aSdb.Pools()[7];
+
+        const auto& propertyHeapPool =
+                aSdb.Pools()[2];
+
         const size_t partBase = aControllers.offsets[15];
         const size_t decalBase = aControllers.offsets[7];
+        const size_t partTypeBase = aControllers.offsets[9];
+        const size_t gateBase = aControllers.offsets[10];
+        const size_t logicalPinBase = aControllers.offsets[11];
+        const size_t local14Base = aControllers.offsets[14];
+        const size_t local16Base = aControllers.offsets[16];
+
+        const size_t local17Base =
+                aControllers.offsets[17];
+
+        const size_t globalPartBase =
+                outerControllerOffset( aSdb, 6 );
+
+        const size_t propertyHandleBase =
+                outerControllerOffset( aSdb, 7 );
+
+        const size_t propertyHeapBase =
+                outerControllerOffset( aSdb, 2 );
+
+
+        struct V6_ORDERED_PROPERTY
+        {
+            SOURCE_STRING     name;
+            SOURCE_STRING     value;
+            SOURCE_PROVENANCE source;
+        };
+
+        auto decodeGlobalPartProperties =
+                [&]( uint16_t aGlobalPart,
+                     const SOURCE_PROVENANCE& aPlacementSource )
+                    -> std::vector<V6_ORDERED_PROPERTY>
+        {
+            std::vector<V6_ORDERED_PROPERTY> properties;
+
+            if( aGlobalPart >= globalPartPool.count )
+            {
+                throwDecodeError(
+                        aPlacementSource,
+                        wxS( "v6 placement Global PART is out of range" ) );
+            }
+
+            const size_t globalPartOffset =
+                    globalPartBase
+                    + size_t( aGlobalPart )
+                              * V6_GLOBAL_PART_BYTES;
+
+            const uint32_t propertyStart =
+                    aCursor.U32At(
+                            globalPartOffset + 0x00 );
+
+            const uint8_t propertyCount =
+                    aCursor.U8At(
+                            globalPartOffset + 0x0F );
+
+            /*
+             * Walker v0.35.6:
+             * n == 0 means do not dereference/validate start.
+             */
+            if( propertyCount == 0 )
+                return properties;
+
+            if( propertyStart >= propertyHandlePool.count
+                || propertyCount
+                           > propertyHandlePool.count
+                                     - propertyStart )
+            {
+                throwDecodeError(
+                        aPlacementSource,
+                        wxS( "v6 Global PART property span leaves Outer7" ) );
+            }
+
+            for( size_t ordinal = 0;
+                 ordinal < propertyCount;
+                 ++ordinal )
+            {
+                const size_t handleRecord =
+                        size_t( propertyStart )
+                        + ordinal;
+
+                const size_t handleOffset =
+                        propertyHandleBase
+                        + handleRecord
+                                  * V6_PROPERTY_HANDLE_BYTES;
+
+                const uint32_t stringRelative =
+                        aCursor.U32At( handleOffset );
+
+                if( stringRelative >= propertyHeapPool.usedBytes )
+                {
+                    throwDecodeError(
+                            aPlacementSource,
+                            wxS( "v6 Global PART property offset leaves Outer2" ) );
+                }
+
+                const size_t stringOffset =
+                        propertyHeapBase
+                        + stringRelative;
+
+                const size_t heapEnd =
+                        propertyHeapBase
+                        + propertyHeapPool.usedBytes;
+
+                size_t terminator = stringOffset;
+
+                while( terminator < heapEnd
+                       && aBytes[terminator] != 0 )
+                {
+                    ++terminator;
+                }
+
+                if( terminator == heapEnd )
+                {
+                    throwDecodeError(
+                            aPlacementSource,
+                            wxS( "v6 Global PART property is not NUL terminated" ) );
+                }
+
+                size_t separator = stringOffset;
+
+                while( separator < terminator
+                       && aBytes[separator] != 0x01 )
+                {
+                    ++separator;
+                }
+
+                /*
+                 * Walker v0.35.8 defines ordered_properties as the
+                 * ordered name/value pairs carrying separator 0x01.
+                 */
+                if( separator == terminator )
+                    continue;
+
+                SOURCE_PROVENANCE propertySource =
+                        sourceAt(
+                                aSourceName,
+                                0x0006,
+                                wxS( "Global PART property" ),
+                                2,
+                                handleRecord,
+                                stringOffset,
+                                terminator - stringOffset,
+                                -1 );
+
+                SOURCE_PROVENANCE nameSource =
+                        propertySource;
+
+                nameSource.length =
+                        separator - stringOffset;
+
+                SOURCE_PROVENANCE valueSource =
+                        propertySource;
+
+                valueSource.absoluteOffset =
+                        separator + 1;
+
+                valueSource.length =
+                        terminator - separator - 1;
+
+                V6_ORDERED_PROPERTY property;
+                property.source = propertySource;
+
+                property.name =
+                        PADS_SCH_BINARY_PARSER::DecodeString(
+                                {
+                                    aBytes.begin() + stringOffset,
+                                    aBytes.begin() + separator
+                                },
+                                DEFAULT_CODE_PAGE,
+                                nameSource,
+                                aModel.diagnostics );
+
+                property.value =
+                        PADS_SCH_BINARY_PARSER::DecodeString(
+                                {
+                                    aBytes.begin() + separator + 1,
+                                    aBytes.begin() + terminator
+                                },
+                                DEFAULT_CODE_PAGE,
+                                valueSource,
+                                aModel.diagnostics );
+
+                properties.push_back(
+                        std::move( property ) );
+            }
+
+            return properties;
+        };
 
         LEGACY_V6_PLACEMENT_MODEL_COUNTS counts;
+
+        size_t v6PinmapGateResolved = 0;
+        size_t v6PinmapGateOrdinalValid = 0;
+        size_t v6PinmapCardinalityValid = 0;
+        size_t v6PinmapLocal16SpanValid = 0;
+        size_t v6PinmapPermutationValid = 0;
+        size_t v6PinmapDirectionIndependent = 0;
+        size_t v6PinmapLogicalIdentities = 0;
 
         const uint32_t placementIdBase =
                 static_cast<uint32_t>(
@@ -3823,6 +6099,13 @@ namespace
 
             const uint16_t selectedDecal =
                     aCursor.U16At( offset + 0x32 );
+
+
+            const uint32_t customFieldStart =
+                    aCursor.U32At( offset + 0x08 );
+
+            const uint16_t customFieldCount =
+                    aCursor.U16At( offset + 0x3C );
 
             if( partTypeRecord >= pools[9].count )
                 throwDecodeError(
@@ -3875,11 +6158,38 @@ namespace
 
             MODEL_PLACEMENT placement;
 
+            /*
+             * PADS_V6_FORCE_PIN_NUMBERS_VISIBLE
+             *
+             * Diagnostic experiment only.
+             * v0006 pin-number visibility semantics are not closed yet by
+             * Walker. Force them on to inspect actual pin-number placement.
+             */
+            placement.pinNumbersVisible = true;
+
             placement.id =
                     PLACEMENT_ID(
                             placementIdBase + record );
 
             placement.source = source;
+
+            /*
+             * PADS Logic v0006 Local15 PART +0x6F presentation flags.
+             *
+             * 0x10 hide pin numbers: strong corpus candidate.
+             * 0x08 hide pin names: candidate.
+             *
+             * Keep logical number/name identity independent from visibility.
+             */
+            const uint8_t presentationFlags =
+                    aCursor.U8At(
+                            offset + V6_PART_PRESENTATION_FLAGS_OFFSET );
+
+            placement.pinNamesVisible =
+                    ( presentationFlags & 0x08 ) == 0;
+
+            placement.pinNumbersVisible =
+                    ( presentationFlags & 0x10 ) == 0;
 
             placement.sheet =
                     {
@@ -3969,27 +6279,41 @@ namespace
                 ++counts.placedPins;
             }
 
+            /*
+             * v0006 PART placement transform, established by Schema Walker:
+             *
+             *   +0x0C u16 X
+             *   +0x0E u16 Y
+             *   +0x10 u16 rotation
+             *   +0x12 u16 mirror
+             *
+             * X/Y retain the normal absolute PADS coordinate decoder
+             * (origin 0xC180, 2 mil per encoded unit).
+             *
+             * Local signed TERMINAL geometry is transformed in PADS order:
+             * rotation first, mirror second.
+             */
             placement.position =
                     {
-                        decodeCoordinate(
+                        decodeLegacyV6Coordinate(
                                 aCursor.U16At(
-                                        offset + 0x20 ) ),
-                        decodeCoordinate(
+                                        offset + V6_PART_X_OFFSET ) ),
+                        decodeLegacyV6Coordinate(
                                 aCursor.U16At(
-                                        offset + 0x22 ) ),
+                                        offset + V6_PART_Y_OFFSET ) ),
                         source
                     };
 
             const uint16_t rawAngle =
                     aCursor.U16At(
-                            offset + 0x24 );
+                            offset + V6_PART_ROT_OFFSET );
 
             placement.angle =
                     NormalizeAngle( rawAngle );
 
             placement.mirrorFlags =
                     aCursor.U16At(
-                            offset + 0x26 );
+                            offset + V6_PART_MIRROR_OFFSET );
 
             placement.mirrored =
                     placement.mirrorFlags != 0;
@@ -4009,6 +6333,367 @@ namespace
                             V6_PART_BYTES - 0x46,
                             referenceSource,
                             aModel.diagnostics );
+
+
+            /*
+             * Walker v0.35.8 — v0006 placed REF-DES.
+             *
+             * Local15:
+             *   +0x14 s16 local X
+             *   +0x16 s16 local Y
+             *   +0x18 u16 own text angle
+             *   +0x1A u16 candidate justification
+             *   +0x3E u16 nominal height
+             *   +0x42 u8  width raw
+             *
+             * Absolute anchor:
+             *
+             *   P_ref = P_part + M_m( R_part( P_ref_local ) )
+             *
+             * Rotation is applied before mirror.
+             *
+             * Store the resulting absolute MODEL point so the builder must
+             * not apply the symbol transform a second time.
+             */
+            int64_t refX =
+                    decodeLegacyV6LocalCoordinate(
+                            aCursor.U16At( offset + 0x14 ) );
+
+            int64_t refY =
+                    decodeLegacyV6LocalCoordinate(
+                            aCursor.U16At( offset + 0x16 ) );
+
+            const int placementAngle =
+                    NormalizeAngle( placement.angle );
+
+            switch( placementAngle )
+            {
+            case 900:
+            {
+                const int64_t x = refX;
+                refX = -refY;
+                refY = x;
+                break;
+            }
+
+            case 1800:
+                refX = -refX;
+                refY = -refY;
+                break;
+
+            case 2700:
+            {
+                const int64_t x = refX;
+                refX = refY;
+                refY = -x;
+                break;
+            }
+
+            case 0:
+                break;
+
+            default:
+                throwDecodeError(
+                        source,
+                        wxS( "v6 PART REF-DES uses unsupported PART rotation" ) );
+            }
+
+            /*
+             * Walker v0.35.8:
+             *
+             *   M_m(x,y) =
+             *       (-x if m&1 else x,
+             *        -y if m&2 else y)
+             */
+            if( placement.mirrorFlags & 1 )
+                refX = -refX;
+
+            if( placement.mirrorFlags & 2 )
+                refY = -refY;
+
+            SOURCE_PROVENANCE referencePositionSource = source;
+            referencePositionSource.objectClass =
+                    wxS( "placed REF-DES position" );
+            referencePositionSource.absoluteOffset =
+                    offset + 0x14;
+            referencePositionSource.length = 4;
+
+            placement.hasReferencePlacement = true;
+
+            placement.referencePosition =
+                    {
+                        placement.position.x + refX,
+                        placement.position.y + refY,
+                        referencePositionSource
+                    };
+
+            placement.referenceAngleRaw =
+                    aCursor.U16At( offset + 0x18 );
+
+            placement.referenceJustificationRaw =
+                    aCursor.U16At( offset + 0x1A );
+
+            placement.referenceHeightRaw =
+                    aCursor.U16At( offset + 0x3E );
+
+            placement.referenceWidthRaw =
+                    aCursor.U8At( offset + 0x42 );
+
+            auto preserveReferencePresentation =
+                    [&]( const wxString& aName,
+                         const wxString& aValue,
+                         size_t aRelativeOffset,
+                         size_t aLength )
+                    {
+                        SOURCE_PROVENANCE propertySource = source;
+                        propertySource.objectClass =
+                                wxS( "placed REF-DES presentation" );
+                        propertySource.absoluteOffset =
+                                offset + aRelativeOffset;
+                        propertySource.length = aLength;
+
+                        SOURCE_PROPERTY property =
+                                sourceProperty(
+                                        aName,
+                                        aValue,
+                                        propertySource );
+
+                        property.disposition =
+                                PROPERTY_DISPOSITION::PRESERVED;
+
+                        placement.properties.push_back(
+                                std::move( property ) );
+                    };
+
+            preserveReferencePresentation(
+                    wxS( "legacy_v6_refdes_angle_raw" ),
+                    wxString::Format(
+                            wxS( "%u" ),
+                            placement.referenceAngleRaw ),
+                    0x18, 2 );
+
+            preserveReferencePresentation(
+                    wxS( "legacy_v6_refdes_justification_raw" ),
+                    wxString::Format(
+                            wxS( "%u" ),
+                            placement.referenceJustificationRaw ),
+                    0x1A, 2 );
+
+            preserveReferencePresentation(
+                    wxS( "legacy_v6_refdes_height_raw" ),
+                    wxString::Format(
+                            wxS( "%u" ),
+                            placement.referenceHeightRaw ),
+                    0x3E, 2 );
+
+            preserveReferencePresentation(
+                    wxS( "legacy_v6_refdes_width_raw" ),
+                    wxString::Format(
+                            wxS( "%u" ),
+                            placement.referenceWidthRaw ),
+                    0x42, 1 );
+
+
+            /*
+             * Walker v0.35.8 — v0006 Local17.
+             *
+             * PART +08 : first Local17
+             * PART +3C : count
+             *
+             * selector FFFF -> "*"
+             * selector >= 2 -> orderedProperties[selector - 2]
+             */
+            if( customFieldCount != 0
+                && ( customFieldStart >= pools[17].count
+                     || customFieldCount
+                                > pools[17].count
+                                          - customFieldStart ) )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v6 PART Local17 span is out of range" ) );
+            }
+
+            const std::vector<V6_ORDERED_PROPERTY>
+                    orderedProperties =
+                            decodeGlobalPartProperties(
+                                    globalPart,
+                                    source );
+
+            for( size_t fieldOrdinal = 0;
+                 fieldOrdinal < customFieldCount;
+                 ++fieldOrdinal )
+            {
+                const size_t local17Record =
+                        size_t( customFieldStart )
+                        + fieldOrdinal;
+
+                const size_t fieldOffset =
+                        local17Base
+                        + local17Record
+                                  * V6_LOCAL17_BYTES;
+
+                SOURCE_PROVENANCE fieldSource =
+                        sourceAt(
+                                aSourceName,
+                                0x0006,
+                                wxS( "placed custom field" ),
+                                18,
+                                local17Record,
+                                fieldOffset,
+                                V6_LOCAL17_BYTES,
+                                static_cast<int>(
+                                        aSheetIndex ) );
+
+                const uint16_t selector =
+                        aCursor.U16At(
+                                fieldOffset + 0x08 );
+
+                MODEL_FIELD field;
+                field.source = fieldSource;
+
+                if( selector == 0xFFFF )
+                {
+                    SOURCE_PROVENANCE textSource =
+                            fieldSource;
+
+                    textSource.absoluteOffset =
+                            fieldOffset + 0x08;
+
+                    textSource.length = 2;
+
+                    field.name.source = textSource;
+                    field.name.text = wxS( "*" );
+
+                    field.value.source = textSource;
+                    field.value.text = wxEmptyString;
+                }
+                else
+                {
+                    if( selector < 2
+                        || size_t( selector - 2 )
+                                   >= orderedProperties.size() )
+                    {
+                        throwDecodeError(
+                                fieldSource,
+                                wxString::Format(
+                                        wxS( "v6 Local17 selector %u does not resolve in ordered Global PART properties" ),
+                                        selector ) );
+                    }
+
+                    const V6_ORDERED_PROPERTY& property =
+                            orderedProperties[
+                                    selector - 2 ];
+
+                    field.name = property.name;
+                    field.value = property.value;
+                }
+
+                /*
+                 * Keep Walker's native local anchor in MODEL coordinates.
+                 * The existing field builder owns placement transformation.
+                 */
+                field.position =
+                        {
+                            decodeLegacyV6LocalCoordinate(
+                                    aCursor.U16At(
+                                            fieldOffset + 0x00 ) ),
+                            decodeLegacyV6LocalCoordinate(
+                                    aCursor.U16At(
+                                            fieldOffset + 0x02 ) ),
+                            fieldSource
+                        };
+
+                field.angle =
+                        NormalizeAngle(
+                                aCursor.U16At(
+                                        fieldOffset + 0x04 ) );
+
+                field.presentation.source =
+                        fieldSource;
+
+                /*
+                 * Walker v0.35.8 closes the Local17 raw height/width tuple,
+                 * but not its final KiCad typographic interpretation.
+                 *
+                 * In particular +0x0C must not yet be promoted to KiCad
+                 * stroke thickness: doing so produces visibly overweight
+                 * VALUE text.
+                 *
+                 * Preserve both raw fields below, but leave the MODEL
+                 * presentation metrics at zero so KiCad retains its normal
+                 * field text size/thickness.
+                 */
+
+                auto preserveLocal17 =
+                        [&]( const wxString& aName,
+                             uint32_t aValue,
+                             size_t aRelativeOffset,
+                             size_t aLength )
+                {
+                    SOURCE_PROVENANCE rawSource =
+                            fieldSource;
+
+                    rawSource.absoluteOffset =
+                            fieldOffset
+                            + aRelativeOffset;
+
+                    rawSource.length =
+                            aLength;
+
+                    SOURCE_PROPERTY property =
+                            sourceProperty(
+                                    aName,
+                                    wxString::Format(
+                                            wxS( "%u" ),
+                                            aValue ),
+                                    rawSource );
+
+                    property.disposition =
+                            PROPERTY_DISPOSITION::PRESERVED;
+
+                    field.properties.push_back(
+                            std::move( property ) );
+                };
+
+                preserveLocal17(
+                        wxS( "legacy_v6_local17_selector_raw" ),
+                        selector,
+                        0x08, 2 );
+
+                preserveLocal17(
+                        wxS( "legacy_v6_local17_justification_raw" ),
+                        aCursor.U8At(
+                                fieldOffset + 0x06 ),
+                        0x06, 1 );
+
+                preserveLocal17(
+                        wxS( "legacy_v6_local17_unknown_07" ),
+                        aCursor.U8At(
+                                fieldOffset + 0x07 ),
+                        0x07, 1 );
+
+                preserveLocal17(
+                        wxS( "legacy_v6_local17_height_raw" ),
+                        aCursor.U16At(
+                                fieldOffset + 0x0A ),
+                        0x0A, 2 );
+
+                preserveLocal17(
+                        wxS( "legacy_v6_local17_width_raw" ),
+                        aCursor.U8At(
+                                fieldOffset + 0x0C ),
+                        0x0C, 1 );
+
+                preserveLocal17(
+                        wxS( "legacy_v6_local17_presentation_flag_raw" ),
+                        aCursor.U8At(
+                                fieldOffset + 0x0D ),
+                        0x0D, 1 );
+
+                placement.fields.push_back(
+                        std::move( field ) );
+            }
 
             /*
              * Resolve unit/gate only when the selected graphical definition
@@ -4194,6 +6879,358 @@ namespace
                         matchedGate->unit;
 
                 ++counts.resolvedGates;
+                ++v6PinmapGateResolved;
+
+
+                /*
+                 * Walker RESPONSE-011 — v0006 logical PIN identity.
+                 *
+                 * Keep graphical TERMINAL identity in placement.pins and
+                 * attach logical identity separately, per placement.
+                 *
+                 * We materialize only mappings whose Local16 permutation is
+                 * direction-independent (direct == inverse).  This includes
+                 * the complete 30375a03 fixture and therefore U4.  A future
+                 * non-self-inverse mapping must not silently choose direct
+                 * or inverse until Walker closes that direction.
+                 */
+                const size_t gateOrdinal =
+                        size_t( placement.unit - 1 );
+
+                const size_t partTypeOffset =
+                        partTypeBase
+                        + size_t( partTypeRecord )
+                                  * 76;
+
+                const uint32_t sourceGateStart =
+                        aCursor.U32At(
+                                partTypeOffset + 0x2C );
+
+                const uint32_t sourcePinStart =
+                        aCursor.U32At(
+                                partTypeOffset + 0x30 );
+
+                const uint32_t nameHeapStart =
+                        aCursor.U32At(
+                                partTypeOffset + 0x3C );
+
+                const uint16_t sourceGateCount =
+                        aCursor.U16At(
+                                partTypeOffset + 0x40 );
+
+                const uint16_t aliasCount =
+                        aCursor.U16At(
+                                partTypeOffset + 0x44 );
+
+                /*
+                 * Walker RESPONSE-011:
+                 *
+                 * Local11 +0x00 is the native numeric physical pin word.
+                 * A PARTTYPE may additionally carry Local13 aliases; their
+                 * presence does NOT invalidate the logical-pin mapping.
+                 *
+                 * For now retain/use the numeric word here.  Alias selection
+                 * will be layered on separately where required.
+                 */
+                if( gateOrdinal < sourceGateCount )
+                {
+                    ++v6PinmapGateOrdinalValid;
+                    size_t gateLogicalBase =
+                            sourcePinStart;
+
+                    bool logicalSpanValid =
+                            gateLogicalBase
+                            <= pools[11].count;
+
+                    for( size_t prior = 0;
+                         logicalSpanValid
+                         && prior < gateOrdinal;
+                         ++prior )
+                    {
+                        const size_t priorGateOffset =
+                                gateBase
+                                + size_t(
+                                          sourceGateStart
+                                          + prior )
+                                          * V6_GATE_BYTES;
+
+                        const uint16_t priorPinCount =
+                                aCursor.U16At(
+                                        priorGateOffset
+                                        + 0x08 );
+
+                        if( priorPinCount
+                            > pools[11].count
+                                      - gateLogicalBase )
+                        {
+                            logicalSpanValid = false;
+                            break;
+                        }
+
+                        gateLogicalBase +=
+                                priorPinCount;
+                    }
+
+                    const size_t selectedGateOffset =
+                            gateBase
+                            + size_t(
+                                      sourceGateStart
+                                      + gateOrdinal )
+                                      * V6_GATE_BYTES;
+
+                    const uint16_t gatePinCount =
+                            aCursor.U16At(
+                                    selectedGateOffset
+                                    + 0x08 );
+
+                    const uint16_t placementTerminalCount =
+                            aCursor.U16At(
+                                    offset + 0x3A );
+
+                    const uint32_t local16Start =
+                            aCursor.U32At(
+                                    offset + 0x04 );
+
+                    const bool cardinalityValid =
+                            logicalSpanValid
+                            && gateLogicalBase
+                                      <= pools[11].count
+                            && gatePinCount
+                                      <= pools[11].count
+                                             - gateLogicalBase
+                            && gatePinCount
+                                      == selectedTerminalCount
+                            && placementTerminalCount
+                                      == gatePinCount
+                            && placement.pins.size()
+                                      == gatePinCount;
+
+                    const bool local16SpanValid =
+                            local16Start
+                                      <= pools[16].count
+                            && gatePinCount
+                                      <= pools[16].count
+                                             - local16Start;
+
+                    if( cardinalityValid )
+                        ++v6PinmapCardinalityValid;
+
+                    if( local16SpanValid )
+                        ++v6PinmapLocal16SpanValid;
+
+                    if( cardinalityValid
+                        && local16SpanValid )
+                    {
+                        std::vector<uint16_t> direct(
+                                gatePinCount );
+
+                        std::vector<uint16_t> inverse(
+                                gatePinCount );
+
+                        std::vector<bool> seen(
+                                gatePinCount,
+                                false );
+
+                        bool permutation = true;
+
+                        for( size_t terminal = 0;
+                             terminal < gatePinCount;
+                             ++terminal )
+                        {
+                            const size_t local16Offset =
+                                    local16Base
+                                    + size_t(
+                                              local16Start
+                                              + terminal )
+                                              * V6_LOCAL16_BYTES;
+
+                            const uint16_t ordinal =
+                                    aCursor.U16At(
+                                            local16Offset
+                                            + 0x06 );
+
+                            if( ordinal >= gatePinCount
+                                || seen[ordinal] )
+                            {
+                                permutation = false;
+                                break;
+                            }
+
+                            seen[ordinal] = true;
+                            direct[terminal] = ordinal;
+                            inverse[ordinal] =
+                                    static_cast<uint16_t>(
+                                            terminal );
+                        }
+
+                        bool directionIndependent =
+                                permutation;
+
+                        if( permutation )
+                            ++v6PinmapPermutationValid;
+
+                        if( directionIndependent )
+                        {
+                            for( size_t terminal = 0;
+                                 terminal < gatePinCount;
+                                 ++terminal )
+                            {
+                                if( direct[terminal]
+                                    != inverse[terminal] )
+                                {
+                                    directionIndependent =
+                                            false;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if( directionIndependent )
+                        {
+                            ++v6PinmapDirectionIndependent;
+
+                            for( size_t terminal = 0;
+                                 terminal < gatePinCount;
+                                 ++terminal )
+                            {
+                                const size_t logicalRecord =
+                                        gateLogicalBase
+                                        + direct[terminal];
+
+                                const size_t logicalOffset =
+                                        logicalPinBase
+                                        + logicalRecord
+                                                  * V6_LOGICAL_PIN_BYTES;
+
+                                SOURCE_PROVENANCE logicalSource =
+                                        sourceAt(
+                                                aSourceName,
+                                                0x0006,
+                                                wxS( "logical pin" ),
+                                                12,
+                                                logicalRecord,
+                                                logicalOffset,
+                                                V6_LOGICAL_PIN_BYTES,
+                                                static_cast<int>(
+                                                        aSheetIndex ) );
+
+                                const uint16_t physicalWord =
+                                        aCursor.U16At(
+                                                logicalOffset
+                                                + 0x00 );
+
+                                const uint16_t nameOffset =
+                                        aCursor.U16At(
+                                                logicalOffset
+                                                + 0x02 );
+
+                                PLACED_PIN_REFERENCE&
+                                        placedPin =
+                                                placement.pins[
+                                                        terminal ];
+
+                                placedPin.hasLogicalIdentity =
+                                        true;
+                                ++v6PinmapLogicalIdentities;
+
+                                placedPin.logicalNumber.source =
+                                        logicalSource;
+
+                                placedPin.logicalNumber.text =
+                                        wxString::Format(
+                                                wxS( "%u" ),
+                                                physicalWord );
+
+                                placedPin.logicalName.source =
+                                        logicalSource;
+
+                                placedPin.logicalName.text =
+                                        wxEmptyString;
+
+                                if( nameOffset != 0xFFFF )
+                                {
+                                    const uint64_t relative =
+                                            uint64_t(
+                                                    nameHeapStart )
+                                            + nameOffset;
+
+                                    if( relative
+                                        >= pools[14].usedBytes )
+                                    {
+                                        throwDecodeError(
+                                                logicalSource,
+                                                wxS( "v6 logical PIN name leaves Local14" ) );
+                                    }
+
+                                    const size_t nameAbsolute =
+                                            local14Base
+                                            + size_t(
+                                                      relative );
+
+                                    const size_t local14End =
+                                            local14Base
+                                            + pools[14].usedBytes;
+
+                                    size_t terminator =
+                                            nameAbsolute;
+
+                                    while( terminator
+                                                   < local14End
+                                           && aBytes[
+                                                      terminator ]
+                                                      != 0 )
+                                    {
+                                        ++terminator;
+                                    }
+
+                                    if( terminator
+                                        == local14End )
+                                    {
+                                        throwDecodeError(
+                                                logicalSource,
+                                                wxS( "v6 logical PIN name is not NUL terminated" ) );
+                                    }
+
+                                    SOURCE_PROVENANCE
+                                            nameSource =
+                                                    logicalSource;
+
+                                    nameSource.objectClass =
+                                            wxS( "logical pin name" );
+
+                                    nameSource.absoluteOffset =
+                                            nameAbsolute;
+
+                                    nameSource.length =
+                                            terminator
+                                            - nameAbsolute;
+
+                                    placedPin.logicalName =
+                                            PADS_SCH_BINARY_PARSER::DecodeString(
+                                                    {
+                                                        aBytes.begin()
+                                                                + nameAbsolute,
+                                                        aBytes.begin()
+                                                                + terminator
+                                                    },
+                                                    DEFAULT_CODE_PAGE,
+                                                    nameSource,
+                                                    aModel.diagnostics );
+                                }
+
+                                placedPin.logicalSwapGroup =
+                                        aCursor.U8At(
+                                                logicalOffset
+                                                + 0x04 );
+
+                                placedPin.logicalElectricalType =
+                                        aCursor.U8At(
+                                                logicalOffset
+                                                + 0x05 );
+                            }
+                        }
+                    }
+                }
             }
             else if( gateMatches == 0 )
             {
@@ -4237,6 +7274,24 @@ namespace
 
             ++counts.placements;
         }
+
+        wxLogMessage(
+                wxS( "PADS V6 PINMAP sheet=%zu "
+                     "gate_resolved=%zu "
+                     "gate_ordinal_ok=%zu "
+                     "cardinality_ok=%zu "
+                     "local16_span_ok=%zu "
+                     "permutation_ok=%zu "
+                     "direction_independent=%zu "
+                     "logical_identities=%zu" ),
+                aSheetIndex,
+                v6PinmapGateResolved,
+                v6PinmapGateOrdinalValid,
+                v6PinmapCardinalityValid,
+                v6PinmapLocal16SpanValid,
+                v6PinmapPermutationValid,
+                v6PinmapDirectionIndependent,
+                v6PinmapLogicalIdentities );
 
         return counts;
     }
@@ -8815,6 +11870,122 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
     }
 
 
+
+    void materializeLegacyV6DerivedJunctions(
+            PADS_SCH_MODEL& aModel )
+    {
+        /*
+         * v0006 junction presentation derived exclusively from the validated
+         * normalized connection graph.
+         *
+         * This deliberately does NOT infer a binary junction record.
+         *
+         * Emit a KiCad junction only when at least three wire segments of
+         * exactly one MODEL_NET terminate at the same normalized point.
+         *
+         * Coordinates shared by different nets are rejected, so an ordinary
+         * crossing cannot accidentally become electrically connected.
+         */
+        using POINT_KEY =
+                std::tuple<uint32_t, int64_t, int64_t>;
+
+        struct POINT_USAGE
+        {
+            std::map<uint32_t, size_t> netDegrees;
+            SOURCE_POINT               point;
+        };
+
+        std::map<POINT_KEY, POINT_USAGE> usage;
+
+        for( const MODEL_NET& net : aModel.nets )
+        {
+            if( net.source.version != 0x0006 )
+                continue;
+
+            for( const MODEL_CONNECTION& connection : net.connections )
+            {
+                if( connection.vertices.size() < 2 )
+                    continue;
+
+                for( size_t vertex = 1;
+                     vertex < connection.vertices.size();
+                     ++vertex )
+                {
+                    const SOURCE_POINT& start =
+                            connection.vertices[vertex - 1];
+
+                    const SOURCE_POINT& end =
+                            connection.vertices[vertex];
+
+                    const POINT_KEY startKey{
+                        net.sheet.id.Value(),
+                        start.x,
+                        start.y
+                    };
+
+                    const POINT_KEY endKey{
+                        net.sheet.id.Value(),
+                        end.x,
+                        end.y
+                    };
+
+                    auto& startUsage = usage[startKey];
+                    startUsage.point = start;
+                    ++startUsage.netDegrees[net.id.Value()];
+
+                    auto& endUsage = usage[endKey];
+                    endUsage.point = end;
+                    ++endUsage.netDegrees[net.id.Value()];
+                }
+            }
+        }
+
+        for( const auto& [key, pointUsage] : usage )
+        {
+            if( pointUsage.netDegrees.size() != 1 )
+                continue;
+
+            const size_t degree =
+                    pointUsage.netDegrees.begin()->second;
+
+            if( degree < 3 )
+                continue;
+
+            const uint32_t sheetId =
+                    std::get<0>( key );
+
+            MODEL_JUNCTION junction;
+            junction.source = pointUsage.point.source;
+
+            junction.sheet =
+                    {
+                        SHEET_ID( sheetId ),
+                        pointUsage.point.source
+                    };
+
+            junction.position =
+                    pointUsage.point;
+
+            SOURCE_PROPERTY derived =
+                    sourceProperty(
+                            wxS( "legacy_v6_derived_junction_degree" ),
+                            wxString::Format(
+                                    wxS( "%zu" ),
+                                    degree ),
+                            pointUsage.point.source );
+
+            derived.disposition =
+                    PROPERTY_DISPOSITION::PRESERVED;
+
+            junction.properties.push_back(
+                    std::move( derived ) );
+
+            aModel.junctions.push_back(
+                    std::move( junction ) );
+        }
+    }
+
+
     void assignFieldIds( PADS_SCH_MODEL& aModel )
     {
         auto assign = []( MODEL_FIELD& aField, FIELD_ID_DOMAIN aDomain, uint32_t aOwner, size_t aOrdinal )
@@ -12712,6 +15883,14 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
                     legacySheetControllers(
                             sdb.Cursor(), block, sdb.Version() );
 
+            materializeLegacyV6SizedTitleBlock(
+                    aBytes,
+                    sdb.Cursor(),
+                    controllers,
+                    sheetIndex,
+                    aSourceName,
+                    legacyModel );
+
             const LEGACY_V6_SYMBOL_AUDIT symbolAudit =
                     validateLegacyV6SymbolGraph(
                             sdb.Cursor(), controllers,
@@ -12732,6 +15911,12 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
                             aBytes, sdb.Cursor(), controllers,
                             sheetIndex, aSourceName, legacyModel );
 
+            materializeLegacyV6SizedWorksheetGeometry(
+                    sdb.Cursor(),
+                    controllers,
+                    sheetIndex,
+                    legacyModel );
+
             const LEGACY_V6_PART_MODEL_COUNTS partModelCounts =
                     materializeLegacyV6PartTypes(
                             aBytes, sdb.Cursor(), controllers,
@@ -12749,9 +15934,13 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
             modelUnresolvedPrimaryGates +=
                     partModelCounts.unresolvedPrimaryGates;
 
+            validateLegacyV6GlobalPartReferences(
+                    sdb, controllers,
+                    sheetIndex, aSourceName );
+
             const LEGACY_V6_PLACEMENT_MODEL_COUNTS placementModelCounts =
                     materializeLegacyV6Placements(
-                            aBytes, sdb.Cursor(), controllers,
+                            aBytes, sdb, sdb.Cursor(), controllers,
                             sheetIndex, aSourceName, legacyModel );
 
             modelPlacements += placementModelCounts.placements;
@@ -12759,6 +15948,13 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
             modelUnresolvedGates += placementModelCounts.unresolvedGates;
             modelAmbiguousGates += placementModelCounts.ambiguousGates;
             modelPlacedPins += placementModelCounts.placedPins;
+
+            materializeLegacyV6Buses(
+                    sdb.Cursor(),
+                    controllers,
+                    sheetIndex,
+                    aSourceName,
+                    legacyModel );
 
             const LEGACY_V6_CONNECTIVITY_MODEL_COUNTS
                     connectivityModelCounts =
@@ -12790,6 +15986,14 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
             modelPartInvalidGlobalParts +=
                     connectivityModelCounts.partInvalidGlobalParts;
 
+            materializeLegacyV6OffpageSpecials(
+                    aBytes,
+                    sdb,
+                    controllers,
+                    sheetIndex,
+                    aSourceName,
+                    legacyModel );
+
             definitions += symbolAudit.definitions;
             decalDefinitions += symbolAudit.decalDefinitions;
             primitives += symbolAudit.primitives;
@@ -12813,6 +16017,153 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
             tiedotEndpoints += connectivityAudit.tiedotEndpoints;
 
             ++sheetIndex;
+        }
+
+        /*
+         * Final v6 MODEL-level pre-builder validation.
+         *
+         * Keep this deliberately structural:
+         *
+         *  1. every connection endpoint has a valid MODEL representation;
+         *  2. one (placement,pin) cannot belong to two different nets;
+         *  3. every placed PIN_ID exists globally and is unique inside its
+         *     placement.
+         *
+         * These are KiCad MODEL invariants, not additional guesses about
+         * unresolved PADS binary fields.
+         */
+        size_t validationEndpointValid = 0;
+        size_t validationEndpointInvalid = 0;
+        size_t validationPinNetConflicts = 0;
+        size_t validationPlacedPins = 0;
+        size_t validationInvalidPlacedPins = 0;
+        size_t validationDuplicatePlacedPins = 0;
+
+        std::set<uint32_t> knownPinIds;
+
+        for( const MODEL_SYMBOL_DEFINITION& definition :
+             legacyModel.definitions )
+        {
+            for( const MODEL_PIN_DEFINITION& pin :
+                 definition.pins )
+            {
+                knownPinIds.insert(
+                        pin.id.Value() );
+            }
+        }
+
+        std::map<uint32_t, const MODEL_PLACEMENT*>
+                placementById;
+
+        for( const MODEL_PLACEMENT& placement :
+             legacyModel.placements )
+        {
+            placementById.emplace(
+                    placement.id.Value(),
+                    &placement );
+
+            std::set<uint32_t> placementPins;
+
+            for( const PLACED_PIN_REFERENCE& pin :
+                 placement.pins )
+            {
+                ++validationPlacedPins;
+
+                const uint32_t pinId =
+                        pin.id.Value();
+
+                if( !knownPinIds.contains( pinId ) )
+                    ++validationInvalidPlacedPins;
+
+                if( !placementPins.insert( pinId ).second )
+                    ++validationDuplicatePlacedPins;
+            }
+        }
+
+        std::map<
+                std::pair<uint32_t, uint32_t>,
+                uint32_t>
+                netByPlacementPin;
+
+        for( const MODEL_NET& net :
+             legacyModel.nets )
+        {
+            for( const MODEL_CONNECTION& connection :
+                 net.connections )
+            {
+                for( const MODEL_CONNECTION_ENDPOINT& endpoint :
+                     connection.endpoints )
+                {
+                    bool valid = false;
+
+                    if( endpoint.kind
+                            == MODEL_ENDPOINT_KIND::POINT )
+                    {
+                        valid =
+                                !endpoint.placement
+                                && !endpoint.pin;
+                    }
+                    else if( endpoint.kind
+                                     == MODEL_ENDPOINT_KIND::PIN
+                             && endpoint.placement
+                             && endpoint.pin )
+                    {
+                        const uint32_t placementId =
+                                endpoint.placement->id.Value();
+
+                        const uint32_t pinId =
+                                endpoint.pin->id.Value();
+
+                        auto placement =
+                                placementById.find(
+                                        placementId );
+
+                        if( placement
+                                != placementById.end()
+                            && knownPinIds.contains(
+                                    pinId ) )
+                        {
+                            valid =
+                                    std::ranges::any_of(
+                                            placement->second->pins,
+                                            [&]( const PIN_REFERENCE&
+                                                         aPin )
+                                            {
+                                                return
+                                                        aPin.id.Value()
+                                                        == pinId;
+                                            } );
+                        }
+
+                        if( valid )
+                        {
+                            const std::pair<
+                                    uint32_t,
+                                    uint32_t> key{
+                                        placementId,
+                                        pinId
+                                    };
+
+                            auto [owner, inserted] =
+                                    netByPlacementPin.emplace(
+                                            key,
+                                            net.id.Value() );
+
+                            if( !inserted
+                                && owner->second
+                                           != net.id.Value() )
+                            {
+                                ++validationPinNetConflicts;
+                            }
+                        }
+                    }
+
+                    if( valid )
+                        ++validationEndpointValid;
+                    else
+                        ++validationEndpointInvalid;
+                }
+            }
         }
 
         const wxString legacySummary =
@@ -12892,7 +16243,51 @@ PADS_SCH_MODEL PADS_SCH_BINARY_PARSER::Parse( const std::vector<uint8_t>& aBytes
                         modelPartNonidentityCandidates,
                         modelPartInvalidGlobalParts );
 
-        THROW_IO_ERROR( legacySummary + modelSummary );
+        const wxString validationSummary =
+                wxString::Format(
+                        wxS( " validation_endpoint_valid=%zu "
+                             "validation_endpoint_invalid=%zu "
+                             "validation_pin_net_conflicts=%zu "
+                             "validation_placed_pins=%zu "
+                             "validation_invalid_placed_pins=%zu "
+                             "validation_duplicate_placed_pins=%zu" ),
+                        validationEndpointValid,
+                        validationEndpointInvalid,
+                        validationPinNetConflicts,
+                        validationPlacedPins,
+                        validationInvalidPlacedPins,
+                        validationDuplicatePlacedPins );
+
+        /*
+         * Keep the successful v6 semantic/validation checkpoint as MODEL
+         * provenance instead of aborting the import.
+         */
+        SOURCE_PROPERTY coverage =
+                sourceProperty(
+                        wxS( "v6_semantic_import_coverage" ),
+                        legacySummary
+                                + modelSummary
+                                + validationSummary,
+                        legacyModel.source );
+
+        coverage.disposition =
+                PROPERTY_DISPOSITION::PRESERVED;
+
+        legacyModel.settings.properties.push_back(
+                std::move( coverage ) );
+
+        /*
+         * From here on v6 enters the same generic MODEL contract used by
+         * the real KiCad builder.  This is intentionally a coarse structural
+         * validation, not additional reverse engineering of legacy fields.
+         */
+        materializeLegacyV6DerivedJunctions(
+                legacyModel );
+
+        assignFieldIds( legacyModel );
+        legacyModel.ValidateOrThrow();
+
+        return legacyModel;
     }
 
     if( sdb.Version() >= 0x0004 && sdb.Version() <= 0x0008 )
