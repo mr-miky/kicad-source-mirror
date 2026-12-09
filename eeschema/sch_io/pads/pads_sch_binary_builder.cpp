@@ -549,19 +549,22 @@ namespace
                 aGraphic.presentation.visible,
                 aDiagnostics );
 
-        // PADS anchors embedded symbol text by a justified point on the
-        // rendered text cell.  KiCad keeps library text right-reading as
-        // symbol instances rotate, so preserve the rendered position by
-        // converting that edge/corner anchor to the geometric text center.
-        const BOX2I box = text->GetTextBox( nullptr );
+        if( aGraphic.source.version != 0x0009 )
+        {
+            // PADS anchors embedded symbol text by a justified point on the
+            // rendered text cell.  KiCad keeps library text right-reading as
+            // symbol instances rotate, so preserve the rendered position by
+            // converting that edge/corner anchor to the geometric text center.
+            const BOX2I box = text->GetTextBox( nullptr );
 
-        text->SetPosition(
-                VECTOR2I(
-                        box.GetX() + box.GetWidth() / 2,
-                        box.GetY() + box.GetHeight() / 2 ) );
+            text->SetPosition(
+                    VECTOR2I(
+                            box.GetX() + box.GetWidth() / 2,
+                            box.GetY() + box.GetHeight() / 2 ) );
 
-        text->SetHorizJustify( GR_TEXT_H_ALIGN_CENTER );
-        text->SetVertJustify( GR_TEXT_V_ALIGN_CENTER );
+            text->SetHorizJustify( GR_TEXT_H_ALIGN_CENTER );
+            text->SetVertJustify( GR_TEXT_V_ALIGN_CENTER );
+        }
 
         return text;
     }
@@ -1735,7 +1738,8 @@ namespace
     }
 
 
-    void applyTitleBlock( SCH_SCREEN* aScreen, const MODEL_SHEET& aSheet )
+    void applyTitleBlock( SCH_SCREEN* aScreen, const MODEL_SHEET& aSheet,
+                          uint16_t aVersion, uint16_t aSubversion )
     {
         TITLE_BLOCK                        title;
         const std::map<wxString, wxString> variables = titleBlockVariables( aSheet );
@@ -1776,6 +1780,15 @@ namespace
                 title.SetComment( comment - 1, value );
             }
         }
+
+        // The imported PADS worksheet maps its "scale" field to KiCad
+        // COMMENT9.  Reuse that slot for binary-format provenance.
+        title.SetComment(
+                8,
+                wxString::Format(
+                        wxS( "binary: v0x%04X | subversion: 0x%04X" ),
+                        static_cast<unsigned int>( aVersion ),
+                        static_cast<unsigned int>( aSubversion ) ) );
 
         aScreen->SetTitleBlock( title );
     }
@@ -2432,12 +2445,15 @@ namespace
             STAGED_SCHEMATIC& aStaged, const MODEL_INDEX& aIndex,
             const MODEL_SHEET& aSourceSheet, SCH_SCREEN* aScreen,
             const SCH_SHEET_PATH& aPath,
+            uint16_t aVersion, uint16_t aSubversion,
             const std::set<PLACEMENT_ID>* aMaterializedHierarchyPlacements = nullptr,
             const std::set<const MODEL_LABEL*>* aHierarchicalOffpageLabels = nullptr )
     {
         PAGE_INFO page = pageInfo( aSourceSheet );
         aScreen->SetPageSettings( page );
-        applyTitleBlock( aScreen, aSourceSheet );
+        applyTitleBlock(
+                aScreen, aSourceSheet,
+                aVersion, aSubversion );
         const int pageHeight = page.GetHeightIU( schIUScale.IU_PER_MILS );
 
         std::set<std::pair<int, int>> connectedPinPoints;
@@ -3569,6 +3585,15 @@ namespace
                 applyTextPresentation( text, label.presentation, label.presentation.visible,
                                        aStaged.result.diagnostics );
 
+                if( label.source.version == 0x0009 )
+                {
+                    if( auto* globalLabel =
+                                dynamic_cast<SCH_GLOBALLABEL*>( item.get() ) )
+                    {
+                        globalLabel->SetVertJustify(
+                                GR_TEXT_V_ALIGN_CENTER );
+                    }
+                }
             }
 
             // A PADS NETNAMES record can become a local KiCad
@@ -3906,7 +3931,9 @@ namespace
             std::set<wxString>& aUsedFilenames,
             const std::set<PLACEMENT_ID>& aMaterializedHierarchyPlacements,
             const std::set<const MODEL_LABEL*>& aHierarchicalOffpageLabels,
-            std::set<SHEET_ID>& aRepresentedSourceSheets )
+            std::set<SHEET_ID>& aRepresentedSourceSheets,
+            uint16_t aVersion,
+            uint16_t aSubversion )
     {
         if( !aSheet || !aSheet->GetScreen() )
             THROW_IO_ERROR( wxS( "cannot stage PADS sheet tree without a screen" ) );
@@ -3925,6 +3952,8 @@ namespace
                 aSourceSheet,
                 aSheet->GetScreen(),
                 aPath,
+                aVersion,
+                aSubversion,
                 &aMaterializedHierarchyPlacements,
                 &aHierarchicalOffpageLabels );
 
@@ -4050,7 +4079,9 @@ namespace
                     aUsedFilenames,
                     aMaterializedHierarchyPlacements,
                     aHierarchicalOffpageLabels,
-                    aRepresentedSourceSheets );
+                    aRepresentedSourceSheets,
+                    aVersion,
+                    aSubversion );
         }
     }
 
@@ -4303,7 +4334,10 @@ BUILD_RESULT PADS_SCH_BINARY_BUILDER::Build( const PADS_SCH_MODEL& aModel, SCHEM
             rootPath.push_back( staged.destinationRoot );
             staged.hierarchy.push_back( rootPath );
             staged.replacementCurrentSheet.emplace( rootPath );
-            stageSheetContent( staged, modelIndex, *sourceSheets.front(), staged.replacementScreen.get(), rootPath );
+            stageSheetContent(
+                    staged, modelIndex, *sourceSheets.front(),
+                    staged.replacementScreen.get(), rootPath,
+                    aModel.version, aModel.subversion );
         }
         else
         {
@@ -4364,7 +4398,9 @@ BUILD_RESULT PADS_SCH_BINARY_BUILDER::Build( const PADS_SCH_MODEL& aModel, SCHEM
                                 usedFilenames,
                                 materializedHierarchyPlacements,
                                 hierarchicalOffpageLabels,
-                                representedSourceSheets );
+                                representedSourceSheets,
+                                aModel.version,
+                                aModel.subversion );
 
                         staged.topLevelIndex.insert( sheet.get() );
                         staged.topLevelSheets.push_back( sheet.get() );
@@ -4401,7 +4437,9 @@ BUILD_RESULT PADS_SCH_BINARY_BUILDER::Build( const PADS_SCH_MODEL& aModel, SCHEM
         SCH_SCREEN*        temporaryScreen = staged.appendCache.get();
         SCH_SHEET_PATH     path;
         path.push_back( aAppendToMe );
-        stageSheetContent( staged, modelIndex, sourceSheet, temporaryScreen, path );
+        stageSheetContent(
+                staged, modelIndex, sourceSheet, temporaryScreen, path,
+                aModel.version, aModel.subversion );
 
         std::vector<SCH_ITEM*> temporaryItems;
 
@@ -4443,7 +4481,9 @@ BUILD_RESULT PADS_SCH_BINARY_BUILDER::Build( const PADS_SCH_MODEL& aModel, SCHEM
             SCH_SHEET_PATH childPath( rootPath );
             childPath.push_back( child.get() );
             childPath.SetPageNumber( wxString::Format( wxS( "%zu" ), firstChildPage + index ) );
-            stageSheetContent( staged, modelIndex, sourceSheet, childScreen, childPath );
+            stageSheetContent(
+                    staged, modelIndex, sourceSheet, childScreen, childPath,
+                    aModel.version, aModel.subversion );
             child->SetParent( aAppendToMe->GetScreen() );
             staged.appendItems.emplace_back( std::move( child ) );
         }

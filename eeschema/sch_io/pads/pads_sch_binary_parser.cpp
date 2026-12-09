@@ -12578,6 +12578,15 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
             aModel.settings.properties.push_back( std::move( property ) );
         }
 
+        if( aModel.version == 0x0009 )
+        {
+            // PADS Logic v9 outer controller 1 is not a title-field
+            // controller.  Keep it available to the existing global
+            // connectivity decoding path and do not assign speculative
+            // semantics here.
+            return {};
+        }
+
         std::vector<MODEL_FIELD> titleFields;
         const SCH_SDB_POOL&      titleFieldPool = aSdb.Pools()[1];
         size_t                   titleOffset = outerControllerOffset( aSdb, 1 );
@@ -13477,15 +13486,68 @@ static void validateLegacyV9Records( const PADS_SCH_SDB& aSdb, const std::vector
         if( pinTotal != counts[15] || fieldTotal != counts[16] )
             reject( offsets[14], wxS( "v9 placement pin/field totals disagree with controllers" ) );
 
-        // v9 OFFPAGE keeps the 32-byte v13 record format, including +26 angle
-        // and +28 mirror.  Its pointers must be in the matching controllers.
+        // In v9 Local20 is shared by ordinary OFFPAGE symbols and BUS
+        // entries.  BUS ownership is defined by the typed chain rooted at
+        // Local18 +0x18; for chain members Local20 +0x04 is the previous
+        // typed OFFPAGE link, not a decal handle.
+        std::vector<bool> busEntries( counts[19], false );
+
+        for( size_t bus = 0; bus < counts[17]; ++bus )
+        {
+            const size_t busOffset = offsets[17] + bus * BUS_RECORD_BYTES;
+            uint16_t handle = cursor.U16At( busOffset + 0x18 );
+            const uint16_t stop =
+                    static_cast<uint16_t>( ~( uint16_t( 0x4000 | bus ) ) );
+
+            std::unordered_set<size_t> chain;
+
+            while( handle != stop )
+            {
+                if( ( handle & 0xF000 ) != 0x2000 )
+                    reject( busOffset + 0x18,
+                            wxS( "v9 BUS entry chain has wrong typed handle" ) );
+
+                const size_t entry = handle & 0x0FFF;
+
+                if( entry >= counts[19] )
+                    reject( busOffset + 0x18,
+                            wxS( "v9 BUS entry chain leaves controller 20" ) );
+
+                if( !chain.insert( entry ).second )
+                    reject( offsets[19] + entry * OFFPAGE_RECORD_BYTES + 4,
+                            wxS( "v9 BUS entry chain contains a cycle" ) );
+
+                if( busEntries[entry] )
+                    reject( offsets[19] + entry * OFFPAGE_RECORD_BYTES + 4,
+                            wxS( "v9 BUS entry belongs to multiple BUS chains" ) );
+
+                const size_t entryOffset =
+                        offsets[19] + entry * OFFPAGE_RECORD_BYTES;
+
+                if( cursor.U8At( entryOffset + 0x1E ) != 0xFF )
+                    reject( entryOffset + 0x1E,
+                            wxS( "v9 BUS entry has invalid variant" ) );
+
+                busEntries[entry] = true;
+                handle = cursor.U16At( entryOffset + 0x04 );
+            }
+        }
+
+        // Ordinary v9 OFFPAGE records use +0x04 as the decal handle.
+        // BUS entries were claimed above and use that word as a chain link.
         for( size_t i = 0; i < counts[19]; ++i )
         {
-            const size_t offset = offsets[19] + i * 32;
+            if( busEntries[i] )
+                continue;
+
+            const size_t offset = offsets[19] + i * OFFPAGE_RECORD_BYTES;
 
             if( cursor.U16At( offset + 4 ) >= counts[6]
                 || cursor.U16At( offset + 8 ) >= counts[20] )
-                reject( offset + 4, wxS( "v9 off-page decal/connection handle invalid" ) );
+            {
+                reject( offset + 4,
+                        wxS( "v9 off-page decal/connection handle invalid" ) );
+            }
         }
 
         // v9 NETNAMES: 40 bytes instead of 48.  OFFPAGE owner at +30,
@@ -13679,77 +13741,207 @@ static LEGACY_V9_PART_COUNTS decodeLegacyV9PartsAndPins(
             gate.source = gateSource;
             gate.unit = ++unit;
             const uint16_t pinCount = aCursor.U16At( gateOffset + 8 );
-            const uint16_t primaryHandle = aCursor.U16At( gateOffset );
 
-            if( primaryHandle >= decals.size() || !decals[primaryHandle] )
-                throwDecodeError( gateSource, wxS( "v9 gate primary decal is unresolved" ) );
-
-            MODEL_SYMBOL_DEFINITION& definition = *decals[primaryHandle];
-            gate.definition = { definition.id, gateSource };
-
-            if( pinCount != definition.pins.size() || logicalPinCursor > pinEnd
+            if( logicalPinCursor > pinEnd
                 || pinCount > pinEnd - logicalPinCursor )
-                throwDecodeError( gateSource, wxS( "v9 gate pin count disagrees with selected decal" ) );
-
-            for( size_t alternate = 1; alternate < 4; ++alternate )
             {
-                const uint16_t alternateHandle = aCursor.U16At( gateOffset + alternate * 2 );
-
-                if( alternateHandle == 0xFFFF )
-                    continue;
-
-                if( alternateHandle >= decals.size() || !decals[alternateHandle]
-                    || decals[alternateHandle]->pins.size() != pinCount )
-                    throwDecodeError( gateSource, wxS( "v9 alternate decal is invalid" ) );
-
-                gate.alternateDefinitions.push_back( { decals[alternateHandle]->id, gateSource } );
+                throwDecodeError(
+                        gateSource,
+                        wxS( "v9 GATE logical-pin slice leaves PARTTYPE" ) );
             }
 
-            for( size_t pinOrdinal = 0; pinOrdinal < pinCount; ++pinOrdinal, ++logicalPinCursor )
+            std::array<MODEL_SYMBOL_DEFINITION*, 4> gateDefinitions{};
+            MODEL_SYMBOL_DEFINITION* compatibleDefinition = nullptr;
+            MODEL_SYMBOL_DEFINITION* fallbackDefinition = nullptr;
+
+            for( size_t slot = 0; slot < gateDefinitions.size(); ++slot )
             {
-                const size_t pinOffset = aControllers.offsets[10] + logicalPinCursor * 8;
-                SOURCE_PROVENANCE pinSource = sourceAt(
-                        aSourceName, aModel.version, wxS( "logical pin" ), 11,
-                        logicalPinCursor, pinOffset, 8, static_cast<int>( aSheetIndex ) );
-                const uint16_t rawNumber = aCursor.U16At( pinOffset + 4 );
+                const uint16_t handle =
+                        aCursor.U16At( gateOffset + slot * 2 );
+
+                if( handle == 0xFFFF )
+                    continue;
+
+                if( handle >= decals.size() || !decals[handle] )
+                {
+                    throwDecodeError(
+                            gateSource,
+                            wxS( "v9 GATE decal alternative is unresolved" ) );
+                }
+
+                gateDefinitions[slot] = decals[handle];
+
+                if( !fallbackDefinition )
+                    fallbackDefinition = decals[handle];
+
+                if( !compatibleDefinition
+                    && decals[handle]->pins.size() == pinCount )
+                {
+                    compatibleDefinition = decals[handle];
+                }
+            }
+
+            if( !fallbackDefinition )
+                throwDecodeError(
+                        gateSource,
+                        wxS( "v9 GATE has no resolved CAEDECAL alternative" ) );
+
+            MODEL_SYMBOL_DEFINITION* modelDefinition =
+                    compatibleDefinition
+                            ? compatibleDefinition
+                            : fallbackDefinition;
+
+            gate.definition =
+                    { modelDefinition->id, gateSource };
+
+            for( MODEL_SYMBOL_DEFINITION* candidate : gateDefinitions )
+            {
+                if( !candidate
+                    || candidate->id == modelDefinition->id )
+                {
+                    continue;
+                }
+
+                gate.alternateDefinitions.push_back(
+                        { candidate->id, gateSource } );
+            }
+
+            if( !compatibleDefinition )
+            {
+                // Some legacy PARTTYPEs retain auxiliary GATE/CAEDECAL
+                // combinations that cannot be bound safely to the logical
+                // PIN slice.  Preserve the gate and consume its logical PIN
+                // records, but defer any graphical binding until an actual
+                // placement selects a cardinality-compatible gate.
+                SOURCE_PROVENANCE countSource = gateSource;
+                countSource.absoluteOffset += 8;
+                countSource.length = 2;
+
+                SOURCE_PROPERTY unresolved =
+                        sourceProperty(
+                                wxS( "v9_unresolved_gate_pin_cardinality" ),
+                                wxString::Format( wxS( "%u" ), pinCount ),
+                                countSource );
+
+                unresolved.disposition =
+                        PROPERTY_DISPOSITION::PRESERVED;
+
+                gate.properties.push_back(
+                        std::move( unresolved ) );
+
+                logicalPinCursor += pinCount;
+
+                part.gates.push_back( std::move( gate ) );
+                ++counts.gates;
+                continue;
+            }
+
+            MODEL_SYMBOL_DEFINITION& definition =
+                    *compatibleDefinition;
+
+            for( size_t pinOrdinal = 0;
+                 pinOrdinal < pinCount;
+                 ++pinOrdinal, ++logicalPinCursor )
+            {
+                const size_t pinOffset =
+                        aControllers.offsets[10]
+                        + logicalPinCursor * 8;
+
+                SOURCE_PROVENANCE pinSource =
+                        sourceAt(
+                                aSourceName,
+                                aModel.version,
+                                wxS( "logical pin" ),
+                                11,
+                                logicalPinCursor,
+                                pinOffset,
+                                8,
+                                static_cast<int>( aSheetIndex ) );
+
+                const uint16_t rawNumber =
+                        aCursor.U16At( pinOffset + 4 );
+
                 SOURCE_STRING number;
 
                 if( specialNameCount != 0 )
                 {
-                    if( rawNumber == 0 || rawNumber > specialNameCount )
-                        throwDecodeError( pinSource, wxS( "v9 special pin number index is out of range" ) );
+                    if( rawNumber == 0
+                        || rawNumber > specialNameCount )
+                    {
+                        throwDecodeError(
+                                pinSource,
+                                wxS( "v9 special pin number index is out of range" ) );
+                    }
 
-                    const size_t aliasOffset = aControllers.offsets[12]
-                            + ( specialNameCursor + rawNumber - 1 ) * 8;
-                    SOURCE_PROVENANCE aliasSource = sourceAt(
-                            aSourceName, aModel.version, wxS( "pin-number alias" ), 13,
-                            specialNameCursor + rawNumber - 1, aliasOffset, 8,
-                            static_cast<int>( aSheetIndex ) );
-                    number = decodeFixedString( aBytes, aliasOffset, 8, aliasSource, aModel.diagnostics );
+                    const size_t aliasOffset =
+                            aControllers.offsets[12]
+                            + ( specialNameCursor
+                                + rawNumber - 1 ) * 8;
+
+                    SOURCE_PROVENANCE aliasSource =
+                            sourceAt(
+                                    aSourceName,
+                                    aModel.version,
+                                    wxS( "pin-number alias" ),
+                                    13,
+                                    specialNameCursor
+                                            + rawNumber - 1,
+                                    aliasOffset,
+                                    8,
+                                    static_cast<int>(
+                                            aSheetIndex ) );
+
+                    number =
+                            decodeFixedString(
+                                    aBytes,
+                                    aliasOffset,
+                                    8,
+                                    aliasSource,
+                                    aModel.diagnostics );
                 }
                 else
                 {
                     number.source = pinSource;
-                    number.text = wxString::Format( wxS( "%u" ), rawNumber );
+                    number.text =
+                            wxString::Format(
+                                    wxS( "%u" ),
+                                    rawNumber );
                 }
 
-                MODEL_PIN_DEFINITION& definitionPin = definition.pins[pinOrdinal];
+                MODEL_PIN_DEFINITION& definitionPin =
+                        definition.pins[pinOrdinal];
 
                 if( definitionPin.number.text.IsEmpty() )
                     definitionPin.number = number;
 
-                const uint8_t rawType = aCursor.U8At( pinOffset + 7 );
-                const uint32_t electricalType = pinElectricalType( rawType, pinSource, aModel.diagnostics );
-                definitionPin.electricalType = electricalType;
+                const uint8_t rawType =
+                        aCursor.U8At( pinOffset + 7 );
+
+                const uint32_t electricalType =
+                        pinElectricalType(
+                                rawType,
+                                pinSource,
+                                aModel.diagnostics );
+
+                definitionPin.electricalType =
+                        electricalType;
+
                 MODEL_GATE_PIN logicalPin;
                 logicalPin.source = pinSource;
-                logicalPin.definitionPin = { definitionPin.id, pinSource };
+                logicalPin.definitionPin =
+                        { definitionPin.id, pinSource };
                 logicalPin.number = std::move( number );
                 logicalPin.name = definitionPin.name;
                 logicalPin.electricalType = electricalType;
-                logicalPin.swapGroup = aCursor.U8At( pinOffset + 6 );
-                gate.pins.push_back( { definitionPin.id, pinSource } );
-                gate.logicalPins.push_back( std::move( logicalPin ) );
+                logicalPin.swapGroup =
+                        aCursor.U8At( pinOffset + 6 );
+
+                gate.pins.push_back(
+                        { definitionPin.id, pinSource } );
+
+                gate.logicalPins.push_back(
+                        std::move( logicalPin ) );
+
                 ++counts.gatePins;
             }
 
@@ -13871,6 +14063,63 @@ static LEGACY_V9_PLACEMENT_COUNTS decodeLegacyV9Placements(
         return { std::move( name ), std::move( value ) };
     };
 
+    // A V9 placement may retain graphical CAEDECAL terminals while owning
+    // no placed SIGPIN records.  Distinguish that unwired representation
+    // from a cardinality error on an electrically referenced placement by
+    // counting the already-validated Local21 endpoint owner handles.
+    std::vector<size_t> placementEndpointIncidence(
+            pools[14].count, 0 );
+
+    for( size_t connection = 0;
+         connection < pools[20].count;
+         ++connection )
+    {
+        const size_t connectionOffset =
+                aControllers.offsets[20]
+                + connection * CONNECTION_RECORD_BYTES;
+
+        for( size_t endpoint = 0;
+             endpoint < 2;
+             ++endpoint )
+        {
+            const uint16_t owner =
+                    aCursor.U16At(
+                            connectionOffset
+                            + 0x0C
+                            + endpoint * 2 );
+
+            if( ( owner & 0xF000 ) != 0 )
+                continue;
+
+            const size_t placementRecord =
+                    owner & 0x0FFF;
+
+            if( placementRecord >= pools[14].count )
+            {
+                SOURCE_PROVENANCE endpointSource =
+                        sourceAt(
+                                aSourceName,
+                                aModel.version,
+                                wxS( "connection endpoint" ),
+                                21,
+                                connection,
+                                connectionOffset
+                                        + 0x0C
+                                        + endpoint * 2,
+                                2,
+                                static_cast<int>(
+                                        aSheetIndex ) );
+
+                throwDecodeError(
+                        endpointSource,
+                        wxS( "v9 connection placement endpoint leaves controller 15" ) );
+            }
+
+            ++placementEndpointIncidence[
+                    placementRecord ];
+        }
+    }
+
     uint32_t pinCursor = 0;
     uint32_t fieldCursor = 0;
     aModel.placements.reserve( aModel.placements.size() + pools[14].count );
@@ -13915,9 +14164,25 @@ static LEGACY_V9_PLACEMENT_COUNTS decodeLegacyV9Placements(
                            && aDefinition.source.recordIndex == definitionRecord;
                 } );
 
-        if( part == aModel.partTypes.end() || definition == aModel.definitions.end()
-            || countPins != definition->pins.size() )
-            throwDecodeError( source, wxS( "v9 placed decal/pin/part semantic reference mismatch" ) );
+        if( part == aModel.partTypes.end()
+            || definition == aModel.definitions.end() )
+        {
+            throwDecodeError(
+                    source,
+                    wxS( "v9 placed decal/part semantic reference mismatch" ) );
+        }
+
+        const bool zeroSigpinUnwired =
+                countPins == 0
+                && placementEndpointIncidence[record] == 0;
+
+        if( countPins != definition->pins.size()
+            && !zeroSigpinUnwired )
+        {
+            throwDecodeError(
+                    source,
+                    wxS( "v9 placed-pin cardinality disagrees with selected decal" ) );
+        }
 
         // The source unit ordinal is NOT always the index in part.gates:
         // PADS connector choices can be reused across many physical units.
@@ -13927,30 +14192,113 @@ static LEGACY_V9_PLACEMENT_COUNTS decodeLegacyV9Placements(
         // select the matching gate, not the first graphical match.
         // Keep the decal-only fallback for connectors with reused graphics;
         // materializeLegacyV9GateUnits() resolves their physical units later.
-        const MODEL_GATE* matchingGate = nullptr;
+        // Resolve the authored GATE from the raw V9 PARTTYPE/GATE records.
+        // CAEDECAL membership and placed-pin cardinality are independent:
+        // do not infer raw decal membership from the normalized MODEL_GATE.
+        const size_t partTypeOffset =
+                aControllers.offsets[8]
+                + partHandle * PART_TYPE_BYTES;
 
-        for( const MODEL_GATE& gate : part->gates )
+        const uint32_t gateStart =
+                aCursor.U32At( partTypeOffset + 0x2C );
+
+        const uint16_t gateCount =
+                aCursor.U16At( partTypeOffset + 0x40 );
+
+        if( gateStart > pools[9].count
+            || gateCount > pools[9].count - gateStart )
         {
-            const bool primary = gate.definition.id == definition->id;
-            const bool alternate = std::ranges::any_of(
-                    gate.alternateDefinitions,
-                    [&]( const DEFINITION_REFERENCE& aRef ) { return aRef.id == definition->id; } );
+            throwDecodeError(
+                    source,
+                    wxS( "v9 placement PARTTYPE gate span is invalid" ) );
+        }
 
-            if( primary || alternate )
+        std::vector<uint32_t> matchingGateRecords;
+
+        for( uint32_t gateOrdinal = 0;
+             gateOrdinal < gateCount;
+             ++gateOrdinal )
+        {
+            const uint32_t gateRecord =
+                    gateStart + gateOrdinal;
+
+            const size_t gateOffset =
+                    aControllers.offsets[9]
+                    + gateRecord * GATE_BYTES;
+
+            bool decalMatch = false;
+
+            for( size_t slot = 0; slot < 4; ++slot )
             {
-                if( gate.unit == static_cast<uint32_t>( rawUnit ) + 1 )
+                if( aCursor.U16At(
+                            gateOffset + slot * 2 )
+                    == decalHandle )
                 {
-                    matchingGate = &gate;
+                    decalMatch = true;
                     break;
                 }
+            }
 
-                if( !matchingGate )
-                    matchingGate = &gate;
+            if( decalMatch )
+                matchingGateRecords.push_back( gateRecord );
+        }
+
+        if( matchingGateRecords.empty() )
+        {
+            throwDecodeError(
+                    source,
+                    wxS( "v9 selected placement CAEDECAL is absent from raw PARTTYPE GATE alternatives" ) );
+        }
+
+        std::optional<uint32_t> selectedGateRecord;
+
+        // Prefer the authored unit only when that raw GATE is one of the
+        // actual four-slot CAEDECAL matches.
+        if( rawUnit < gateCount )
+        {
+            const uint32_t rawUnitGate =
+                    gateStart + rawUnit;
+
+            if( std::ranges::find(
+                        matchingGateRecords,
+                        rawUnitGate )
+                != matchingGateRecords.end() )
+            {
+                selectedGateRecord = rawUnitGate;
             }
         }
 
-        if( !matchingGate )
-            throwDecodeError( source, wxS( "v9 selected placement decal is absent from its PARTTYPE gates" ) );
+        if( !selectedGateRecord )
+        {
+            if( matchingGateRecords.size() != 1 )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v9 selected placement CAEDECAL has ambiguous raw GATE ownership" ) );
+            }
+
+            selectedGateRecord =
+                    matchingGateRecords.front();
+        }
+
+        auto matchingGateIt =
+                std::ranges::find_if(
+                        part->gates,
+                        [&]( const MODEL_GATE& gate )
+                        {
+                            return gate.source.recordIndex
+                                   == *selectedGateRecord;
+                        } );
+
+        if( matchingGateIt == part->gates.end() )
+        {
+            throwDecodeError(
+                    source,
+                    wxS( "v9 raw GATE match is missing from intermediate PARTTYPE model" ) );
+        }
+
+        const MODEL_GATE* matchingGate =
+                &*matchingGateIt;
 
         const size_t groupOffset = groupBase + groupHandle * PLACEMENT_GROUP_BYTES;
         const uint32_t attributeStart = aCursor.U32At( groupOffset );
@@ -14002,6 +14350,28 @@ static LEGACY_V9_PLACEMENT_COUNTS decodeLegacyV9Placements(
 
         if( rawUnit >= part->gates.size() )
             ++counts.reusedGateUnits;
+
+        if( zeroSigpinUnwired
+            && !definition->pins.empty() )
+        {
+            SOURCE_PROVENANCE countSource = source;
+            countSource.absoluteOffset += 0x44;
+            countSource.length = 2;
+
+            SOURCE_PROPERTY property =
+                    sourceProperty(
+                            wxS( "v9_zero_sigpin_unwired_placement" ),
+                            wxString::Format(
+                                    wxS( "placed=0 graphical=%zu" ),
+                                    definition->pins.size() ),
+                            countSource );
+
+            property.disposition =
+                    PROPERTY_DISPOSITION::PRESERVED;
+
+            placement.properties.push_back(
+                    std::move( property ) );
+        }
 
         placement.properties.push_back( sourceProperty(
                 wxS( "v9_raw_gate_ordinal" ), wxString::Format( wxS( "%u" ), rawUnit ), source ) );
@@ -14069,8 +14439,70 @@ static LEGACY_V9_PLACEMENT_COUNTS decodeLegacyV9Placements(
             field.presentation.source = fieldSource;
             field.visible = aVisible;
             field.presentation.visible = aVisible;
-            field.presentation.height = int64_t( aCursor.U16At( offset + aHeight ) );
-            field.presentation.width = int64_t( aCursor.U8At( offset + aWidth ) ) * 2;
+            field.presentation.height =
+                    decodeHalfMils( aCursor.U16At( offset + aHeight ) );
+
+            // V9 presentation audits do not establish this source byte as
+            // KiCad stroke thickness.  Mapping it to presentation.width makes
+            // stroke-font fields visibly overweight.  The raw value is
+            // preserved below for future presentation refinement.
+            field.presentation.width = 0;
+
+            // V9 presentation audit v0.1.21:
+            //
+            // The authored field angle is stored in tenths of a degree and
+            // remains independent from the PART rotation.  Height/width
+            // offsets are useful presentation candidates, but no universal
+            // typographic correction has been established.  Preserve the
+            // source tuple separately from its current KiCad rendering.
+            auto preserveInlinePresentation =
+                    [&]( const wxString& aPropertyName,
+                         uint32_t aValue,
+                         size_t aRelativeOffset,
+                         size_t aLength )
+                    {
+                        SOURCE_PROVENANCE propertySource = source;
+                        propertySource.objectClass =
+                                wxS( "inline placement field presentation" );
+                        propertySource.absoluteOffset =
+                                offset + aRelativeOffset;
+                        propertySource.length = aLength;
+
+                        SOURCE_PROPERTY property =
+                                sourceProperty(
+                                        aPropertyName,
+                                        wxString::Format(
+                                                wxS( "%u" ),
+                                                aValue ),
+                                        propertySource );
+
+                        property.disposition =
+                                PROPERTY_DISPOSITION::PRESERVED;
+
+                        field.presentation.properties.push_back(
+                                std::move( property ) );
+                    };
+
+            preserveInlinePresentation(
+                    wxS( "v9_inline_field_angle_raw" ),
+                    aCursor.U16At( offset + aAngle ),
+                    aAngle, 2 );
+
+            preserveInlinePresentation(
+                    wxS( "v9_inline_field_justification_raw" ),
+                    aCursor.U16At( offset + aAngle + 2 ),
+                    aAngle + 2, 2 );
+
+            preserveInlinePresentation(
+                    wxS( "v9_inline_field_height_raw" ),
+                    aCursor.U16At( offset + aHeight ),
+                    aHeight, 2 );
+
+            preserveInlinePresentation(
+                    wxS( "v9_inline_field_width_raw" ),
+                    aCursor.U8At( offset + aWidth ),
+                    aWidth, 1 );
+
             const uint16_t justification = rotatedFieldJustification(
                     aCursor.U16At( offset + aAngle + 2 ), field.angle );
             field.presentation.horizontalJustification = horizontalJustification( justification );
@@ -14128,12 +14560,104 @@ static LEGACY_V9_PLACEMENT_COUNTS decodeLegacyV9Placements(
             entry->position = {
                     decodeLocalCoordinate( aCursor.U16At( fieldOffset + 4 ) ),
                     decodeLocalCoordinate( aCursor.U16At( fieldOffset + 6 ) ), fieldSource };
-            entry->angle = NormalizeAngle( aCursor.U16At( fieldOffset + 8 ) );
+            // V9 Local17 presentation layout.  Angle is authored directly in
+            // tenths of a degree; do not compose the PART rotation into it.
+            entry->angle =
+                    NormalizeAngle(
+                            aCursor.U16At( fieldOffset + 0x08 ) );
+
+            // Decode the native V9 custom-field justification.
+            const uint16_t justification =
+                    rotatedFieldJustification(
+                            aCursor.U8At( fieldOffset + 0x0A ),
+                            entry->angle );
+
+            entry->presentation.horizontalJustification =
+                    horizontalJustification( justification );
+            entry->presentation.verticalJustification =
+                    verticalJustification( justification );
+
             entry->presentation.source = fieldSource;
-            entry->presentation.height = int64_t( aCursor.U16At( fieldOffset + 14 ) );
-            entry->presentation.width = int64_t( aCursor.U8At( fieldOffset + 16 ) ) * 2;
-            entry->visible = ( aCursor.U8At( fieldOffset + 17 ) & 8 ) == 0;
-            entry->presentation.visible = entry->visible;
+            entry->presentation.height =
+                    decodeHalfMils(
+                            aCursor.U16At( fieldOffset + 0x0E ) );
+
+            // Keep the V9 +0x10 byte as source presentation metadata only.
+            // Its exact rendering meaning remains open and must not be
+            // promoted to KiCad stroke thickness.
+            entry->presentation.width = 0;
+
+            // Bit-level visibility semantics are still presentation evidence,
+            // not a closed V9 format fact.  Retain the historical importer
+            // behaviour while preserving the complete raw byte below.
+            entry->visible =
+                    ( aCursor.U8At( fieldOffset + 0x11 ) & 0x08 )
+                    == 0;
+            entry->presentation.visible =
+                    entry->visible;
+
+            auto preserveLocal17Presentation =
+                    [&]( const wxString& aPropertyName,
+                         uint32_t aValue,
+                         size_t aRelativeOffset,
+                         size_t aLength )
+                    {
+                        SOURCE_PROVENANCE propertySource =
+                                fieldSource;
+                        propertySource.absoluteOffset =
+                                fieldOffset + aRelativeOffset;
+                        propertySource.length =
+                                aLength;
+
+                        SOURCE_PROPERTY property =
+                                sourceProperty(
+                                        aPropertyName,
+                                        wxString::Format(
+                                                wxS( "%u" ),
+                                                aValue ),
+                                        propertySource );
+
+                        property.disposition =
+                                PROPERTY_DISPOSITION::PRESERVED;
+
+                        entry->presentation.properties.push_back(
+                                std::move( property ) );
+                    };
+
+            preserveLocal17Presentation(
+                    wxS( "v9_local17_angle_raw" ),
+                    aCursor.U16At( fieldOffset + 0x08 ),
+                    0x08, 2 );
+
+            preserveLocal17Presentation(
+                    wxS( "v9_local17_justification_raw" ),
+                    aCursor.U8At( fieldOffset + 0x0A ),
+                    0x0A, 1 );
+
+            preserveLocal17Presentation(
+                    wxS( "v9_local17_class_raw" ),
+                    aCursor.U8At( fieldOffset + 0x0B ),
+                    0x0B, 1 );
+
+            preserveLocal17Presentation(
+                    wxS( "v9_local17_selector_raw" ),
+                    aCursor.U16At( fieldOffset + 0x0C ),
+                    0x0C, 2 );
+
+            preserveLocal17Presentation(
+                    wxS( "v9_local17_height_raw" ),
+                    aCursor.U16At( fieldOffset + 0x0E ),
+                    0x0E, 2 );
+
+            preserveLocal17Presentation(
+                    wxS( "v9_local17_width_raw" ),
+                    aCursor.U8At( fieldOffset + 0x10 ),
+                    0x10, 1 );
+
+            preserveLocal17Presentation(
+                    wxS( "v9_local17_flags_raw" ),
+                    aCursor.U8At( fieldOffset + 0x11 ),
+                    0x11, 1 );
         }
 
         aModel.placements.push_back( std::move( placement ) );
@@ -14176,9 +14700,6 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
     requireFixedController( aControllers, 22, CONNECTION_VERTEX_BYTES, aSourceName, aModel.version, aSheetIndex );
     requireFixedController( aControllers, 23, 40, aSourceName, aModel.version, aSheetIndex );
 
-    if( pools[17].count != 0 )
-        throwDecodeError( aModel.source, wxS( "v9 bus decoding requires a separate semantic pass" ) );
-
     const SCH_SDB_POOL& membershipPool = aSdb.Pools()[4];
     const SCH_SDB_POOL& netPool = aSdb.Pools()[8];
 
@@ -14188,11 +14709,38 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
 
     const size_t membershipBase = outerControllerOffset( aSdb, 4 );
     const size_t netBase = outerControllerOffset( aSdb, 8 );
+    const size_t associatedStringBase = outerControllerOffset( aSdb, 1 );
+    const uint32_t associatedStringBytes = aSdb.Pools()[1].usedBytes;
+    const size_t busBase = aControllers.offsets[17];
     const size_t offpageBase = aControllers.offsets[19];
     const size_t junctionBase = aControllers.offsets[18];
     const size_t connectionBase = aControllers.offsets[20];
     const size_t vertexBase = aControllers.offsets[21];
     const size_t nameBase = aControllers.offsets[22];
+
+    // V9 NETNAMESIZE is stored document-wide in outer controller 5.
+    // Preserve the historical MODEL defaults only when the native settings
+    // cannot be read safely.  Native zero values remain zero.
+    int64_t netNameHeight = 200;
+    int64_t netNameWidth = 20;
+
+    const SCH_SDB_POOL& settingsPool = aSdb.Pools()[5];
+
+    if( settingsPool.usedBytes >= 0x4C )
+    {
+        const size_t settingsBase = outerControllerOffset( aSdb, 5 );
+
+        if( settingsBase <= aBytes.size()
+            && 0x4C <= aBytes.size() - settingsBase )
+        {
+            netNameHeight =
+                    decodeHalfMils(
+                            aCursor.U16At( settingsBase + 0x48 ) );
+            netNameWidth =
+                    decodeHalfMils(
+                            aCursor.U16At( settingsBase + 0x4A ) );
+        }
+    }
 
     // Each active global net is mapped to its actual sheet membership. The
     // old SDB contains tombstone records that must never become KiCad nets.
@@ -14208,15 +14756,162 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
         SOURCE_PROVENANCE source = sourceAt( aSourceName, aModel.version, wxS( "global net" ),
                                              8, record, offset, NET_RECORD_BYTES, -1 );
         const uint32_t membershipStart = aCursor.U32At( offset + 4 );
+        const uint32_t associatedStringOffset = aCursor.U32At( offset + 8 );
         const uint16_t membershipCount = aCursor.U16At( offset + 16 );
-        const uint16_t aliasCount = aCursor.U16At( offset + 18 );
+        const uint16_t associatedStringCount = aCursor.U16At( offset + 18 );
+        const uint16_t kindFlags = aCursor.U16At( offset + 22 );
         tombstone[record] = membershipCount == 0xFFFF;
 
         if( tombstone[record] )
             continue;
 
-        if( aliasCount != 0 )
-            throwDecodeError( source, wxS( "v9 bus alias net requires separate semantic decoder" ) );
+        const bool busRecord = ( kindFlags & 0x0001 ) != 0;
+
+        std::vector<SOURCE_PROPERTY> associatedProperties;
+
+        if( associatedStringCount != 0 )
+        {
+            if( associatedStringOffset >= associatedStringBytes )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v9 associated NET property offset leaves outer controller 1" ) );
+            }
+
+            size_t stringOffset = associatedStringOffset;
+            const size_t stringEnd =
+                    associatedStringBase + associatedStringBytes;
+
+            for( size_t propertyIndex = 0;
+                 propertyIndex < associatedStringCount;
+                 ++propertyIndex )
+            {
+                const size_t absoluteOffset =
+                        associatedStringBase + stringOffset;
+
+                size_t terminator = absoluteOffset;
+
+                while( terminator < stringEnd
+                       && aBytes[terminator] != 0 )
+                {
+                    ++terminator;
+                }
+
+                if( terminator == stringEnd )
+                {
+                    throwDecodeError(
+                            source,
+                            wxS( "v9 associated NET property is not NUL terminated" ) );
+                }
+
+                SOURCE_PROVENANCE propertySource =
+                        sourceAt(
+                                aSourceName,
+                                aModel.version,
+                                busRecord
+                                        ? wxS( "global bus associated string" )
+                                        : wxS( "global net associated property" ),
+                                1,
+                                propertyIndex,
+                                absoluteOffset,
+                                terminator - absoluteOffset + 1,
+                                -1 );
+
+                SOURCE_PROPERTY property;
+
+                if( busRecord )
+                {
+                    property.name.text =
+                            wxString::Format(
+                                    wxS( "v9_bus_associated_string_%zu" ),
+                                    propertyIndex );
+                    property.name.source = propertySource;
+
+                    property.value =
+                            PADS_SCH_BINARY_PARSER::DecodeString(
+                                    {
+                                        aBytes.begin() + absoluteOffset,
+                                        aBytes.begin() + terminator
+                                    },
+                                    DEFAULT_CODE_PAGE,
+                                    propertySource,
+                                    aModel.diagnostics );
+                }
+                else
+                {
+                    auto separator =
+                            std::find(
+                                    aBytes.begin() + absoluteOffset,
+                                    aBytes.begin() + terminator,
+                                    uint8_t{ 1 } );
+
+                    if( separator == aBytes.begin() + absoluteOffset
+                        || separator == aBytes.begin() + terminator )
+                    {
+                        throwDecodeError(
+                                propertySource,
+                                wxS( "v9 associated NET property has invalid key/value form" ) );
+                    }
+
+                    auto secondSeparator =
+                            std::find(
+                                    separator + 1,
+                                    aBytes.begin() + terminator,
+                                    uint8_t{ 1 } );
+
+                    if( secondSeparator != aBytes.begin() + terminator )
+                    {
+                        throwDecodeError(
+                                propertySource,
+                                wxS( "v9 associated NET property has multiple key/value separators" ) );
+                    }
+
+                    const size_t separatorOffset =
+                            static_cast<size_t>(
+                                    separator - aBytes.begin() );
+
+                    SOURCE_PROVENANCE keySource = propertySource;
+                    keySource.length =
+                            separatorOffset - absoluteOffset;
+
+                    SOURCE_PROVENANCE valueSource = propertySource;
+                    valueSource.absoluteOffset =
+                            separatorOffset + 1;
+                    valueSource.length =
+                            terminator - separatorOffset - 1;
+
+                    property.name =
+                            PADS_SCH_BINARY_PARSER::DecodeString(
+                                    {
+                                        aBytes.begin() + absoluteOffset,
+                                        aBytes.begin() + separatorOffset
+                                    },
+                                    DEFAULT_CODE_PAGE,
+                                    keySource,
+                                    aModel.diagnostics );
+
+                    property.value =
+                            PADS_SCH_BINARY_PARSER::DecodeString(
+                                    {
+                                        aBytes.begin() + separatorOffset + 1,
+                                        aBytes.begin() + terminator
+                                    },
+                                    DEFAULT_CODE_PAGE,
+                                    valueSource,
+                                    aModel.diagnostics );
+                }
+
+                property.disposition =
+                        PROPERTY_DISPOSITION::PRESERVED;
+                property.source = propertySource;
+
+                associatedProperties.push_back(
+                        std::move( property ) );
+
+                stringOffset +=
+                        terminator - absoluteOffset + 1;
+            }
+        }
 
         if( membershipStart > membershipPool.count
             || membershipCount > membershipPool.count - membershipStart )
@@ -14256,14 +14951,54 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
             net.name = name;
             net.properties.push_back( sourceProperty(
                     wxS( "global_net_record" ), wxString::Format( wxS( "%zu" ), record ), source ) );
+
+            net.properties.insert(
+                    net.properties.end(),
+                    associatedProperties.begin(),
+                    associatedProperties.end() );
+
             netByHandle[record] = aModel.nets.size();
             aModel.nets.push_back( std::move( net ) );
             ++counts.nets;
         }
     }
 
-    // Connection records own consecutive, non-overlapping vertex slices.
-    std::vector<uint32_t> starts( pools[20].count + 1 );
+    // Local22 is one shared vertex pool.  V9 BUS and CONNECTION records
+    // own explicit, non-overlapping slices of that pool.
+    std::vector<bool> claimedVertices( pools[21].count, false );
+
+    for( size_t record = 0; record < pools[17].count; ++record )
+    {
+        const size_t offset = busBase + record * BUS_RECORD_BYTES;
+        SOURCE_PROVENANCE source =
+                sourceAt( aSourceName, aModel.version, wxS( "bus" ), 18,
+                          record, offset, BUS_RECORD_BYTES,
+                          static_cast<int>( aSheetIndex ) );
+
+        const uint32_t start = aCursor.U32At( offset + 0x04 );
+        const uint8_t count = aCursor.U8At( offset + 0x27 );
+
+        if( count < 2 || start > pools[21].count
+            || count > pools[21].count - start )
+        {
+            throwDecodeError(
+                    source,
+                    wxS( "v9 BUS vertex slice leaves controller 22" ) );
+        }
+
+        for( size_t vertex = start; vertex < start + count; ++vertex )
+        {
+            if( claimedVertices[vertex] )
+                throwDecodeError(
+                        source,
+                        wxS( "v9 BUS vertex slice overlaps another owner" ) );
+
+            claimedVertices[vertex] = true;
+        }
+    }
+
+    std::vector<uint32_t> starts( pools[20].count );
+    std::vector<uint32_t> vertexCounts( pools[20].count );
     std::vector<uint32_t> ownerNet( pools[20].count );
     std::vector<std::array<uint16_t, 2>> handles( pools[20].count );
     std::vector<std::vector<size_t>> offBacklinks( pools[19].count );
@@ -14278,24 +15013,56 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
         starts[record] = aCursor.U32At( offset + 4 );
         ownerNet[record] = aCursor.U32At( offset + 8 );
         handles[record] = { aCursor.U16At( offset + 12 ), aCursor.U16At( offset + 14 ) };
-        const uint16_t marker = aCursor.U16At( offset + 34 );
-        const uint8_t status = marker & 0xFF;
+        // V9 stores two independent legacy fields here:
+        //   +0x22: historical state byte
+        //   +0x23: vertex count
+        //
+        // The state is not an electrical object-class discriminator.
+        // CONNECTION identity already comes from controller 21 and its
+        // endpoint owner handles at +0x0C/+0x0E.
+        const uint8_t status = aCursor.U8At( offset + 0x22 );
+        const uint32_t vertexCount = aCursor.U8At( offset + 0x23 );
+        vertexCounts[record] = vertexCount;
 
         if( ownerNet[record] >= netByHandle.size() || tombstone[ownerNet[record]]
             || netByHandle[ownerNet[record]] == NO_NET )
             throwDecodeError( source, wxS( "v9 connection targets missing/tombstoned net" ) );
 
-        if( marker >> 8 < 2 || marker >> 8 > 6
-            || ( status != 0 && status != 0xFC && status != 0xFD ) )
-            throwDecodeError( source, wxS( "v9 unknown connection object-class marker" ) );
+        if( vertexCount < 2 )
+            throwDecodeError( source, wxS( "v9 connection has fewer than two vertices" ) );
 
-        // Nonuniform wire lengths are normal. Strict ordering plus the
-        // second pass enforces full and nonoverlapping vertex ownership.
-        if( record == 0 ? starts[record] != 0 : starts[record] <= starts[record - 1] )
-            throwDecodeError( source, wxS( "v9 connection vertex starts are not ordered" ) );
+        if( starts[record] > pools[21].count
+            || vertexCount > pools[21].count - starts[record] )
+        {
+            throwDecodeError(
+                    source,
+                    wxS( "v9 connection vertex slice leaves controller 22" ) );
+        }
+
+        for( size_t vertex = starts[record];
+             vertex < starts[record] + vertexCount;
+             ++vertex )
+        {
+            if( claimedVertices[vertex] )
+                throwDecodeError(
+                        source,
+                        wxS( "v9 connection vertex slice overlaps another owner" ) );
+
+            claimedVertices[vertex] = true;
+        }
     }
 
-    starts.back() = pools[21].count;
+    if( std::ranges::any_of(
+                claimedVertices,
+                []( bool claimed )
+                {
+                    return !claimed;
+                } ) )
+    {
+        throwDecodeError(
+                aModel.source,
+                wxS( "v9 BUS/CONNECTION vertex tiling does not cover controller 22" ) );
+    }
 
     for( size_t record = 0; record < pools[20].count; ++record )
     {
@@ -14304,13 +15071,32 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
                 aSourceName, aModel.version, wxS( "connection" ), 21, record,
                 offset, CONNECTION_RECORD_BYTES, static_cast<int>( aSheetIndex ) );
         const uint32_t start = starts[record];
-        const uint32_t end = starts[record + 1];
+        const uint32_t end = start + vertexCounts[record];
 
-        if( start >= end || end > pools[21].count || end - start < 2 )
+        if( start >= end || end > pools[21].count )
             throwDecodeError( source, wxS( "v9 connection vertex ownership is invalid" ) );
 
         MODEL_CONNECTION connection;
         connection.source = source;
+
+        SOURCE_PROVENANCE stateSource = source;
+        stateSource.absoluteOffset += 0x22;
+        stateSource.length = 1;
+
+        SOURCE_PROPERTY stateProperty =
+                sourceProperty(
+                        wxS( "v9_connection_state_raw" ),
+                        wxString::Format(
+                                wxS( "0x%02X" ),
+                                aCursor.U8At( offset + 0x22 ) ),
+                        stateSource );
+
+        stateProperty.disposition =
+                PROPERTY_DISPOSITION::PRESERVED;
+
+        connection.properties.push_back(
+                std::move( stateProperty ) );
+
         connection.vertices.reserve( end - start );
 
         for( size_t vertex = start; vertex < end; ++vertex )
@@ -14516,10 +15302,302 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
         ++counts.junctions;
     }
 
+\
+    // Materialize V9 BUS geometry and its typed Local20 entry chains before
+    // ordinary OFFPAGE decoding.  Chain membership, not PARTTYPE or marker
+    // values, classifies a Local20 record as a BUS entry.
+    std::vector<bool> busEntries( pools[19].count, false );
+
+    for( size_t record = 0; record < pools[17].count; ++record )
+    {
+        const size_t offset = busBase + record * BUS_RECORD_BYTES;
+        SOURCE_PROVENANCE source =
+                sourceAt( aSourceName, aModel.version, wxS( "bus" ), 18,
+                          record, offset, BUS_RECORD_BYTES,
+                          static_cast<int>( aSheetIndex ) );
+
+        const uint32_t globalHandle = aCursor.U32At( offset + 0x08 );
+
+        if( globalHandle >= netByHandle.size()
+            || tombstone[globalHandle]
+            || netByHandle[globalHandle] == NO_NET )
+        {
+            throwDecodeError(
+                    source,
+                    wxS( "v9 BUS global-net handle is unresolved" ) );
+        }
+
+        // Every active Local18 BUS observed in V9 targets an Outer8 record
+        // with BUS bit 0 set.
+        if( ( aCursor.U16At(
+                    netBase + globalHandle * NET_RECORD_BYTES + 0x16 )
+              & 0x0001 ) == 0 )
+        {
+            throwDecodeError(
+                    source,
+                    wxS( "v9 BUS targets a non-BUS global-net record" ) );
+        }
+
+        MODEL_NET& busGlobalNet =
+                aModel.nets[netByHandle[globalHandle]];
+
+        MODEL_BUS bus;
+        bus.id =
+                BUS_ID(
+                        static_cast<uint32_t>(
+                                aSheetIndex * 0x100000 + record + 1 ) );
+        bus.source = source;
+        bus.sheet = { aModel.sheets[aSheetIndex].id, source };
+        bus.name = busGlobalNet.name;
+        bus.globalNetRecordIndex = globalHandle;
+
+        // Outer1 BUS strings are preserved metadata.  Do NOT promote them
+        // to declaredMembers here: their exact electrical meaning is not
+        // closed for V9.
+        for( const SOURCE_PROPERTY& property : busGlobalNet.properties )
+        {
+            if( property.name.text.StartsWith(
+                        wxS( "v9_bus_associated_string_" ) ) )
+            {
+                bus.properties.push_back( property );
+            }
+        }
+
+        SOURCE_PROVENANCE offpageHeadSource = source;
+        offpageHeadSource.absoluteOffset += 0x18;
+        offpageHeadSource.length = 2;
+
+        SOURCE_PROPERTY offpageHead =
+                sourceProperty(
+                        wxS( "v9_bus_offpage_head" ),
+                        wxString::Format(
+                                wxS( "%u" ),
+                                aCursor.U16At( offset + 0x18 ) ),
+                        offpageHeadSource );
+        offpageHead.disposition = PROPERTY_DISPOSITION::PRESERVED;
+        bus.properties.push_back( std::move( offpageHead ) );
+
+        SOURCE_PROVENANCE netNameHeadSource = source;
+        netNameHeadSource.absoluteOffset += 0x1A;
+        netNameHeadSource.length = 2;
+
+        SOURCE_PROPERTY netNameHead =
+                sourceProperty(
+                        wxS( "v9_bus_netname_head" ),
+                        wxString::Format(
+                                wxS( "%u" ),
+                                aCursor.U16At( offset + 0x1A ) ),
+                        netNameHeadSource );
+        netNameHead.disposition = PROPERTY_DISPOSITION::PRESERVED;
+        bus.properties.push_back( std::move( netNameHead ) );
+
+        const uint32_t vertexStart =
+                aCursor.U32At( offset + 0x04 );
+        const uint8_t vertexCount =
+                aCursor.U8At( offset + 0x27 );
+
+        bus.vertices.reserve( vertexCount );
+
+        for( size_t vertex = 0; vertex < vertexCount; ++vertex )
+        {
+            const size_t ordinal = vertexStart + vertex;
+            const size_t vertexOffset =
+                    vertexBase + ordinal * CONNECTION_VERTEX_BYTES;
+
+            SOURCE_PROVENANCE vertexSource =
+                    sourceAt(
+                            aSourceName,
+                            aModel.version,
+                            wxS( "bus vertex" ),
+                            22,
+                            ordinal,
+                            vertexOffset,
+                            CONNECTION_VERTEX_BYTES,
+                            static_cast<int>( aSheetIndex ) );
+
+            bus.vertices.push_back(
+                    {
+                        decodeCoordinate(
+                                aCursor.U16At( vertexOffset + 4 ) ),
+                        decodeCoordinate(
+                                aCursor.U16At( vertexOffset + 6 ) ),
+                        vertexSource
+                    } );
+        }
+
+        std::vector<size_t> entryRecords;
+        std::unordered_set<size_t> chain;
+
+        uint16_t handle =
+                aCursor.U16At( offset + 0x18 );
+
+        const uint16_t stop =
+                static_cast<uint16_t>(
+                        ~( uint16_t( 0x4000 | record ) ) );
+
+        while( handle != stop )
+        {
+            if( ( handle & 0xF000 ) != 0x2000 )
+                throwDecodeError(
+                        source,
+                        wxS( "v9 BUS entry chain has wrong typed handle" ) );
+
+            const size_t entryRecord =
+                    handle & 0x0FFF;
+
+            if( entryRecord >= pools[19].count )
+                throwDecodeError(
+                        source,
+                        wxS( "v9 BUS entry chain leaves controller 20" ) );
+
+            if( !chain.insert( entryRecord ).second )
+                throwDecodeError(
+                        source,
+                        wxS( "v9 BUS entry chain contains a cycle" ) );
+
+            if( busEntries[entryRecord] )
+                throwDecodeError(
+                        source,
+                        wxS( "v9 BUS entry belongs to multiple BUS chains" ) );
+
+            entryRecords.push_back( entryRecord );
+
+            const size_t entryOffset =
+                    offpageBase
+                    + entryRecord * OFFPAGE_RECORD_BYTES;
+
+            handle =
+                    aCursor.U16At( entryOffset + 0x04 );
+        }
+
+        std::ranges::reverse( entryRecords );
+
+        for( size_t entryRecord : entryRecords )
+        {
+            const size_t entryOffset =
+                    offpageBase
+                    + entryRecord * OFFPAGE_RECORD_BYTES;
+
+            SOURCE_PROVENANCE entrySource =
+                    sourceAt(
+                            aSourceName,
+                            aModel.version,
+                            wxS( "bus entry" ),
+                            20,
+                            entryRecord,
+                            entryOffset,
+                            OFFPAGE_RECORD_BYTES,
+                            static_cast<int>( aSheetIndex ) );
+
+            // Variant FF is an integrity property of a chain member; it is
+            // not used to classify Local20 records.
+            if( aCursor.U8At( entryOffset + 0x1E ) != 0xFF )
+                throwDecodeError(
+                        entrySource,
+                        wxS( "v9 BUS entry has invalid variant" ) );
+
+            const uint16_t connectionHandle =
+                    aCursor.U16At( entryOffset + 0x08 );
+
+            if( connectionHandle >= pools[20].count )
+                throwDecodeError(
+                        entrySource,
+                        wxS( "v9 BUS entry connection leaves controller 21" ) );
+
+            if( std::ranges::find(
+                        offBacklinks[entryRecord],
+                        connectionHandle )
+                == offBacklinks[entryRecord].end() )
+            {
+                throwDecodeError(
+                        entrySource,
+                        wxS( "v9 BUS entry connection does not point back" ) );
+            }
+
+            const uint32_t memberGlobal =
+                    ownerNet[connectionHandle];
+
+            if( memberGlobal == globalHandle
+                || memberGlobal >= netByHandle.size()
+                || tombstone[memberGlobal]
+                || netByHandle[memberGlobal] == NO_NET )
+            {
+                throwDecodeError(
+                        entrySource,
+                        wxS( "v9 BUS entry targets invalid conductor net" ) );
+            }
+
+            MODEL_NET& memberNet =
+                    aModel.nets[netByHandle[memberGlobal]];
+
+            MODEL_BUS_ENTRY entry;
+            entry.source = entrySource;
+            entry.position =
+                    {
+                        decodeCoordinate(
+                                aCursor.U16At( entryOffset + 0x16 ) ),
+                        decodeCoordinate(
+                                aCursor.U16At( entryOffset + 0x18 ) ),
+                        entrySource
+                    };
+            entry.memberNet =
+                    { memberNet.id, entrySource };
+            entry.connectionRecordIndex =
+                    static_cast<uint32_t>( connectionHandle );
+
+            // The entry anchor must lie on the authored BUS polyline.
+            bool onBus = false;
+
+            for( size_t vertex = 1;
+                 vertex < bus.vertices.size();
+                 ++vertex )
+            {
+                const SOURCE_POINT& a =
+                        bus.vertices[vertex - 1];
+                const SOURCE_POINT& b =
+                        bus.vertices[vertex];
+
+                const int64_t dx = b.x - a.x;
+                const int64_t dy = b.y - a.y;
+                const int64_t px = entry.position.x - a.x;
+                const int64_t py = entry.position.y - a.y;
+
+                if( px * dy != py * dx )
+                    continue;
+
+                if( entry.position.x < std::min( a.x, b.x )
+                    || entry.position.x > std::max( a.x, b.x )
+                    || entry.position.y < std::min( a.y, b.y )
+                    || entry.position.y > std::max( a.y, b.y ) )
+                {
+                    continue;
+                }
+
+                onBus = true;
+                break;
+            }
+
+            if( !onBus )
+                throwDecodeError(
+                        entrySource,
+                        wxS( "v9 BUS entry anchor is not on BUS geometry" ) );
+
+            busEntries[entryRecord] = true;
+            bus.entries.push_back( std::move( entry ) );
+            bus.memberNets.push_back(
+                    { memberNet.id, entrySource } );
+        }
+
+        aModel.buses.push_back( std::move( bus ) );
+    }
+
     // v9 OFFPAGE records use a decal+connection handle and the same
     // angle/mirror fields as the later versions.
     for( size_t record = 0; record < pools[19].count; ++record )
     {
+        if( busEntries[record] )
+            continue;
+
         const size_t offset = offpageBase + record * OFFPAGE_RECORD_BYTES;
         SOURCE_PROVENANCE source = sourceAt(
                 aSourceName, aModel.version, wxS( "off-page reference" ), 20, record,
@@ -14696,6 +15774,82 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
         // The owner may be an off-page (class 2) or a placed symbol (class 0).
         const uint16_t childOrdinal = aCursor.U16At( offset + 32 );
 
+        if( ( owner & 0xF000 ) == 0x4000 )
+        {
+            const size_t busRecord = owner & 0x0FFF;
+
+            auto bus = std::ranges::find_if(
+                    aModel.buses,
+                    [&]( const MODEL_BUS& aBus )
+                    {
+                        return aBus.source.sheet
+                                       == static_cast<int>( aSheetIndex )
+                               && aBus.source.recordIndex == busRecord;
+                    } );
+
+            if( bus == aModel.buses.end()
+                || !bus->globalNetRecordIndex
+                || *bus->globalNetRecordIndex != globalHandle )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v9 BUS NETNAME owner/global-net mismatch" ) );
+            }
+
+            if( bus->vertices.empty() )
+                throwDecodeError(
+                        source,
+                        wxS( "v9 BUS NETNAME owner has no geometry" ) );
+
+            MODEL_LABEL label;
+            label.source = source;
+            label.sheet =
+                    { aModel.sheets[aSheetIndex].id, source };
+            label.kind = MODEL_LABEL_KIND::BUS;
+            label.text = bus->name;
+            label.position = bus->vertices.front();
+            label.netNameBusRecordIndex =
+                    static_cast<uint32_t>( busRecord );
+
+            label.textOffset =
+                    {
+                        decodeLocalCoordinate(
+                                aCursor.U16At( offset + 12 ) ),
+                        decodeLocalCoordinate(
+                                aCursor.U16At( offset + 14 ) ),
+                        source
+                    };
+
+            label.angle =
+                    NormalizeAngle(
+                            aCursor.U16At( offset + 16 ) );
+            label.textAngle = label.angle;
+            label.hasNetNamePresentation = true;
+            label.presentation.source = source;
+            label.presentation.visible = true;
+            label.presentation.height = 200;
+            label.presentation.width = 20;
+
+            const uint16_t justification =
+                    aCursor.U16At( offset + 18 );
+
+            label.presentation.horizontalJustification =
+                    horizontalJustification( justification );
+            label.presentation.verticalJustification =
+                    verticalJustification( justification );
+
+            label.properties.push_back(
+                    sourceProperty(
+                            wxS( "v9_bus_netname_owner" ),
+                            wxString::Format(
+                                    wxS( "%u" ), owner ),
+                            source ) );
+
+            aModel.labels.push_back( std::move( label ) );
+            ++counts.netNames;
+            continue;
+        }
+
         if( globalHandle >= netByHandle.size() || tombstone[globalHandle]
             || netByHandle[globalHandle] == NO_NET )
             throwDecodeError( source, wxS( "v9 NETNAMES targets invalid/unresolved net" ) );
@@ -14752,10 +15906,8 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
             text.angle = NormalizeAngle( aCursor.U16At( offset + 16 ) );
             text.presentation.source = source;
             text.presentation.visible = true;
-            // v9 NETNAMES records do not contain text metrics. Keep the
-            // legacy document default until its global storage is decoded.
-            text.presentation.height = 200;
-            text.presentation.width = 20;
+            text.presentation.height = netNameHeight;
+            text.presentation.width = netNameWidth;
             const uint16_t justification = aCursor.U16At( offset + 18 );
             text.presentation.horizontalJustification = horizontalJustification( justification );
             text.presentation.verticalJustification = verticalJustification( justification );
@@ -14781,6 +15933,136 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
         if( ownerNet[connectionHandle] != globalHandle )
             throwDecodeError( source, wxS( "v9 NETNAMES does not belong to off-page connection net" ) );
 
+\
+        if( busEntries[offpageRecord] )
+        {
+            const MODEL_BUS_ENTRY* busEntry = nullptr;
+
+            for( const MODEL_BUS& bus : aModel.buses )
+            {
+                if( bus.source.sheet
+                    != static_cast<int>( aSheetIndex ) )
+                {
+                    continue;
+                }
+
+                auto candidate =
+                        std::ranges::find_if(
+                                bus.entries,
+                                [&]( const MODEL_BUS_ENTRY& entry )
+                                {
+                                    return entry.source.recordIndex
+                                                   == offpageRecord;
+                                } );
+
+                if( candidate == bus.entries.end() )
+                    continue;
+
+                if( busEntry )
+                    throwDecodeError(
+                            source,
+                            wxS( "v9 BUS-entry NETNAME owner is ambiguous" ) );
+
+                busEntry = &*candidate;
+            }
+
+            if( !busEntry
+                || busEntry->memberNet.id
+                           != aModel.nets[
+                                      netByHandle[globalHandle] ].id
+                || !busEntry->connectionRecordIndex )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v9 BUS-entry NETNAME targets wrong conductor" ) );
+            }
+
+            MODEL_NET& memberNet =
+                    aModel.nets[netByHandle[globalHandle]];
+
+            auto connection =
+                    std::ranges::find_if(
+                            memberNet.connections,
+                            [&]( const MODEL_CONNECTION& candidate )
+                            {
+                                return candidate.source.recordIndex
+                                       == *busEntry->connectionRecordIndex;
+                            } );
+
+            if( connection == memberNet.connections.end()
+                || connection->vertices.size() < 2 )
+            {
+                throwDecodeError(
+                        source,
+                        wxS( "v9 BUS-entry NETNAME connection is unresolved" ) );
+            }
+
+            const bool atFirst =
+                    connection->vertices.front().x
+                                   == busEntry->position.x
+                    && connection->vertices.front().y
+                                   == busEntry->position.y;
+
+            const bool atLast =
+                    connection->vertices.back().x
+                                   == busEntry->position.x
+                    && connection->vertices.back().y
+                                   == busEntry->position.y;
+
+            if( atFirst == atLast )
+                throwDecodeError(
+                        source,
+                        wxS( "v9 BUS-entry NETNAME direction is ambiguous" ) );
+
+            const SOURCE_POINT& wireAnchor =
+                    atFirst
+                            ? connection->vertices[1]
+                            : connection->vertices[
+                                      connection->vertices.size() - 2 ];
+
+            MODEL_LABEL label;
+            label.source = source;
+            label.sheet =
+                    { aModel.sheets[aSheetIndex].id, source };
+            label.kind = MODEL_LABEL_KIND::GLOBAL;
+            label.text = memberNet.name;
+            label.position = wireAnchor;
+            label.netNameBusEntryRecordIndex =
+                    static_cast<uint32_t>( offpageRecord );
+            label.netNameMemberNetId =
+                    memberNet.id;
+            label.textOffset =
+                    {
+                        decodeLocalCoordinate(
+                                aCursor.U16At( offset + 12 ) ),
+                        decodeLocalCoordinate(
+                                aCursor.U16At( offset + 14 ) ),
+                        source
+                    };
+            label.angle =
+                    NormalizeAngle(
+                            aCursor.U16At( offset + 16 ) );
+            label.textAngle = label.angle;
+            label.hasNetNamePresentation = true;
+            label.presentation.source = source;
+            label.presentation.visible = true;
+            label.presentation.height = 200;
+            label.presentation.width = 20;
+
+            const uint16_t justification =
+                    aCursor.U16At( offset + 18 );
+
+            label.presentation.horizontalJustification =
+                    horizontalJustification( justification );
+            label.presentation.verticalJustification =
+                    verticalJustification( justification );
+
+            seenName[offpageRecord] = true;
+            aModel.labels.push_back( std::move( label ) );
+            ++counts.netNames;
+            continue;
+        }
+
         auto label = std::ranges::find_if( aModel.labels,
                 [&]( const MODEL_LABEL& aLabel )
                 {
@@ -14800,10 +16082,8 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
         label->angle = NormalizeAngle( aCursor.U16At( offset + 16 ) );
         label->presentation.source = source;
         label->presentation.visible = true;
-        // v9 NETNAMES records do not contain text metrics. Keep the
-        // legacy document default until its global storage is decoded.
-        label->presentation.height = 200;
-        label->presentation.width = 20;
+        label->presentation.height = netNameHeight;
+        label->presentation.width = netNameWidth;
         const uint16_t justification = aCursor.U16At( offset + 18 );
         label->presentation.horizontalJustification = horizontalJustification( justification );
         label->presentation.verticalJustification = verticalJustification( justification );
@@ -14954,7 +16234,8 @@ static LEGACY_V9_FINAL_COUNTS decodeLegacyV9FinalDetails(
             field.presentation.source = source;
             field.presentation.horizontalJustification = horizontalJustification( justification );
             field.presentation.verticalJustification = verticalJustification( justification );
-            field.presentation.height = int64_t( aCursor.U16At( usedOffset + 70 + standard * 2 ) );
+            field.presentation.height =
+                    decodeHalfMils( aCursor.U16At( usedOffset + 70 + standard * 2 ) );
             field.presentation.width = int64_t( aCursor.U8At( usedOffset + 78 + standard ) ) * 2;
             field.presentation.font = decodedDefinitionFont( -1, source );
             field.presentation.visible = true;
@@ -14966,8 +16247,10 @@ static LEGACY_V9_FINAL_COUNTS decodeLegacyV9FinalDetails(
         for( MODEL_PIN_DEFINITION& pin : definition->pins )
         {
             const size_t terminalOffset = pin.source.absoluteOffset;
-            pin.numberPresentation.height = int64_t( aCursor.U16At( usedOffset + 74 ) );
-            pin.namePresentation.height = int64_t( aCursor.U16At( usedOffset + 76 ) );
+            pin.numberPresentation.height =
+                    decodeHalfMils( aCursor.U16At( usedOffset + 74 ) );
+            pin.namePresentation.height =
+                    decodeHalfMils( aCursor.U16At( usedOffset + 76 ) );
             pin.numberPresentation.width = int64_t( aCursor.U8At( usedOffset + 80 ) ) * 2;
             pin.namePresentation.width = int64_t( aCursor.U8At( usedOffset + 81 ) ) * 2;
             // In legacy v9 the terminal presentation bit 0x2000 is the
@@ -15094,10 +16377,12 @@ static LEGACY_V9_FINAL_COUNTS decodeLegacyV9FinalDetails(
                                     decodeLocalCoordinate( aCursor.U16At( offset + 10 ) ), source } );
         graphic.angle = NormalizeAngle( aCursor.U16At( offset + 12 ) );
         graphic.presentation.source = source;
-        // Legacy v9 stores text height directly in half-mils, while
-        // line width remains stored in whole mils.
-        graphic.presentation.height = int64_t( aCursor.U16At( offset + 18 ) );
-        graphic.presentation.width = int64_t( aCursor.U16At( offset + 26 ) ) * 2;
+        // V9 owned-text dimensions are stored in mils.
+        // Convert to the model's half-mil units.
+        graphic.presentation.height =
+                decodeHalfMils( aCursor.U16At( offset + 18 ) );
+        graphic.presentation.width =
+                decodeHalfMils( aCursor.U16At( offset + 26 ) );
         graphic.presentation.font = decodedDefinitionFont( -1, source );
         const uint16_t justification = rotatedFieldJustification(
                 aCursor.U16At( offset + 14 ), graphic.angle );
@@ -15162,7 +16447,8 @@ static LEGACY_V9_FINAL_COUNTS decodeLegacyV9FinalDetails(
 
         for( size_t textRecord : records )
         {
-            MODEL_GRAPHIC graphic = makeTextGraphic( textRecord, wxS( "page text" ) );
+            MODEL_GRAPHIC graphic =
+                    makeTextGraphic( textRecord, wxS( "page text" ) );
             graphic.points[0].x += originX;
             graphic.points[0].y += originY;
             graphic.properties.push_back( sourceProperty(
@@ -15718,10 +17004,10 @@ static PADS_SCH_MODEL decodeLegacyV9GraphicsAndTexts( const std::vector<uint8_t>
                               decodeCoordinate( cursor.U16At( offset + 10 ) ), source };
             text.angle = NormalizeAngle( cursor.U16At( offset + 12 ) );
             text.presentation.source = source;
-            // Legacy v9 stores text height directly in half-mils, while
-            // line width remains stored in whole mils.
-            text.presentation.height = int64_t( cursor.U16At( offset + 18 ) );
-            text.presentation.width = int64_t( cursor.U16At( offset + 26 ) ) * 2;
+            // V9 page-text dimensions match the ASCII values in mils.
+            // Convert both dimensions to the model's half-mil units.
+            text.presentation.height = decodeHalfMils( cursor.U16At( offset + 18 ) );
+            text.presentation.width = decodeHalfMils( cursor.U16At( offset + 26 ) );
             const uint16_t justification =
                     rotatedFieldJustification( cursor.U16At( offset + 14 ), text.angle );
             text.presentation.horizontalJustification = freeTextHorizontalJustification( justification );
