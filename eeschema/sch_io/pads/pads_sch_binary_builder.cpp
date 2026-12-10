@@ -24,6 +24,7 @@
 #include <advanced_config.h>
 #include <font/font.h>
 #include <font/outline_font.h>
+#include <font/stroke_font.h>
 #include <page_info.h>
 #include <pin_type.h>
 #include <sch_bus_entry.h>
@@ -45,17 +46,20 @@
 #include <schematic_settings.h>
 #include <io/pads/pads_attribute_mapper.h>
 #include <io/pads/pads_common.h>
+#include <io/pads/pads_stroke_font.h>
 #include <sch_io/ole_image.h>
 #include <sch_io/pads/pads_sch_symbol_builder.h>
 #include <stroke_params.h>
 #include <title_block.h>
 
 #include <ki_exception.h>
+#include <paths.h>
 #include <wildcards_and_files_ext.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <limits>
 #include <locale>
@@ -66,6 +70,8 @@
 #include <tuple>
 #include <utility>
 #include <wx/buffer.h>
+#include <wx/file.h>
+#include <wx/filename.h>
 #include <wx/image.h>
 #include <wx/log.h>
 
@@ -73,6 +79,141 @@ namespace PADS_SCH_BINARY
 {
 namespace
 {
+
+    thread_local KIFONT::FONT* g_padsV9StrokeFont = nullptr;
+
+
+    bool isValidatedPadsStrokeText( const wxString& aText )
+    {
+        for( wxUniChar c : aText )
+        {
+            if( c == '\n' || c == '\r' || c == '\t' )
+                continue;
+
+            if( c < 0x20 || c > 0xFF )
+                return false;
+        }
+
+        return true;
+    }
+
+
+    KIFONT::FONT* preparePadsV9StrokeFont(
+            const PADS_SCH_MODEL& aModel,
+            std::vector<PARSER_DIAGNOSTIC>& aDiagnostics )
+    {
+        if( aModel.version != 0x0009 )
+            return nullptr;
+
+        wxFileName fontPath;
+
+        fontPath.AssignDir( PATHS::GetStockDataPath() );
+        fontPath.AppendDir( wxS( "resources" ) );
+        fontPath.AppendDir( wxS( "pads" ) );
+        fontPath.SetFullName( wxS( "padsfont.fnt" ) );
+
+        if( !fontPath.FileExists() )
+        {
+            return nullptr;
+        }
+
+        wxFile file( fontPath.GetFullPath() );
+
+        if( !file.IsOpened() )
+            return nullptr;
+
+        const wxFileOffset length = file.Length();
+
+        if( length <= 0 || length > 4 * 1024 * 1024 )
+        {
+            aDiagnostics.emplace_back(
+                    RPT_SEVERITY_WARNING,
+                    aModel.source,
+                    wxS( "padsfont.fnt has an invalid size; using KiCad Newstroke" ) );
+
+            return nullptr;
+        }
+
+        std::vector<unsigned char> source(
+                static_cast<size_t>( length ) );
+
+        const auto bytesRead =
+                file.Read( source.data(), source.size() );
+
+        if( bytesRead
+            != static_cast<decltype( bytesRead )>(
+                    source.size() ) )
+        {
+            aDiagnostics.emplace_back(
+                    RPT_SEVERITY_WARNING,
+                    aModel.source,
+                    wxS( "padsfont.fnt could not be read completely; using KiCad Newstroke" ) );
+
+            return nullptr;
+        }
+
+        std::vector<char> converted;
+
+        if( !PADS_COMMON::ConvertPadsLogicStrokeFont(
+                    source,
+                    converted ) )
+        {
+            aDiagnostics.emplace_back(
+                    RPT_SEVERITY_WARNING,
+                    aModel.source,
+                    wxS( "padsfont.fnt was found but is not a recognized "
+                         "PADS Logic stroke font; using KiCad Newstroke" ) );
+
+            return nullptr;
+        }
+
+        KIFONT::STROKE_FONT* font =
+                KIFONT::STROKE_FONT::LoadAlternateFontFromMemory(
+                        converted,
+                        fontPath.GetFullPath() );
+
+        if( !font )
+        {
+            aDiagnostics.emplace_back(
+                    RPT_SEVERITY_WARNING,
+                    aModel.source,
+                    wxS( "padsfont.fnt conversion succeeded but the runtime "
+                         "stroke font could not be loaded; using KiCad Newstroke" ) );
+
+            return nullptr;
+        }
+
+        aDiagnostics.emplace_back(
+                RPT_SEVERITY_INFO,
+                aModel.source,
+                wxS( "Using external padsfont.fnt for PADS Logic V9 stroke text" ) );
+
+        wxLogMessage(
+                wxS( "PADS V9: using external padsfont.fnt: %s" ),
+                fontPath.GetFullPath() );
+
+        return font;
+    }
+
+
+    class PADS_V9_FONT_SCOPE
+    {
+    public:
+        explicit PADS_V9_FONT_SCOPE( KIFONT::FONT* aFont ) :
+                m_previous( g_padsV9StrokeFont )
+        {
+            g_padsV9StrokeFont = aFont;
+        }
+
+        ~PADS_V9_FONT_SCOPE()
+        {
+            g_padsV9StrokeFont = m_previous;
+        }
+
+    private:
+        KIFONT::FONT* m_previous;
+    };
+
 
     int toIU( int64_t aHalfMils )
     {
@@ -340,8 +481,30 @@ namespace
             EDA_TEXT* aText, const MODEL_TEXT_PRESENTATION& aPresentation, bool aVisible,
             std::vector<PARSER_DIAGNOSTIC>& aDiagnostics )
     {
+        const bool usePadsStrokeFont =
+                !hasSystemFace( aPresentation )
+                && g_padsV9StrokeFont
+                && isValidatedPadsStrokeText( aText->GetText() );
+
         if( aPresentation.height > 0 )
-            aText->SetTextSize( PADS_SCH_BINARY_BUILDER::TextSize( aPresentation ) );
+        {
+            VECTOR2I textSize =
+                    PADS_SCH_BINARY_BUILDER::TextSize( aPresentation );
+
+            // The 0.72 horizontal calibration belongs to the Newstroke
+            // fallback.  The native PADS font already carries its own
+            // horizontal glyph metrics and advance widths.
+            if( usePadsStrokeFont )
+            {
+                const int nativeSize =
+                        toIU( aPresentation.height );
+
+                textSize.x = nativeSize;
+                textSize.y = nativeSize;
+            }
+
+            aText->SetTextSize( textSize );
+        }
 
         aText->SetHorizJustify( horizontalJustification( aPresentation.horizontalJustification ) );
         aText->SetVertJustify( verticalJustification( aPresentation.verticalJustification ) );
@@ -353,8 +516,17 @@ namespace
             aText->SetTextThickness( toIU( aPresentation.width ) );
 
         if( hasSystemFace( aPresentation ) )
+        {
             aText->SetFont(
-                    KIFONT::FONT::GetFont( aPresentation.font.text, aPresentation.bold, aPresentation.italic ) );
+                    KIFONT::FONT::GetFont(
+                            aPresentation.font.text,
+                            aPresentation.bold,
+                            aPresentation.italic ) );
+        }
+        else if( usePadsStrokeFont )
+        {
+            aText->SetFont( g_padsV9StrokeFont );
+        }
 
         // PADS gives the rendered stroke; run it back through the bold factor once the face is
         // resolved, since only a stroke font applies that factor
@@ -393,7 +565,11 @@ namespace
         if( !bodyOnLeft && !( minX >= 0 && maxX > 0 ) )
             return;
 
-        const int quarterTurns = ( NormalizeAngle( aSource.angle + ( bodyOnLeft ? 1800 : 0 ) ) + 450 ) / 900 % 4;
+        const int quarterTurns =
+                ( NormalizeAngle(
+                        aSource.angle
+                        + ( bodyOnLeft ? 1800 : 0 ) )
+                  + 450 ) / 900 % 4;
 
         static constexpr std::array<SPIN_STYLE::SPIN, 4> spins = { SPIN_STYLE::RIGHT, SPIN_STYLE::UP,
                                                                     SPIN_STYLE::LEFT, SPIN_STYLE::BOTTOM };
@@ -3647,6 +3823,63 @@ namespace
                             offpageLabel,
                             label );
                 }
+
+                // PADS Logic OFFPAGE CAEDECALs include a graphical terminal
+                // 100 half-mil units long (50 mil).  Preserve the original
+                // electrical point, extend the net by that amount, and move
+                // only the KiCad global-label body by the same amount.
+                if( label.source.version == 0x0009
+                    || label.source.version == 0x000D )
+                {
+                    constexpr int64_t PADS_OFFPAGE_STUB_HALF_MILS = 100;
+                    const int stub = toIU( PADS_OFFPAGE_STUB_HALF_MILS );
+
+                    const VECTOR2I electricalPoint =
+                            offpageLabel->GetPosition();
+
+                    const BOX2I body =
+                            offpageLabel->GetBodyBoundingBox( nullptr );
+
+                    VECTOR2I delta;
+
+                    const bool horizontal =
+                            offpageLabel->GetSpinStyle() == SPIN_STYLE::LEFT
+                            || offpageLabel->GetSpinStyle() == SPIN_STYLE::RIGHT;
+
+                    if( horizontal )
+                    {
+                        delta = body.GetCenter().x < electricalPoint.x
+                                ? VECTOR2I( -stub, 0 )
+                                : VECTOR2I(  stub, 0 );
+                    }
+                    else
+                    {
+                        delta = body.GetCenter().y < electricalPoint.y
+                                ? VECTOR2I( 0, -stub )
+                                : VECTOR2I( 0,  stub );
+                    }
+
+                    offpageLabel->SetPosition(
+                            electricalPoint + delta );
+
+                    auto stubWire =
+                            std::make_unique<SCH_LINE>(
+                                    electricalPoint,
+                                    LAYER_WIRE );
+
+                    stubWire->SetEndPoint(
+                            electricalPoint + delta );
+
+                    stubWire->SetStroke(
+                            STROKE_PARAMS(
+                                    0,
+                                    LINE_STYLE::SOLID ) );
+
+                    aScreen->Append( stubWire.get() );
+                    stubWire.release();
+
+                    ++aStaged.result.counts.wires;
+                }
             }
 
             aScreen->Append( item.get() );
@@ -3661,6 +3894,21 @@ namespace
             std::unique_ptr<SCH_TEXT> text =
                     makePageText( sourceText.text, sourceText.position, sourceText.angle, sourceText.presentation,
                                   pageHeight, aStaged.result.diagnostics );
+
+            // Visual calibration against PADS Logic V9.  Apply this only to
+            // free text that is actually rendered with the native PADS stroke
+            // font.  Newstroke fallback and all other text classes retain
+            // their existing dimensions.
+            if( g_padsV9StrokeFont
+                && text->GetFont() == g_padsV9StrokeFont )
+            {
+                const VECTOR2I size = text->GetTextSize();
+
+                text->SetTextSize(
+                        VECTOR2I(
+                                KiROUND( size.x * 1.125 ),
+                                KiROUND( size.y * 0.920 ) ) );
+            }
 
             aScreen->Append( text.get() );
             text.release();
@@ -4115,6 +4363,15 @@ BUILD_RESULT PADS_SCH_BINARY_BUILDER::Build( const PADS_SCH_MODEL& aModel, SCHEM
 
     MODEL_INDEX      modelIndex( aModel );
     STAGED_SCHEMATIC staged;
+
+    KIFONT::FONT* padsV9StrokeFont =
+            preparePadsV9StrokeFont(
+                    aModel,
+                    staged.result.diagnostics );
+
+    PADS_V9_FONT_SCOPE padsV9FontScope(
+            padsV9StrokeFont );
+
     staged.result.counts.sheets = aModel.sheets.size();
     staged.connectionGraph = std::make_unique<CONNECTION_GRAPH>( aSchematic );
 

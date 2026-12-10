@@ -158,3 +158,6 @@ qa/data/**/*.spice
 /resources/msw/RC*
 romansim.fnt
 padsfont.fnt
+
+# Local proprietary PADS font resources
+resources/pads/*

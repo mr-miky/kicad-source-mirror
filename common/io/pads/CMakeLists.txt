@@ -23,6 +23,7 @@ set( PADS_COMMON_SRCS
     pads_attribute_mapper.cpp
     pads_binary_utils.cpp
     pads_common.cpp
+    pads_stroke_font.cpp
     pads_unit_converter.cpp
 )
 

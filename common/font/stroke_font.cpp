@@ -147,6 +147,40 @@ STROKE_FONT* STROKE_FONT::LoadAlternateFont( const std::vector<wxString>* aEmbed
 }
 
 
+STROKE_FONT* STROKE_FONT::LoadAlternateFontFromMemory(
+        const std::vector<char>& aData,
+        const wxString& aCacheKey )
+{
+    const wxString cacheKey =
+            wxS( "memory:" ) + aCacheKey;
+
+    std::lock_guard<std::mutex> lock(
+            g_alternateFontLoadMutex );
+
+    auto it = g_alternateFontCache.find( cacheKey );
+
+    if( it != g_alternateFontCache.end() )
+        return it->second;
+
+    std::vector<unsigned char> data(
+            aData.begin(),
+            aData.end() );
+
+    STROKE_FONT* font = new STROKE_FONT();
+
+    if( font->loadAlternateStrokeFontData( data, cacheKey ) )
+    {
+        g_alternateFontCache[cacheKey] = font;
+        return font;
+    }
+
+    delete font;
+    g_alternateFontCache[cacheKey] = nullptr;
+
+    return nullptr;
+}
+
+
 void buildGlyphBoundingBox( std::shared_ptr<STROKE_GLYPH>& aGlyph, double aGlyphWidth )
 {
     VECTOR2D min( 0, 0 );
@@ -172,17 +206,32 @@ bool STROKE_FONT::loadEmbeddedStrokeFont( const wxString& aFileName )
     if( !file.IsOpened() )
         return false;
 
-    wxFileOffset length = file.Length();
+    const wxFileOffset length = file.Length();
 
     if( length < 18 || length > 4 * 1024 * 1024 )
         return false;
 
-    std::vector<unsigned char> data( static_cast<size_t>( length ) );
+    std::vector<unsigned char> data(
+            static_cast<size_t>( length ) );
 
     if( file.Read( data.data(), data.size() ) != data.size() )
         return false;
 
+    return loadAlternateStrokeFontData( data, aFileName );
+}
+
+
+bool STROKE_FONT::loadAlternateStrokeFontData(
+        const std::vector<unsigned char>& data,
+        const wxString& aSourceName )
+{
     static constexpr char MAGIC[] = "KICADSF1";
+
+    if( data.size() < 18 || data.size() > 4 * 1024 * 1024 )
+        return false;
+
+    if( data.size() < 18 || data.size() > 4 * 1024 * 1024 )
+        return false;
 
     if( std::memcmp( data.data(), MAGIC, 8 ) != 0 )
         return false;
@@ -259,7 +308,7 @@ bool STROKE_FONT::loadEmbeddedStrokeFont( const wxString& aFileName )
     m_glyphs = &m_ownedGlyphs;
     m_glyphBoundingBoxes = &m_ownedGlyphBoundingBoxes;
     m_fontName = KICAD_FONT_NAME;
-    m_fontFileName = aFileName;
+    m_fontFileName = aSourceName;
     m_interChar = 0.0;
     return true;
 }

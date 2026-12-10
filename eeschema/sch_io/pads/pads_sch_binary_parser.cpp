@@ -15648,6 +15648,7 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
                 decodeCoordinate( aCursor.U16At( offset + 22 ) ),
                 decodeCoordinate( aCursor.U16At( offset + 24 ) ), source };
         label.decalName = decodeFixedString( aBytes, decalOffset, 40, decalSource, aModel.diagnostics );
+        label.definition = { definitionId, decalSource };
         label.symbolVariant = variant;
         label.offpageBodyHeight = binaryOffPageBodyHeight( *definition );
         for( const MODEL_FIELD& field : definition->fields )
@@ -15674,6 +15675,11 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
 
         // OFFPAGE transforms its symbol. NETNAMES independently rotates its text.
         label.symbolAngle = authoredAngle;
+
+        // applyOffpageDirection() uses the OFFPAGE body angle to orient
+        // the KiCad global-label shape.  Keep it separate from NETNAMES
+        // text rotation, exactly as for the later binary formats.
+        label.angle = authoredAngle;
         SOURCE_PROVENANCE mirrorSource = source;
         mirrorSource.absoluteOffset += 28;
         mirrorSource.length = 2;
@@ -16079,7 +16085,7 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
                 decodeLocalCoordinate( aCursor.U16At( offset + 12 ) ),
                 decodeLocalCoordinate( aCursor.U16At( offset + 14 ) ), source };
         label->hasNetNamePresentation = true;
-        label->angle = NormalizeAngle( aCursor.U16At( offset + 16 ) );
+        label->textAngle = NormalizeAngle( aCursor.U16At( offset + 16 ) );
         label->presentation.source = source;
         label->presentation.visible = true;
         label->presentation.height = netNameHeight;

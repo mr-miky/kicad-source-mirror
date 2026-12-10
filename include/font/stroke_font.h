@@ -69,6 +69,15 @@ public:
     static STROKE_FONT* LoadAlternateFont( const std::vector<wxString>* aEmbeddedFiles );
 
     /**
+     * Load an alternate stroke font directly from KICADSF1 data held in memory.
+     *
+     * The cache key identifies the external source and is not serialized.
+     */
+    static STROKE_FONT* LoadAlternateFontFromMemory(
+            const std::vector<char>& aData,
+            const wxString& aCacheKey );
+
+    /**
      * Compute the distance (interline) between 2 lines of text (for multiline texts).
      *
      * This is the distance between baselines, not the space between line bounding boxes.
@@ -108,6 +117,9 @@ private:
     void loadNewStrokeFont( const char* const aNewStrokeFont[], int aNewStrokeFontSize );
 
     bool loadEmbeddedStrokeFont( const wxString& aFileName );
+    bool loadAlternateStrokeFontData(
+            const std::vector<unsigned char>& aData,
+            const wxString& aSourceName );
 
 private:
     static constexpr double m_superSubSize = 0.8;
