@@ -8044,8 +8044,21 @@ namespace
                                 sourceAt( aSourceName, aModel.version, wxS( "page arc" ), 6, arcRecord, arcOffset,
                                           SYMBOL_ARC_BYTES, static_cast<int>( aSheetIndex ) );
                         graphic.kind = MODEL_GRAPHIC_KIND::ARC;
-                        graphic.arcSweepAngle = aCursor.U16At( arcOffset );
-                        graphic.arcClockwise = static_cast<int16_t>( aCursor.U16At( arcOffset + 2 ) ) < 0;
+                        if( aModel.version == 0x000D )
+                        {
+                            graphic.arcStartAngle = aCursor.U16At( arcOffset );
+                            const int sweep = static_cast<int16_t>(
+                                    aCursor.U16At( arcOffset + 2 ) );
+
+                            graphic.arcSweepAngle = std::abs( sweep );
+                            graphic.arcClockwise = sweep < 0;
+                        }
+                        else
+                        {
+                            graphic.arcSweepAngle = aCursor.U16At( arcOffset );
+                            graphic.arcClockwise = static_cast<int16_t>(
+                                    aCursor.U16At( arcOffset + 2 ) ) < 0;
+                        }
                         graphic.arcBoundsStart = { decodeLocalCoordinate( aCursor.U16At( arcOffset + 6 ) ),
                                                    decodeLocalCoordinate( aCursor.U16At( arcOffset + 8 ) ), arcSource };
                         graphic.arcBoundsEnd = { decodeLocalCoordinate( aCursor.U16At( arcOffset + 10 ) ),
@@ -8190,8 +8203,21 @@ namespace
                     SOURCE_PROVENANCE arcSource =
                             sourceAt( aSourceName, aModel.version, wxS( "symbol arc" ), 6, arcRecord, arcOffset,
                                       SYMBOL_ARC_BYTES, static_cast<int>( aSheetIndex ) );
-                    graphic.arcSweepAngle = aCursor.U16At( arcOffset );
-                    graphic.arcClockwise = static_cast<int16_t>( aCursor.U16At( arcOffset + 2 ) ) < 0;
+                    if( aModel.version == 0x000D )
+                    {
+                        graphic.arcStartAngle = aCursor.U16At( arcOffset );
+                        const int sweep = static_cast<int16_t>(
+                                aCursor.U16At( arcOffset + 2 ) );
+
+                        graphic.arcSweepAngle = std::abs( sweep );
+                        graphic.arcClockwise = sweep < 0;
+                    }
+                    else
+                    {
+                        graphic.arcSweepAngle = aCursor.U16At( arcOffset );
+                        graphic.arcClockwise = static_cast<int16_t>(
+                                aCursor.U16At( arcOffset + 2 ) ) < 0;
+                    }
                     graphic.arcBoundsStart = { decodeLocalCoordinate( aCursor.U16At( arcOffset + 6 ) ),
                                                decodeLocalCoordinate( aCursor.U16At( arcOffset + 8 ) ), arcSource };
                     graphic.arcBoundsEnd = { decodeLocalCoordinate( aCursor.U16At( arcOffset + 10 ) ),
@@ -9103,78 +9129,328 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
 
     void decodeDefinitionFields( const std::vector<uint8_t>& aBytes, const PADS_IO::BINARY_CURSOR& aCursor,
                                  const DEFINITION_LAYOUT& aLayout, size_t aSheetIndex, const wxString& aSourceName,
+                                 const std::vector<USED_DECAL*>& aSemanticDecals,
                                  const std::vector<USED_DECAL*>& aFieldDecals, PADS_SCH_MODEL& aModel )
     {
+        auto decodeDefaultFieldsAndEmbedded =
+                [&]( USED_DECAL& aDecal )
+                {
+                    const size_t definitionOffset =
+                            aLayout.symbolBase
+                            + aDecal.definitionRecord * SYMBOL_RECORD_BYTES;
+
+                    const uint16_t embeddedCount =
+                            aCursor.U16At( definitionOffset + 0x40 );
+
+                    if( aDecal.definition->fields.empty() )
+                    {
+                        for( size_t standard = 0; standard < 2; ++standard )
+                        {
+                            const size_t usedOffset =
+                                    aLayout.usedDecalBase
+                                    + aDecal.record * USED_DECAL_BYTES;
+
+                            SOURCE_PROVENANCE fieldSource =
+                                    sourceAt(
+                                            aSourceName,
+                                            aModel.version,
+                                            wxS( "standard definition field" ),
+                                            7,
+                                            aDecal.record,
+                                            usedOffset + 60 + standard * 8,
+                                            8,
+                                            static_cast<int>( aSheetIndex ) );
+
+                            MODEL_FIELD field;
+                            field.source = fieldSource;
+
+                            field.name = {
+                                {},
+                                standard == 0
+                                        ? wxS( "REF-DES" )
+                                        : wxS( "PART-TYPE" ),
+                                STRING_ENCODING_STATUS::CODE_PAGE,
+                                fieldSource
+                            };
+
+                            field.position = {
+                                decodeLocalCoordinate(
+                                        aCursor.U16At(
+                                                usedOffset
+                                                + 60
+                                                + standard * 8 ) ),
+                                decodeLocalCoordinate(
+                                        aCursor.U16At(
+                                                usedOffset
+                                                + 62
+                                                + standard * 8 ) ),
+                                fieldSource
+                            };
+
+                            field.angle =
+                                    NormalizeAngle(
+                                            aCursor.U16At(
+                                                    usedOffset
+                                                    + 64
+                                                    + standard * 8 ) );
+
+                            field.presentation.source = fieldSource;
+
+                            field.presentation.height =
+                                    decodeHalfMils(
+                                            aCursor.U16At(
+                                                    usedOffset
+                                                    + 88
+                                                    + standard * 2 ) );
+
+                            field.presentation.width =
+                                    decodeHalfMils(
+                                            aCursor.U8At(
+                                                    usedOffset
+                                                    + 96
+                                                    + standard ) );
+
+                            SOURCE_PROVENANCE fontSource =
+                                    fieldSource;
+
+                            fontSource.absoluteOffset =
+                                    usedOffset
+                                    + 100
+                                    + standard * 2;
+
+                            fontSource.length = 2;
+
+                            const int16_t fontHandle =
+                                    static_cast<int16_t>(
+                                            aCursor.U16At(
+                                                    fontSource.absoluteOffset ) );
+
+                            field.presentation.font =
+                                    decodedDefinitionFont(
+                                            fontHandle,
+                                            fontSource );
+
+                            field.presentation.properties.push_back(
+                                    sourceProperty(
+                                            wxS( "font_handle" ),
+                                            wxString::Format(
+                                                    wxS( "%d" ),
+                                                    fontHandle ),
+                                            fontSource ) );
+
+                            const uint16_t justification =
+                                    rotatedFieldJustification(
+                                            aCursor.U16At(
+                                                    usedOffset
+                                                    + 66
+                                                    + standard * 8 ),
+                                            field.angle );
+
+                            field.presentation.horizontalJustification =
+                                    horizontalJustification(
+                                            justification );
+
+                            field.presentation.verticalJustification =
+                                    verticalJustification(
+                                            justification );
+
+                            aDecal.definition->fields.push_back(
+                                    std::move( field ) );
+                        }
+                    }
+
+                    // Embedded symbol text has independent ownership.  It must
+                    // be decoded even when Local7 +0x34 contains no valid FIELD
+                    // chain head.
+                    if( embeddedCount != 0 )
+                    {
+                        const uint16_t lastEmbeddedRecord =
+                                aCursor.U16At(
+                                        definitionOffset + 0x42 );
+
+                        if( embeddedCount > aLayout.textHeap.recordCount
+                            || lastEmbeddedRecord
+                                       >= aLayout.textHeap.recordCount )
+                        {
+                            throwDecodeError(
+                                    aDecal.definition->source,
+                                    wxS( "embedded definition text ownership "
+                                         "leaves controller 1" ) );
+                        }
+
+                        const size_t firstEmbeddedRecord =
+                                ( static_cast<size_t>(
+                                          lastEmbeddedRecord )
+                                  + aLayout.textHeap.recordCount
+                                  + 1
+                                  - embeddedCount )
+                                % aLayout.textHeap.recordCount;
+
+                        for( size_t textIndex = 0;
+                             textIndex < embeddedCount;
+                             ++textIndex )
+                        {
+                            decodeDefinitionTextRecord(
+                                    aBytes,
+                                    aCursor,
+                                    aSourceName,
+                                    aSheetIndex,
+                                    aLayout.textHeap,
+                                    ( firstEmbeddedRecord
+                                      + textIndex )
+                                            % aLayout.textHeap.recordCount,
+                                    TEXT_ROLE::EMBEDDED_SYMBOL_TEXT,
+                                    *aDecal.definition,
+                                    aModel );
+                        }
+                    }
+                };
+
+        if( aModel.version == 0x000D )
+        {
+            // V000D FIELD ownership is a linked list:
+            //
+            //   Local7 +0x34  = chain head
+            //   Local1 +0x1A  = successor
+            //
+            // The text-record serialization order is unrelated to ownership.
+            // Decode default/embedded presentation once per definition, even
+            // when no valid FIELD head exists.
+            std::unordered_set<uint32_t> preparedDefinitions;
+
+            for( USED_DECAL* decal : aSemanticDecals )
+            {
+                if( !decal || !decal->definition )
+                    continue;
+
+                if( !preparedDefinitions.insert(
+                            decal->definitionRecord ).second )
+                {
+                    continue;
+                }
+
+                decodeDefaultFieldsAndEmbedded( *decal );
+            }
+
+            // A FIELD record may have only one definition owner.  Residual
+            // controller-1 records with no demonstrated owner are deliberately
+            // left unassigned.
+            std::vector<int64_t> fieldOwners(
+                    aLayout.textHeap.recordCount,
+                    -1 );
+
+            for( USED_DECAL* decal : aFieldDecals )
+            {
+                if( !decal || !decal->definition )
+                    continue;
+
+                size_t record = decal->fieldStart;
+
+                while( record < aLayout.textHeap.recordCount )
+                {
+                    if( fieldOwners[record] >= 0 )
+                    {
+                        SOURCE_PROVENANCE source =
+                                sourceAt(
+                                        aSourceName,
+                                        aModel.version,
+                                        wxS( "definition field" ),
+                                        1,
+                                        record,
+                                        aLayout.textHeap.recordBase
+                                                + record
+                                                          * TEXT_RECORD_BYTES,
+                                        TEXT_RECORD_BYTES,
+                                        static_cast<int>(
+                                                aSheetIndex ) );
+
+                        if( fieldOwners[record]
+                            == static_cast<int64_t>(
+                                    decal->record ) )
+                        {
+                            throwDecodeError(
+                                    source,
+                                    wxS( "definition FIELD successor chain "
+                                         "contains a cycle" ) );
+                        }
+
+                        throwDecodeError(
+                                source,
+                                wxS( "definition FIELD record has multiple "
+                                     "owners" ) );
+                    }
+
+                    fieldOwners[record] =
+                            static_cast<int64_t>(
+                                    decal->record );
+
+                    decodeDefinitionTextRecord(
+                            aBytes,
+                            aCursor,
+                            aSourceName,
+                            aSheetIndex,
+                            aLayout.textHeap,
+                            record,
+                            TEXT_ROLE::DEFINITION_FIELD,
+                            *decal->definition,
+                            aModel );
+
+                    const size_t recordOffset =
+                            aLayout.textHeap.recordBase
+                            + record * TEXT_RECORD_BYTES;
+
+                    const uint16_t successor =
+                            aCursor.U16At(
+                                    recordOffset + 0x1A );
+
+                    // Any successor outside controller 1 terminates the chain.
+                    if( successor
+                        >= aLayout.textHeap.recordCount )
+                    {
+                        break;
+                    }
+
+                    record = successor;
+                }
+            }
+
+            return;
+        }
+
+        // Existing ownership model for formats other than V000D.
         for( size_t i = 0; i < aFieldDecals.size(); ++i )
         {
-            USED_DECAL&    decal = *aFieldDecals[i];
-            const size_t   definitionOffset = aLayout.symbolBase + decal.definitionRecord * SYMBOL_RECORD_BYTES;
-            const uint16_t embeddedCount = aCursor.U16At( definitionOffset + 0x40 );
+            USED_DECAL& decal = *aFieldDecals[i];
+
             const uint32_t fieldEnd =
-                    i + 1 < aFieldDecals.size() ? aFieldDecals[i + 1]->fieldStart : aLayout.textHeap.recordCount;
+                    i + 1 < aFieldDecals.size()
+                            ? aFieldDecals[i + 1]->fieldStart
+                            : aLayout.textHeap.recordCount;
 
             if( decal.fieldStart > fieldEnd )
-                throwDecodeError( decal.definition->source, wxS( "definition field slice is not monotone" ) );
-
-            if( decal.definition->fields.empty() )
             {
-                for( size_t standard = 0; standard < 2; ++standard )
-                {
-                    const size_t      usedOffset = aLayout.usedDecalBase + decal.record * USED_DECAL_BYTES;
-                    SOURCE_PROVENANCE fieldSource =
-                            sourceAt( aSourceName, aModel.version, wxS( "standard definition field" ), 7, decal.record,
-                                      usedOffset + 60 + standard * 8, 8, static_cast<int>( aSheetIndex ) );
-                    MODEL_FIELD field;
-                    field.source = fieldSource;
-                    field.name = { {},
-                                   standard == 0 ? wxS( "REF-DES" ) : wxS( "PART-TYPE" ),
-                                   STRING_ENCODING_STATUS::CODE_PAGE,
-                                   fieldSource };
-                    field.position = { decodeLocalCoordinate( aCursor.U16At( usedOffset + 60 + standard * 8 ) ),
-                                       decodeLocalCoordinate( aCursor.U16At( usedOffset + 62 + standard * 8 ) ),
-                                       fieldSource };
-                    field.angle = NormalizeAngle( aCursor.U16At( usedOffset + 64 + standard * 8 ) );
-                    field.presentation.source = fieldSource;
-                    field.presentation.height = decodeHalfMils( aCursor.U16At( usedOffset + 88 + standard * 2 ) );
-                    field.presentation.width = decodeHalfMils( aCursor.U8At( usedOffset + 96 + standard ) );
-                    SOURCE_PROVENANCE fontSource = fieldSource;
-                    fontSource.absoluteOffset = usedOffset + 100 + standard * 2;
-                    fontSource.length = 2;
-                    const int16_t fontHandle = static_cast<int16_t>( aCursor.U16At( fontSource.absoluteOffset ) );
-                    field.presentation.font = decodedDefinitionFont( fontHandle, fontSource );
-                    field.presentation.properties.push_back( sourceProperty(
-                            wxS( "font_handle" ), wxString::Format( wxS( "%d" ), fontHandle ), fontSource ) );
-                    const uint16_t justification = rotatedFieldJustification(
-                            aCursor.U16At( usedOffset + 66 + standard * 8 ), field.angle );
-                    field.presentation.horizontalJustification = horizontalJustification( justification );
-                    field.presentation.verticalJustification = verticalJustification( justification );
-                    decal.definition->fields.push_back( std::move( field ) );
-                }
+                throwDecodeError(
+                        decal.definition->source,
+                        wxS( "definition field slice is not monotone" ) );
             }
 
-            if( embeddedCount != 0 )
+            decodeDefaultFieldsAndEmbedded( decal );
+
+            for( size_t record = decal.fieldStart;
+                 record < fieldEnd;
+                 ++record )
             {
-                const uint16_t lastEmbeddedRecord = aCursor.U16At( definitionOffset + 0x42 );
-
-                if( embeddedCount > aLayout.textHeap.recordCount || lastEmbeddedRecord >= aLayout.textHeap.recordCount )
-                    throwDecodeError( decal.definition->source,
-                                      wxS( "embedded definition text ownership leaves controller 1" ) );
-
-                const size_t firstEmbeddedRecord =
-                        ( static_cast<size_t>( lastEmbeddedRecord ) + aLayout.textHeap.recordCount + 1 - embeddedCount )
-                        % aLayout.textHeap.recordCount;
-
-                for( size_t textIndex = 0; textIndex < embeddedCount; ++textIndex )
-                {
-                    decodeDefinitionTextRecord( aBytes, aCursor, aSourceName, aSheetIndex, aLayout.textHeap,
-                                                ( firstEmbeddedRecord + textIndex ) % aLayout.textHeap.recordCount,
-                                                TEXT_ROLE::EMBEDDED_SYMBOL_TEXT, *decal.definition, aModel );
-                }
+                decodeDefinitionTextRecord(
+                        aBytes,
+                        aCursor,
+                        aSourceName,
+                        aSheetIndex,
+                        aLayout.textHeap,
+                        record,
+                        TEXT_ROLE::DEFINITION_FIELD,
+                        *decal.definition,
+                        aModel );
             }
-
-            for( size_t record = decal.fieldStart; record < fieldEnd; ++record )
-                decodeDefinitionTextRecord( aBytes, aCursor, aSourceName, aSheetIndex, aLayout.textHeap, record,
-                                            TEXT_ROLE::DEFINITION_FIELD, *decal.definition, aModel );
         }
     }
 
@@ -9500,7 +9776,8 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                 buildFieldDecals( semanticDecals, layout, aSheetIndex, aSourceName, aModel.version );
 
         decodePageGraphics( aBytes, aCursor, layout, aSheetIndex, aSourceName, pageGraphicRecords, aModel );
-        decodeDefinitionFields( aBytes, aCursor, layout, aSheetIndex, aSourceName, fieldDecals, aModel );
+        decodeDefinitionFields( aBytes, aCursor, layout, aSheetIndex, aSourceName,
+                                semanticDecals, fieldDecals, aModel );
         decodePartTypes( aBytes, aCursor, controllers, layout, aSheetIndex, aSourceName, usedDecals,
                          aConnectivity, aModel );
     }
@@ -10416,8 +10693,9 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
 
 
     MODEL_CONNECTION_ENDPOINT
-    decodeConnectionEndpoint( const CONNECTIVITY_DECODE& aDecode, const SOURCE_PROVENANCE& aSource, size_t aFieldOffset,
-                              size_t aRelationshipOffset, const SOURCE_POINT& aWirePoint,
+    decodeConnectionEndpoint( const CONNECTIVITY_DECODE& aDecode, const SOURCE_PROVENANCE& aSource,
+                              size_t aFieldOffset, size_t aTerminalOrdinalOffset, size_t aSuccessorOffset,
+                              const SOURCE_POINT& aWirePoint,
                               const std::vector<MODEL_PLACEMENT*>&                             aPlacements,
                               const std::unordered_map<uint32_t, const MODEL_PIN_DEFINITION*>& aDefinitionPins,
                               PADS_SCH_MODEL&                                                  aModel )
@@ -10426,14 +10704,27 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
         endpointSource.objectClass = wxS( "connection endpoint" );
         endpointSource.absoluteOffset += aFieldOffset;
         endpointSource.length = 2;
-        const uint16_t    raw = aDecode.cursor.U16At( endpointSource.absoluteOffset );
-        const uint16_t    objectClass = raw >> 12;
-        const uint16_t    objectRecord = raw & 0x0FFF;
-        SOURCE_PROVENANCE relationshipSource = aSource;
-        relationshipSource.objectClass = wxS( "connection endpoint relationship" );
-        relationshipSource.absoluteOffset += aRelationshipOffset;
-        relationshipSource.length = 4;
-        const uint32_t            relationship = aDecode.cursor.U32At( relationshipSource.absoluteOffset );
+
+        const uint16_t raw = aDecode.cursor.U16At( endpointSource.absoluteOffset );
+        const uint16_t objectClass = raw >> 12;
+        const uint16_t objectRecord = raw & 0x0FFF;
+
+        SOURCE_PROVENANCE terminalOrdinalSource = aSource;
+        terminalOrdinalSource.objectClass = wxS( "connection endpoint terminal ordinal" );
+        terminalOrdinalSource.absoluteOffset += aTerminalOrdinalOffset;
+        terminalOrdinalSource.length = 2;
+
+        const uint16_t terminalOrdinal =
+                aDecode.cursor.U16At( terminalOrdinalSource.absoluteOffset );
+
+        SOURCE_PROVENANCE successorSource = aSource;
+        successorSource.objectClass = wxS( "connection endpoint successor" );
+        successorSource.absoluteOffset += aSuccessorOffset;
+        successorSource.length = 2;
+
+        const uint16_t successor =
+                aDecode.cursor.U16At( successorSource.absoluteOffset );
+
         MODEL_CONNECTION_ENDPOINT result;
         result.source = endpointSource;
 
@@ -10444,52 +10735,61 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                 throwDecodeError( endpointSource, wxS( "unresolved placement endpoint" ) );
 
             {
-                MODEL_PLACEMENT&     placement = *aPlacements[objectRecord];
+                MODEL_PLACEMENT& placement = *aPlacements[objectRecord];
                 const PIN_REFERENCE* matchedPin = nullptr;
-                size_t               coincidentPinCount = 0;
 
+                // V000D Local21 stores the native zero-based terminal ordinal.
+                // Match it against Local16 +0x04; serialization order is not
+                // guaranteed to match terminal order.
                 for( const PIN_REFERENCE& pin : placement.pins )
                 {
-                    auto definitionPin = aDefinitionPins.find( pin.id.Value() );
+                    const uint16_t placedOrdinal =
+                            aDecode.cursor.U16At( pin.source.absoluteOffset + 0x04 );
 
-                    if( definitionPin == aDefinitionPins.end() )
-                        throwDecodeError( pin.source, wxS( "placement pin definition is unresolved" ) );
-
-                    const auto position = transformedPinPosition( placement, *definitionPin->second );
-
-                    if( position.first != aWirePoint.x || position.second != aWirePoint.y )
+                    if( placedOrdinal != terminalOrdinal )
                         continue;
 
-                    // Multiple source pins may legitimately share an electrical
-                    // anchor (for example PADS FASTON decals).  A wire connected
-                    // at this point connects every coincident pin in KiCad too.
-                    // Keep one stable model reference; the placement retains all pins.
-                    if( !matchedPin )
-                        matchedPin = &pin;
+                    if( matchedPin )
+                        throwDecodeError(
+                                terminalOrdinalSource,
+                                wxS( "duplicate native terminal ordinal within placement" ) );
 
-                    ++coincidentPinCount;
+                    matchedPin = &pin;
                 }
 
                 if( !matchedPin )
-                    throwDecodeError( endpointSource,
-                                      wxString::Format( wxS( "placement has no pin at connection endpoint; "
-                                                             "angle %d mirror %u" ),
-                                                        placement.angle, placement.mirrorFlags ) );
+                    throwDecodeError(
+                            terminalOrdinalSource,
+                            wxS( "native terminal ordinal has no placed pin" ) );
 
-                if( coincidentPinCount > 1 )
+                auto definitionPin =
+                        aDefinitionPins.find( matchedPin->id.Value() );
+
+                if( definitionPin == aDefinitionPins.end() )
+                    throwDecodeError(
+                            matchedPin->source,
+                            wxS( "placement pin definition is unresolved" ) );
+
+                // Coordinates are validation only.  Native terminal identity
+                // comes from the Local21 terminal ordinal.
+                const auto position =
+                        transformedPinPosition(
+                                placement,
+                                *definitionPin->second );
+
+                if( position.first != aWirePoint.x
+                    || position.second != aWirePoint.y )
                 {
-                    SOURCE_PROPERTY property = sourceProperty(
-                            wxS( "coincident_placement_pin_count" ),
-                            wxString::Format( wxS( "%llu" ),
-                                              static_cast<unsigned long long>( coincidentPinCount ) ),
-                            endpointSource );
-                    property.disposition = PROPERTY_DISPOSITION::PRESERVED;
-                    result.properties.push_back( std::move( property ) );
+                    throwDecodeError(
+                            terminalOrdinalSource,
+                            wxS( "native terminal ordinal position does not match connection endpoint" ) );
                 }
 
                 result.kind = MODEL_ENDPOINT_KIND::PIN;
-                result.placement = PLACEMENT_REFERENCE{ placement.id, endpointSource };
-                result.pin = PIN_REFERENCE{ matchedPin->id, endpointSource };
+                result.placement =
+                        PLACEMENT_REFERENCE{ placement.id, endpointSource };
+                result.pin =
+                        PIN_REFERENCE{ matchedPin->id, endpointSource };
                 result.point = aWirePoint;
             }
             break;
@@ -10499,7 +10799,8 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                 throwDecodeError( endpointSource, wxS( "unresolved off-page endpoint" ) );
 
             result.kind = MODEL_ENDPOINT_KIND::POINT;
-            result.point = offpagePosition( aDecode, objectRecord, aModel.version );
+            result.point =
+                    offpagePosition( aDecode, objectRecord, aModel.version );
             break;
 
         case 3:
@@ -10507,18 +10808,46 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                 throwDecodeError( endpointSource, wxS( "unresolved junction endpoint" ) );
 
             result.kind = MODEL_ENDPOINT_KIND::POINT;
-            result.point = junctionPosition( aDecode, objectRecord, aModel.version );
+            result.point =
+                    junctionPosition( aDecode, objectRecord, aModel.version );
             break;
 
-        default: throwDecodeError( endpointSource, wxS( "wrong endpoint object class" ) );
+        default:
+            throwDecodeError(
+                    endpointSource,
+                    wxS( "wrong endpoint object class" ) );
         }
 
         result.properties.push_back(
-                sourceProperty( wxS( "raw_endpoint_handle" ), wxString::Format( wxS( "%u" ), raw ), endpointSource ) );
-        SOURCE_PROPERTY relationshipProperty = sourceProperty(
-                wxS( "raw_endpoint_relationship" ), wxString::Format( wxS( "%u" ), relationship ), relationshipSource );
-        relationshipProperty.disposition = PROPERTY_DISPOSITION::PRESERVED;
-        result.properties.push_back( std::move( relationshipProperty ) );
+                sourceProperty(
+                        wxS( "raw_endpoint_handle" ),
+                        wxString::Format( wxS( "%u" ), raw ),
+                        endpointSource ) );
+
+        SOURCE_PROPERTY ordinalProperty =
+                sourceProperty(
+                        wxS( "raw_endpoint_terminal_ordinal" ),
+                        wxString::Format( wxS( "%u" ), terminalOrdinal ),
+                        terminalOrdinalSource );
+
+        ordinalProperty.disposition =
+                PROPERTY_DISPOSITION::PRESERVED;
+
+        result.properties.push_back(
+                std::move( ordinalProperty ) );
+
+        SOURCE_PROPERTY successorProperty =
+                sourceProperty(
+                        wxS( "raw_endpoint_successor" ),
+                        wxString::Format( wxS( "%u" ), successor ),
+                        successorSource );
+
+        successorProperty.disposition =
+                PROPERTY_DISPOSITION::PRESERVED;
+
+        result.properties.push_back(
+                std::move( successorProperty ) );
+
         return result;
     }
 
@@ -10579,9 +10908,11 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                 throwDecodeError( source, wxS( "connection lacks explicit endpoint vertices" ) );
 
             connection.endpoints.push_back( decodeConnectionEndpoint(
-                    aDecode, source, 12, 16, connection.vertices.front(), aPlacements, aDefinitionPins, aModel ) );
+                    aDecode, source, 0x0C, 0x10, 0x14, connection.vertices.front(),
+                    aPlacements, aDefinitionPins, aModel ) );
             connection.endpoints.push_back( decodeConnectionEndpoint(
-                    aDecode, source, 14, 20, connection.vertices.back(), aPlacements, aDefinitionPins, aModel ) );
+                    aDecode, source, 0x0E, 0x12, 0x16, connection.vertices.back(),
+                    aPlacements, aDefinitionPins, aModel ) );
 
             for( size_t endpointIndex = 0; endpointIndex < connection.endpoints.size(); ++endpointIndex )
             {

@@ -30,6 +30,11 @@ namespace
 {
 
     constexpr uint8_t  MAGIC1 = 0xFE;
+    constexpr uint16_t VERSION_4 = 0x0004;
+    constexpr uint16_t VERSION_5 = 0x0005;
+    constexpr uint16_t VERSION_6 = 0x0006;
+    constexpr uint16_t VERSION_7 = 0x0007;
+    constexpr uint16_t VERSION_8 = 0x0008;
     constexpr uint16_t VERSION_9 = 0x0009;
     constexpr uint16_t VERSION_12 = 0x000C;
     constexpr uint16_t VERSION_13 = 0x000D;
@@ -82,7 +87,8 @@ bool PADS_SCH_SDB::HasFamilyMagic( const std::vector<uint8_t>& aBytes )
 
 bool PADS_SCH_SDB::IsSupportedVersion( uint16_t aVersion )
 {
-    return aVersion == VERSION_9 || aVersion == VERSION_12 || aVersion == VERSION_13;
+    return ( aVersion >= VERSION_4 && aVersion <= VERSION_9 )
+           || aVersion == VERSION_12 || aVersion == VERSION_13;
 }
 
 
@@ -96,10 +102,412 @@ void PADS_SCH_SDB::Load( std::vector<uint8_t> aBytes )
     m_payloadOffset = 0;
     m_footerOffset = 0;
 
+    if( m_version == VERSION_4 || m_version == VERSION_5 )
+    {
+        parseEarlyLegacy();
+        return;
+    }
+
+    if( m_version >= VERSION_6 && m_version <= VERSION_8 )
+    {
+        parseMiddleLegacy();
+        return;
+    }
+
     parseHeader();
     parseDirectory();
     verifyFooter();
     parseBlocks();
+}
+
+
+
+void PADS_SCH_SDB::parseEarlyLegacy()
+{
+    if( m_data.size() < 24 )
+        throwAt( m_data.size(), wxS( "file too small for early PADS Logic header" ) );
+
+    if( m_data[0] != 0x00 || m_data[1] != MAGIC1 )
+        throwAt( 0, wxS( "invalid PADS Logic binary magic" ) );
+
+    size_t outerDirectory = 0;
+    size_t outerCount = 0;
+
+    if( m_version == VERSION_4 )
+    {
+        const uint32_t anchor = m_cursor.U32At( 8 );
+        const uint32_t prefixStart = m_cursor.U32At( 12 );
+        const uint16_t prefixCount1 = m_cursor.U16At( 16 );
+        const uint16_t prefixCount2 = m_cursor.U16At( 18 );
+        const uint16_t prefixWidth = m_cursor.U16At( 20 );
+
+        if( prefixStart < 24 || prefixStart > anchor
+            || anchor > m_data.size() || m_data.size() - anchor < 16 )
+        {
+            throwAt( 8, wxS( "invalid v4 prefix offsets" ) );
+        }
+
+        if( prefixCount1 != prefixCount2
+            || uint64_t( prefixStart ) + uint64_t( prefixCount1 ) * prefixWidth != anchor )
+        {
+            throwAt( 16, wxS( "v4 prefix layout does not match stored count/width" ) );
+        }
+
+        outerDirectory = anchor + 16;
+        outerCount = 9;
+    }
+    else
+    {
+        outerDirectory = 24;
+        outerCount = 11;
+    }
+
+    constexpr size_t descriptorBytes = 16;
+
+    if( outerDirectory > m_data.size()
+        || outerCount > ( m_data.size() - outerDirectory ) / descriptorBytes )
+    {
+        throwAt( outerDirectory, wxS( "early outer directory leaves file" ) );
+    }
+
+    size_t payload = outerDirectory + outerCount * descriptorBytes;
+    std::array<size_t, 20> poolOffsets{};
+
+    for( size_t i = 0; i < outerCount; ++i )
+    {
+        const size_t descriptor = outerDirectory + i * descriptorBytes;
+        const uint32_t capacity = m_cursor.U32At( descriptor );
+        const uint32_t count = m_cursor.U32At( descriptor + 4 );
+        const uint32_t used = m_cursor.U32At( descriptor + 8 );
+        const uint32_t opaque = m_cursor.U32At( descriptor + 12 );
+
+        if( used > capacity )
+            throwAt( descriptor + 8, wxS( "early pool serialized bytes exceed allocation" ) );
+
+        const bool metadata = i == 0;
+
+        if( !metadata )
+        {
+            if( count == 0 )
+            {
+                if( used != 0 )
+                    throwAt( descriptor + 8, wxS( "early empty pool has serialized bytes" ) );
+            }
+            else if( used == 0 || used % count != 0 )
+            {
+                throwAt( descriptor + 8, wxS( "early pool has nonintegral record stride" ) );
+            }
+
+            if( payload > m_data.size() || used > m_data.size() - payload )
+                throwAt( descriptor + 8, wxS( "early pool payload leaves file" ) );
+
+            poolOffsets[i] = payload;
+            payload += used;
+        }
+
+        m_pools[i].allocatedBytes = capacity;
+        m_pools[i].count = count;
+        m_pools[i].usedBytes = used;
+        m_pools[i].handle = opaque;
+    }
+
+    m_payloadOffset = outerDirectory;
+    const size_t outerEnd = payload;
+
+    m_blocks.push_back(
+            { SCH_SDB_BLOCK_KIND::FIXED_CONTROLLER, -1,
+              outerDirectory, outerEnd - outerDirectory,
+              static_cast<uint32_t>( outerCount ), 0 } );
+
+    if( m_pools[3].usedBytes != uint64_t( m_pools[3].count ) * 32 )
+        throwAt( outerDirectory + 3 * descriptorBytes + 8,
+                 wxS( "early sheet-index pool is not 32-byte records" ) );
+
+    size_t offset = outerEnd;
+
+    for( uint32_t sheet = 0; sheet < m_pools[3].count; ++sheet )
+    {
+        const size_t sheetRecord = poolOffsets[3] + size_t( sheet ) * 32;
+        const uint32_t sheetStart = m_cursor.U32At( sheetRecord );
+        const uint32_t sheetBytes = m_cursor.U32At( sheetRecord + 4 );
+
+        if( sheetStart != offset )
+            throwAt( sheetRecord, wxS( "early sheet start does not follow previous payload" ) );
+
+        constexpr size_t localCount = 23;
+        constexpr size_t localDescriptorBytes = 16;
+
+        if( sheetBytes < localCount * localDescriptorBytes
+            || sheetStart > m_data.size()
+            || sheetBytes > m_data.size() - sheetStart )
+        {
+            throwAt( sheetRecord + 4, wxS( "early sheet extent leaves file" ) );
+        }
+
+        size_t localPayload = sheetStart + localCount * localDescriptorBytes;
+
+        for( size_t controller = 0; controller < localCount; ++controller )
+        {
+            const size_t descriptor =
+                    sheetStart + controller * localDescriptorBytes;
+
+            const uint32_t capacity = m_cursor.U32At( descriptor );
+            const uint32_t count = m_cursor.U32At( descriptor + 4 );
+            const uint32_t used = m_cursor.U32At( descriptor + 8 );
+
+            if( used > capacity )
+                throwAt( descriptor + 8,
+                         wxS( "early sheet pool serialized bytes exceed allocation" ) );
+
+            if( count == 0 )
+            {
+                if( used != 0 )
+                    throwAt( descriptor + 8,
+                             wxS( "early empty sheet pool has serialized bytes" ) );
+            }
+            else if( used == 0 || used % count != 0 )
+            {
+                throwAt( descriptor + 8,
+                         wxS( "early sheet pool has nonintegral record stride" ) );
+            }
+
+            if( localPayload > sheetStart + sheetBytes
+                || used > sheetStart + sheetBytes - localPayload )
+            {
+                throwAt( descriptor + 8,
+                         wxS( "early sheet pool leaves declared sheet extent" ) );
+            }
+
+            localPayload += used;
+        }
+
+        if( localPayload != sheetStart + sheetBytes )
+            throwAt( sheetRecord + 4,
+                     wxS( "early sheet payload does not consume declared extent" ) );
+
+        m_blocks.push_back(
+                { SCH_SDB_BLOCK_KIND::SHEET, static_cast<int>( sheet ),
+                  sheetStart, sheetBytes, localCount, 0 } );
+
+        offset = localPayload;
+    }
+
+    if( offset != m_data.size() )
+        throwAt( offset, wxS( "unaccounted bytes after early schematic sheets" ) );
+
+    m_footerOffset = m_data.size();
+}
+
+
+void PADS_SCH_SDB::parseMiddleLegacy()
+{
+    if( m_data.size() < 82 )
+        throwAt( m_data.size(), wxS( "file too small for legacy PADS Logic container" ) );
+
+    if( m_data[0] != 0x00 || m_data[1] != MAGIC1 )
+        throwAt( 0, wxS( "invalid PADS Logic binary magic" ) );
+
+    constexpr size_t footerBytes = 46;
+
+    m_footerOffset = m_data.size() - footerBytes;
+
+    if( m_cursor.U32At( m_footerOffset ) != 0 )
+        throwAt( m_footerOffset, wxS( "legacy footer prefix is not zero" ) );
+
+    for( size_t i = 0; i < FOOTER_GUID_SIZE; ++i )
+    {
+        if( m_data[m_footerOffset + 4 + i]
+            != static_cast<uint8_t>( FOOTER_GUID[i] ) )
+        {
+            throwAt( m_footerOffset + 4 + i,
+                     wxS( "legacy footer GUID mismatch" ) );
+        }
+    }
+
+    if( m_cursor.U32At( m_footerOffset + 42 ) != m_footerOffset )
+        throwAt( m_footerOffset + 42,
+                 wxS( "legacy footer boundary pointer mismatch" ) );
+
+    static constexpr uint32_t outer6[] =
+            { 28, 1, 1, 48, 2, 4, 16, 4, 24, 16, 1 };
+
+    static constexpr uint32_t outer7[] =
+            { 28, 1, 1, 48, 2, 4, 16, 4, 72, 16, 1 };
+
+    static constexpr uint32_t outer8[] =
+            { 28, 1, 1, 48, 2, 4, 24, 4, 80, 16, 1,
+              12, 72, 4, 32, 24, 24, 24, 8 };
+
+    static constexpr uint32_t local6[] =
+            { 4,24,1,76,6,6,14,88,14,76,12,6,
+              52,5,1,112,8,14,36,8,28,32,4,28 };
+
+    static constexpr uint32_t local7[] =
+            { 4,28,1,80,6,6,14,88,14,76,12,6,
+              52,5,1,120,8,20,40,12,32,36,8,36 };
+
+    static constexpr uint32_t local8[] =
+            { 4,28,1,80,6,6,14,92,26,76,12,8,
+              52,8,1,128,12,20,44,12,32,40,8,40 };
+
+    const uint32_t* outerStrides = nullptr;
+    size_t outerCount = 0;
+    const uint32_t* localStrides = nullptr;
+    size_t localCount = 24;
+
+    switch( m_version )
+    {
+    case VERSION_6:
+        outerStrides = outer6;
+        outerCount = std::size( outer6 );
+        localStrides = local6;
+        break;
+
+    case VERSION_7:
+        outerStrides = outer7;
+        outerCount = std::size( outer7 );
+        localStrides = local7;
+        break;
+
+    case VERSION_8:
+        outerStrides = outer8;
+        outerCount = std::size( outer8 );
+        localStrides = local8;
+        break;
+
+    default:
+        throwAt( 2, wxS( "internal legacy version dispatch failure" ) );
+    }
+
+    constexpr size_t directoryStart = 36;
+    constexpr size_t descriptorBytes = 28;
+
+    if( directoryStart + outerCount * descriptorBytes > m_footerOffset )
+        throwAt( directoryStart,
+                 wxS( "legacy outer directory leaves schematic payload" ) );
+
+    size_t payload = directoryStart + outerCount * descriptorBytes;
+    std::array<size_t, 20> poolOffsets{};
+
+    for( size_t i = 0; i < outerCount; ++i )
+    {
+        const size_t descriptor = directoryStart + i * descriptorBytes;
+        const uint32_t capacity = m_cursor.U32At( descriptor );
+        const uint32_t count = m_cursor.U32At( descriptor + 4 );
+        const uint32_t used = m_cursor.U32At( descriptor + 8 );
+        const uint32_t strideRaw = m_cursor.U32At( descriptor + 24 );
+
+        if( strideRaw != outerStrides[i] )
+            throwAt( descriptor + 24,
+                     wxS( "legacy outer controller stride mismatch" ) );
+
+        if( used > capacity )
+            throwAt( descriptor + 8,
+                     wxS( "legacy outer pool serialized bytes exceed allocation" ) );
+
+        if( i != 0 && uint64_t( count ) * outerStrides[i] != used )
+            throwAt( descriptor + 8,
+                     wxS( "legacy outer pool count/stride mismatch" ) );
+
+        if( i != 0 )
+        {
+            if( payload > m_footerOffset || used > m_footerOffset - payload )
+                throwAt( descriptor + 8,
+                         wxS( "legacy outer pool leaves schematic payload" ) );
+
+            poolOffsets[i] = payload;
+            payload += used;
+        }
+
+        m_pools[i].allocatedBytes = capacity;
+        m_pools[i].count = count;
+        m_pools[i].usedBytes = used;
+        m_pools[i].handle = m_cursor.U32At( descriptor + 12 );
+    }
+
+    m_payloadOffset = directoryStart;
+    const size_t outerEnd = payload;
+
+    m_blocks.push_back(
+            { SCH_SDB_BLOCK_KIND::FIXED_CONTROLLER, -1,
+              directoryStart, outerEnd - directoryStart,
+              static_cast<uint32_t>( outerCount ), 0 } );
+
+    if( m_pools[3].usedBytes != uint64_t( m_pools[3].count ) * 48 )
+        throwAt( directoryStart + 3 * descriptorBytes + 8,
+                 wxS( "legacy sheet-index pool is not 48-byte records" ) );
+
+    size_t offset = outerEnd;
+
+    for( uint32_t sheet = 0; sheet < m_pools[3].count; ++sheet )
+    {
+        const size_t sheetRecord = poolOffsets[3] + size_t( sheet ) * 48;
+        const uint32_t sheetStart = m_cursor.U32At( sheetRecord );
+        const uint32_t sheetBytes = m_cursor.U32At( sheetRecord + 4 );
+
+        if( sheetStart != offset )
+            throwAt( sheetRecord,
+                     wxS( "legacy sheet start does not follow previous payload" ) );
+
+        if( sheetStart > m_footerOffset
+            || sheetBytes > m_footerOffset - sheetStart
+            || sheetBytes < localCount * descriptorBytes )
+        {
+            throwAt( sheetRecord + 4,
+                     wxS( "legacy sheet extent leaves schematic payload" ) );
+        }
+
+        size_t localPayload = sheetStart + localCount * descriptorBytes;
+
+        for( size_t controller = 0; controller < localCount; ++controller )
+        {
+            const size_t descriptor =
+                    sheetStart + controller * descriptorBytes;
+
+            const uint32_t capacity = m_cursor.U32At( descriptor );
+            const uint32_t count = m_cursor.U32At( descriptor + 4 );
+            const uint32_t used = m_cursor.U32At( descriptor + 8 );
+            const uint32_t strideRaw = m_cursor.U32At( descriptor + 24 );
+            const uint32_t stride =
+                    m_version == VERSION_7 ? strideRaw & 0xFFFF : strideRaw;
+
+            if( stride != localStrides[controller] )
+                throwAt( descriptor + 24,
+                         wxS( "legacy sheet controller stride mismatch" ) );
+
+            if( used > capacity
+                || uint64_t( count ) * localStrides[controller] != used )
+            {
+                throwAt( descriptor + 8,
+                         wxS( "legacy sheet pool count/stride mismatch" ) );
+            }
+
+            if( localPayload > sheetStart + sheetBytes
+                || used > sheetStart + sheetBytes - localPayload )
+            {
+                throwAt( descriptor + 8,
+                         wxS( "legacy sheet pool leaves declared sheet extent" ) );
+            }
+
+            localPayload += used;
+        }
+
+        if( localPayload != sheetStart + sheetBytes )
+            throwAt( sheetRecord + 4,
+                     wxS( "legacy sheet payload does not consume declared extent" ) );
+
+        m_blocks.push_back(
+                { SCH_SDB_BLOCK_KIND::SHEET, static_cast<int>( sheet ),
+                  sheetStart, sheetBytes,
+                  static_cast<uint32_t>( localCount ), 0,
+                  sheetRecord } );
+
+        offset = localPayload;
+    }
+
+    if( offset != m_footerOffset )
+        throwAt( offset,
+                 wxS( "unaccounted bytes before legacy schematic footer" ) );
 }
 
 
@@ -147,6 +555,22 @@ void PADS_SCH_SDB::parseDirectory()
         pool.count = record.U32( POOL_COUNT_OFFSET );
         pool.usedBytes = record.U32( POOL_USED_BYTES_OFFSET );
         pool.handle = record.U32( POOL_HANDLE_OFFSET );
+
+        if( m_version == VERSION_13 && i != 0 )
+        {
+            // V000D native descriptor starts four bytes after
+            // the legacy directory window.
+            const size_t nativeDescriptor = offset + 4;
+            const uint32_t stride =
+                    m_cursor.U32At( nativeDescriptor + 0x18 );
+
+            if( static_cast<uint64_t>( pool.count ) * stride
+                != pool.usedBytes )
+            {
+                throwAt( nativeDescriptor + 0x18,
+                         "V000D outer controller stride mismatch" );
+            }
+        }
 
         if( pool.usedBytes > pool.allocatedBytes )
             throwAt( offset + POOL_USED_BYTES_OFFSET, "pool serialized bytes exceed allocation" );
@@ -201,7 +625,9 @@ void PADS_SCH_SDB::parseBlocks()
     const uint32_t firstOrdinal = m_version == VERSION_9 ? 0x08 : DATABASE_CONTROLLER;
 
     if( m_cursor.U32At( offset ) != firstOrdinal )
-        throwAt( offset, "invalid first schematic controller ordinal" );
+        throwAt( offset, m_version == VERSION_13
+                         ? "invalid V000D Outer19 record stride"
+                         : "invalid first schematic controller ordinal" );
 
     size_t outerStart = offset;
     size_t outerEnd = checkedAdd( offset, 4, offset, "controller ordinal extends past footer" );
@@ -248,6 +674,22 @@ void PADS_SCH_SDB::parseBlocks()
             uint32_t allocatedBytes = m_cursor.U32At( descriptor + SHEET_POOL_ALLOCATED_BYTES_OFFSET );
             uint32_t count = m_cursor.U32At( descriptor + SHEET_POOL_COUNT_OFFSET );
             uint32_t usedBytes = m_cursor.U32At( descriptor + SHEET_POOL_USED_BYTES_OFFSET );
+
+            if( m_version == VERSION_13 )
+            {
+                // V000D native local descriptor starts eight
+                // bytes after the legacy directory window.
+                const size_t nativeDescriptor = descriptor + 8;
+                const uint32_t stride =
+                        m_cursor.U32At( nativeDescriptor + 0x18 );
+
+                if( static_cast<uint64_t>( count ) * stride
+                    != usedBytes )
+                {
+                    throwAt( nativeDescriptor + 0x18,
+                             "V000D local controller stride mismatch" );
+                }
+            }
 
             if( usedBytes > allocatedBytes )
                 throwAt( descriptor + SHEET_POOL_USED_BYTES_OFFSET, "sheet pool serialized bytes exceed allocation" );

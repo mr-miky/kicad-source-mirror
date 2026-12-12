@@ -231,12 +231,22 @@ types:
         doc: Exact v0x000D value; generated net fixtures use zero and minimal_v13 is nonzero, so semantics are unproved and importer disposition is PRESERVED.
       - id: sheet_membership_start
         type: u4
+        doc: >-
+          Start ordinal in the shared sheet-membership controller for a non-empty NET.
+          Research through v0.34 shows that empty legacy NET records can retain stale or
+          out-of-pool start values; therefore the membership count/state must be classified
+          before this value is used as an address. Preserve the raw start even when unused.
       - id: alias_string_offset
         type: u4
       - id: alias_member_ordinal
         type: u4
       - id: sheet_membership_count
         type: u2
+        doc: >-
+          Number of shared sheet-membership entries owned by this NET. A zero count denotes
+          an empty membership span and the stored start must not be bounds-validated or
+          dereferenced. Legacy research also observes inactive sentinel counts in older
+          versions; this v0x000D schema does not generalize those legacy sentinels.
       - id: alias_member_count
         type: u2
       - id: reserved_zero_14
@@ -381,8 +391,16 @@ types:
         type: u4
       - id: x_biased_half_mil
         type: u2
+        doc: >-
+          Absolute schematic coordinate in the stored 16-bit coordinate domain.
+          Endpoint equality may need comparison modulo 65536 raw counts. Do not infer
+          a universal absolute-coordinate unwrap from this field alone.
       - id: y_biased_half_mil
         type: u2
+        doc: >-
+          Absolute schematic coordinate in the stored 16-bit coordinate domain.
+          Endpoint equality may need comparison modulo 65536 raw counts. Do not infer
+          a universal absolute-coordinate unwrap from this field alone.
       - id: angle_tenths_degree
         type: u2
       - id: justification
@@ -1489,8 +1507,9 @@ types:
         type: u4
         doc: >-
           First default SIGPIN record in sheet controller 12. Together with signal_pin_count
-          this selects the PARTTYPE default signal-pin span; empty spans need not have a
-          meaningful start value.
+          this selects the PARTTYPE default signal-pin span. Empty spans need not have a
+          meaningful start value. These records are defaults/candidates and must not be
+          conflated with explicit CONNECTION endpoint ownership or global SIGPIN overrides.
       - id: preserved_part_type_word_38
         type: u4
         doc: Exact part-type word; multigate and connector diffs prove adjacent prefix indexes only, so importer disposition is PRESERVED.
@@ -1566,15 +1585,22 @@ types:
         repeat-expr: num_records
 
   signal_pin_record:
+    doc: >-
+      PARTTYPE default SIGPIN record. This describes a default signal-pin association;
+      it is not by itself an explicit placed-pin connection and must not override
+      CONNECTION endpoint ownership. Legacy v0.34 research distinguishes these local
+      defaults from separate global SIGPIN override/assignment records.
     seq:
       - id: number
         type: strz
         size: 16
         encoding: windows-1252
+        doc: Default SIGPIN physical/logical pin identifier as stored by this format generation.
       - id: signal_name
         type: strz
         size: 48
         encoding: windows-1252
+        doc: Default signal/net name associated with the SIGPIN record.
 
   pin_name_heap:
     seq:

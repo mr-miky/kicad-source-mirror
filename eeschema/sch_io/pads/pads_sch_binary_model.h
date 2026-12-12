@@ -396,6 +396,7 @@ struct MODEL_GRAPHIC
     SOURCE_POINT                 arcCenter;
     SOURCE_POINT                 arcBoundsStart;
     SOURCE_POINT                 arcBoundsEnd;
+    int                          arcStartAngle = 0;
     int                          arcSweepAngle = 0;
     bool                         arcClockwise = false;
     std::vector<SOURCE_PROPERTY> properties;

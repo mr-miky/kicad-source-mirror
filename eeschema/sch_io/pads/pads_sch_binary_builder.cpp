@@ -637,6 +637,88 @@ namespace
     }
 
 
+    bool isV000DEllipticalArc( const MODEL_GRAPHIC& aGraphic )
+    {
+        if( aGraphic.source.version != 0x000D
+            || aGraphic.kind != MODEL_GRAPHIC_KIND::ARC )
+        {
+            return false;
+        }
+
+        const auto dx = std::abs( aGraphic.arcBoundsEnd.x
+                                  - aGraphic.arcBoundsStart.x );
+        const auto dy = std::abs( aGraphic.arcBoundsEnd.y
+                                  - aGraphic.arcBoundsStart.y );
+
+        return dx > 0 && dy > 0 && dx != dy;
+    }
+
+
+    std::vector<SOURCE_POINT> ellipticalArcPoints(
+            const MODEL_GRAPHIC& aGraphic )
+    {
+        const double rx = std::abs(
+                static_cast<double>( aGraphic.arcBoundsEnd.x )
+                - aGraphic.arcBoundsStart.x ) / 2.0;
+
+        const double ry = std::abs(
+                static_cast<double>( aGraphic.arcBoundsEnd.y )
+                - aGraphic.arcBoundsStart.y ) / 2.0;
+
+        const double cx =
+                ( static_cast<double>( aGraphic.arcBoundsStart.x )
+                  + aGraphic.arcBoundsEnd.x ) / 2.0;
+
+        const double cy =
+                ( static_cast<double>( aGraphic.arcBoundsStart.y )
+                  + aGraphic.arcBoundsEnd.y ) / 2.0;
+
+        const double start =
+                aGraphic.arcStartAngle * M_PI / 1800.0;
+
+        const double sweep =
+                aGraphic.arcSweepAngle * M_PI / 1800.0
+                * ( aGraphic.arcClockwise ? -1.0 : 1.0 );
+
+        // Rendering subdivision only, not native PADS quantization.
+        const int segments = std::max(
+                2, static_cast<int>(
+                        std::ceil( std::abs( sweep )
+                                   * 180.0 / M_PI ) ) );
+
+        std::vector<SOURCE_POINT> points;
+        points.reserve( segments + 1 );
+        points.push_back( aGraphic.points.front() );
+
+        for( int i = 1; i < segments; ++i )
+        {
+            const double theta = start + sweep * i / segments;
+            const double c = std::cos( theta );
+            const double s = std::sin( theta );
+            const double r = 1.0 / std::hypot( c / rx, s / ry );
+
+            SOURCE_POINT point{
+                std::llround( cx + r * c ),
+                std::llround( cy + r * s ),
+                aGraphic.source
+            };
+
+            if( point.x != points.back().x
+                || point.y != points.back().y )
+            {
+                points.push_back( point );
+            }
+        }
+
+        const SOURCE_POINT& end = aGraphic.points.back();
+
+        if( end.x != points.back().x || end.y != points.back().y )
+            points.push_back( end );
+
+        return points;
+    }
+
+
     std::unique_ptr<SCH_SHAPE> makeShape( const MODEL_GRAPHIC& aGraphic, bool aPageCoordinates, int aPageHeight )
     {
         if( aGraphic.kind == MODEL_GRAPHIC_KIND::TEXT || aGraphic.points.size() < 2 )
@@ -657,9 +739,17 @@ namespace
         default: shapeType = SHAPE_T::POLY; break;
         }
 
+        if( isV000DEllipticalArc( aGraphic ) )
+            shapeType = SHAPE_T::POLY;
+
         auto shape = std::make_unique<SCH_SHAPE>( shapeType, aPageCoordinates ? LAYER_NOTES : LAYER_DEVICE );
 
-        if( aGraphic.kind == MODEL_GRAPHIC_KIND::RECTANGLE && aGraphic.points.size() >= 2 )
+        if( isV000DEllipticalArc( aGraphic ) )
+        {
+            for( const SOURCE_POINT& point : ellipticalArcPoints( aGraphic ) )
+                shape->AddPoint( convert( point ) );
+        }
+        else if( aGraphic.kind == MODEL_GRAPHIC_KIND::RECTANGLE && aGraphic.points.size() >= 2 )
         {
             shape->SetStart( convert( aGraphic.points[0] ) );
             shape->SetEnd( convert( aGraphic.points[1] ) );
@@ -2135,6 +2225,20 @@ namespace
                 continue;
             }
 
+            if( isV000DEllipticalArc( graphic ) )
+            {
+                const auto points = ellipticalArcPoints( graphic );
+
+                for( size_t i = 1; i < points.size(); ++i )
+                {
+                    appendWorksheetLine(
+                            output, points[i - 1], points[i],
+                            aSheet.pageSize, graphic.strokeWidth );
+                }
+
+                continue;
+            }
+
             if( graphic.kind == MODEL_GRAPHIC_KIND::ARC )
             {
                 const double startAngle =
@@ -3350,25 +3454,137 @@ namespace
 
             if( v14UseIslands )
             {
-                // Only a proven shared, non-bus-side PADS vertex merges two
-                // connection records. Unknown crossings remain separate.
-                std::map<std::pair<int64_t, int64_t>, size_t> pointOwners;
-
-                for( size_t i = 0; i < net->connections.size(); ++i )
+                if( aSourceSheet.source.version == 0x000D )
                 {
-                    for( const SOURCE_POINT& point : net->connections[i].vertices )
+                    /*
+                     * V000D electrical topology is defined by native endpoint
+                     * identity, not coordinate equality.  Distinct terminals
+                     * may legitimately occupy the same point.
+                     *
+                     * A MODEL_CONNECTION is itself a native graph edge.
+                     * Merge connection records only when they share one
+                     * decoded native endpoint identity.  This also preserves
+                     * wholly degenerate CONNECTIONs as real graph bridges.
+                     */
+                    using ENDPOINT_KEY =
+                            std::tuple<int, uint32_t, uint32_t>;
+
+                    std::map<ENDPOINT_KEY, size_t> endpointOwners;
+
+                    for( size_t i = 0;
+                         i < net->connections.size();
+                         ++i )
                     {
-                        if( v14BusSidePoints.contains(
-                                { net->id.Value(), point.x, point.y } ) )
+                        const MODEL_CONNECTION& connection =
+                                net->connections[i];
+
+                        for( const MODEL_CONNECTION_ENDPOINT& endpoint :
+                             connection.endpoints )
                         {
-                            continue;
+                            std::optional<ENDPOINT_KEY> key;
+
+                            if( endpoint.kind
+                                    == MODEL_ENDPOINT_KIND::PIN
+                                && endpoint.placement
+                                && endpoint.pin )
+                            {
+                                key = ENDPOINT_KEY{
+                                    0,
+                                    endpoint.placement->id.Value(),
+                                    endpoint.pin->id.Value()
+                                };
+                            }
+                            else
+                            {
+                                auto rawProperty =
+                                        std::ranges::find_if(
+                                                endpoint.properties,
+                                                []( const SOURCE_PROPERTY& property )
+                                                {
+                                                    return property.name.text
+                                                           == wxS( "raw_endpoint_handle" );
+                                                } );
+
+                                if( rawProperty
+                                    != endpoint.properties.end() )
+                                {
+                                    unsigned long raw = 0;
+
+                                    if( !rawProperty->value.text.ToULong(
+                                                &raw ) )
+                                    {
+                                        THROW_IO_ERROR(
+                                                FormatParserError(
+                                                        endpoint.source,
+                                                        wxS( "V000D native endpoint handle is invalid" ) ) );
+                                    }
+
+                                    key = ENDPOINT_KEY{
+                                        1,
+                                        static_cast<uint32_t>( raw ),
+                                        0
+                                    };
+                                }
+                            }
+
+                            if( !key )
+                            {
+                                THROW_IO_ERROR(
+                                        FormatParserError(
+                                                endpoint.source,
+                                                wxS( "V000D connection endpoint lacks native identity" ) ) );
+                            }
+
+                            auto [previous, inserted] =
+                                    endpointOwners.emplace(
+                                            *key,
+                                            i );
+
+                            if( !inserted )
+                            {
+                                v14Parent[v14FindRoot( i )] =
+                                        v14FindRoot(
+                                                previous->second );
+                            }
                         }
+                    }
+                }
+                else
+                {
+                    // Legacy v6 behavior: connectivity is still reconstructed
+                    // from proven shared source vertices.
+                    std::map<std::pair<int64_t, int64_t>, size_t>
+                            pointOwners;
 
-                        auto [previous, inserted] = pointOwners.emplace(
-                                std::make_pair( point.x, point.y ), i );
+                    for( size_t i = 0;
+                         i < net->connections.size();
+                         ++i )
+                    {
+                        for( const SOURCE_POINT& point :
+                             net->connections[i].vertices )
+                        {
+                            if( v14BusSidePoints.contains(
+                                    { net->id.Value(),
+                                      point.x,
+                                      point.y } ) )
+                            {
+                                continue;
+                            }
 
-                        if( !inserted )
-                            v14Parent[v14FindRoot( i )] = v14FindRoot( previous->second );
+                            auto [previous, inserted] =
+                                    pointOwners.emplace(
+                                            std::make_pair(
+                                                    point.x,
+                                                    point.y ),
+                                            i );
+
+                            if( !inserted )
+                            {
+                                v14Parent[v14FindRoot( i )] =
+                                        v14FindRoot(
+                                                previous->second );
+                            }
+                        }
                     }
                 }
 

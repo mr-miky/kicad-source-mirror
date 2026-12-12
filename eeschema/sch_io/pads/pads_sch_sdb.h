@@ -57,6 +57,11 @@ struct SCH_SDB_BLOCK
     uint32_t           count = 0;
     uint32_t           stride = 0;
 
+    // Absolute source offset of the record which describes this block when
+    // such a record exists.  Legacy v6-v8 SHEET blocks use this to retain
+    // their 48-byte outer sheet-index record.
+    size_t             sourceRecordOffset = 0;
+
     size_t End() const { return offset + bytes; }
 };
 
@@ -100,6 +105,8 @@ public:
     size_t                               FooterOffset() const { return m_footerOffset; }
 
 private:
+    void              parseEarlyLegacy();
+    void              parseMiddleLegacy();
     void              parseHeader();
     void              parseDirectory();
     void              verifyFooter();
