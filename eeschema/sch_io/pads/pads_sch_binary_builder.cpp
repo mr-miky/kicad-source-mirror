@@ -42,6 +42,7 @@
 #include <sch_sheet_path.h>
 #include <sch_symbol.h>
 #include <sch_text.h>
+#include <font/glyph_types.h>
 #include <schematic.h>
 #include <schematic_settings.h>
 #include <io/pads/pads_attribute_mapper.h>
@@ -80,7 +81,7 @@ namespace PADS_SCH_BINARY
 namespace
 {
 
-    thread_local KIFONT::FONT* g_padsV9StrokeFont = nullptr;
+    thread_local KIFONT::FONT* g_padsStrokeFont = nullptr;
 
 
     bool isValidatedPadsStrokeText( const wxString& aText )
@@ -98,12 +99,16 @@ namespace
     }
 
 
-    KIFONT::FONT* preparePadsV9StrokeFont(
+    KIFONT::FONT* preparePadsStrokeFont(
             const PADS_SCH_MODEL& aModel,
             std::vector<PARSER_DIAGNOSTIC>& aDiagnostics )
     {
-        if( aModel.version != 0x0009 )
+        if( aModel.version != 0x0006
+            && aModel.version != 0x0009
+            && aModel.version != 0x000D )
+        {
             return nullptr;
+        }
 
         wxFileName fontPath;
 
@@ -186,28 +191,24 @@ namespace
         aDiagnostics.emplace_back(
                 RPT_SEVERITY_INFO,
                 aModel.source,
-                wxS( "Using external padsfont.fnt for PADS Logic V9 stroke text" ) );
-
-        wxLogMessage(
-                wxS( "PADS V9: using external padsfont.fnt: %s" ),
-                fontPath.GetFullPath() );
+                wxS( "Using external padsfont.fnt for PADS Logic stroke text fitting" ) );
 
         return font;
     }
 
 
-    class PADS_V9_FONT_SCOPE
+    class PADS_STROKE_FONT_SCOPE
     {
     public:
-        explicit PADS_V9_FONT_SCOPE( KIFONT::FONT* aFont ) :
-                m_previous( g_padsV9StrokeFont )
+        explicit PADS_STROKE_FONT_SCOPE( KIFONT::FONT* aFont ) :
+                m_previous( g_padsStrokeFont )
         {
-            g_padsV9StrokeFont = aFont;
+            g_padsStrokeFont = aFont;
         }
 
-        ~PADS_V9_FONT_SCOPE()
+        ~PADS_STROKE_FONT_SCOPE()
         {
-            g_padsV9StrokeFont = m_previous;
+            g_padsStrokeFont = m_previous;
         }
 
     private:
@@ -477,31 +478,173 @@ namespace
     }
 
 
+    // Measure actual stroke geometry rather than nominal font metrics.
+    // The returned extents exclude stroke thickness.
+    VECTOR2D strokeGlyphExtents(
+            KIFONT::FONT* aFont,
+            const wxString& aText,
+            const VECTOR2I& aSize,
+            bool aBold,
+            bool aItalic )
+    {
+        if( !aFont || !aFont->IsStroke() )
+            return VECTOR2D( 0, 0 );
+
+        TEXT_STYLE_FLAGS style = 0;
+
+        if( aBold )
+            style |= TEXT_STYLE::BOLD;
+
+        if( aItalic )
+            style |= TEXT_STYLE::ITALIC;
+
+        std::vector<std::unique_ptr<KIFONT::GLYPH>> glyphs;
+
+        aFont->GetTextAsGlyphs(
+                nullptr, &glyphs, aText, aSize,
+                VECTOR2I(), ANGLE_0, false,
+                VECTOR2I(), style );
+
+        bool initialized = false;
+        double minX = 0.0;
+        double maxX = 0.0;
+        double minY = 0.0;
+        double maxY = 0.0;
+
+        for( const auto& glyph : glyphs )
+        {
+            if( !glyph->IsStroke() )
+                continue;
+
+            const auto& stroke =
+                    static_cast<const KIFONT::STROKE_GLYPH&>( *glyph );
+
+            for( const auto& polyline : stroke )
+            {
+                for( const VECTOR2D& point : polyline )
+                {
+                    if( !initialized )
+                    {
+                        minX = maxX = point.x;
+                        minY = maxY = point.y;
+                        initialized = true;
+                    }
+                    else
+                    {
+                        minX = std::min( minX, point.x );
+                        maxX = std::max( maxX, point.x );
+                        minY = std::min( minY, point.y );
+                        maxY = std::max( maxY, point.y );
+                    }
+                }
+            }
+        }
+
+        return VECTOR2D( maxX - minX, maxY - minY );
+    }
+
+
+    // Fit Newstroke to the actual geometry of the PADS stroke glyphs.
+    VECTOR2I fittedStrokeTextSize(
+            const wxString& text,
+            const MODEL_TEXT_PRESENTATION& aPresentation )
+    {
+        const VECTOR2I fallback =
+                PADS_SCH_BINARY_BUILDER::TextSize( aPresentation );
+
+        const int nativeSize = toIU( aPresentation.height );
+
+        if( !g_padsStrokeFont
+            || hasSystemFace( aPresentation )
+            || nativeSize <= 0
+            || text.IsEmpty()
+            || !isValidatedPadsStrokeText( text )
+            || text.Contains( wxS( "${" ) ) )
+        {
+            return fallback;
+        }
+
+        const bool bold = aPresentation.bold;
+        const bool italic = aPresentation.italic;
+
+        KIFONT::FONT* newstroke =
+                KIFONT::FONT::GetFont( wxEmptyString );
+
+        const VECTOR2I nominal( nativeSize, nativeSize );
+
+        // Raw glyph extraction is restricted to plain single-line text.
+        if( text.Contains( wxS( "\n" ) )
+            || text.Contains( wxS( "~{" ) )
+            || text.Contains( wxS( "^{" ) )
+            || text.Contains( wxS( "_{" ) ) )
+        {
+            return fallback;
+        }
+
+
+        const VECTOR2D target = strokeGlyphExtents(
+                g_padsStrokeFont, text, nominal, bold, italic );
+
+        VECTOR2I size = nominal;
+
+        for( int iteration = 0; iteration < 6; ++iteration )
+        {
+            const VECTOR2D current = strokeGlyphExtents(
+                    newstroke, text, size, bold, italic );
+
+            const int nextX =
+                    target.x > 0.0 && current.x > 0.0
+                    ? KiROUND( double( size.x ) * target.x / current.x )
+                    : size.x;
+
+            const int nextY =
+                    target.y > 0.0 && current.y > 0.0
+                    ? KiROUND( double( size.y ) * target.y / current.y )
+                    : size.y;
+
+            const VECTOR2I next( nextX, nextY );
+
+            if( next.x <= 0 || next.y <= 0 )
+                return fallback;
+
+            if( next == size )
+                break;
+
+            size = next;
+        }
+
+        if( target.x <= 0.0 && target.y <= 0.0 )
+            return fallback;
+
+        return size;
+
+    }
+
+
+    void fitNewstrokeToPadsText(
+            EDA_TEXT* aText,
+            const MODEL_TEXT_PRESENTATION& aPresentation )
+    {
+        aText->SetFont( KIFONT::FONT::GetFont( wxEmptyString ) );
+        aText->SetTextSize(
+                fittedStrokeTextSize(
+                        aText->GetText(), aPresentation ) );
+    }
+
+
     void applyTextPresentation(
             EDA_TEXT* aText, const MODEL_TEXT_PRESENTATION& aPresentation, bool aVisible,
             std::vector<PARSER_DIAGNOSTIC>& aDiagnostics )
     {
         const bool usePadsStrokeFont =
                 !hasSystemFace( aPresentation )
-                && g_padsV9StrokeFont
+                && g_padsStrokeFont
                 && isValidatedPadsStrokeText( aText->GetText() );
 
         if( aPresentation.height > 0 )
         {
             VECTOR2I textSize =
                     PADS_SCH_BINARY_BUILDER::TextSize( aPresentation );
-
-            // The 0.72 horizontal calibration belongs to the Newstroke
-            // fallback.  The native PADS font already carries its own
-            // horizontal glyph metrics and advance widths.
-            if( usePadsStrokeFont )
-            {
-                const int nativeSize =
-                        toIU( aPresentation.height );
-
-                textSize.x = nativeSize;
-                textSize.y = nativeSize;
-            }
 
             aText->SetTextSize( textSize );
         }
@@ -515,6 +658,7 @@ namespace
         if( aPresentation.width > 0 )
             aText->SetTextThickness( toIU( aPresentation.width ) );
 
+
         if( hasSystemFace( aPresentation ) )
         {
             aText->SetFont(
@@ -525,7 +669,7 @@ namespace
         }
         else if( usePadsStrokeFont )
         {
-            aText->SetFont( g_padsV9StrokeFont );
+            fitNewstrokeToPadsText( aText, aPresentation );
         }
 
         // PADS gives the rendered stroke; run it back through the bold factor once the face is
@@ -637,9 +781,10 @@ namespace
     }
 
 
-    bool isV000DEllipticalArc( const MODEL_GRAPHIC& aGraphic )
+    bool isPolarEllipticalArc( const MODEL_GRAPHIC& aGraphic )
     {
-        if( aGraphic.source.version != 0x000D
+        if( ( aGraphic.source.version != 0x000D
+              && aGraphic.source.version != 0x0009 )
             || aGraphic.kind != MODEL_GRAPHIC_KIND::ARC )
         {
             return false;
@@ -739,12 +884,12 @@ namespace
         default: shapeType = SHAPE_T::POLY; break;
         }
 
-        if( isV000DEllipticalArc( aGraphic ) )
+        if( isPolarEllipticalArc( aGraphic ) )
             shapeType = SHAPE_T::POLY;
 
         auto shape = std::make_unique<SCH_SHAPE>( shapeType, aPageCoordinates ? LAYER_NOTES : LAYER_DEVICE );
 
-        if( isV000DEllipticalArc( aGraphic ) )
+        if( isPolarEllipticalArc( aGraphic ) )
         {
             for( const SOURCE_POINT& point : ellipticalArcPoints( aGraphic ) )
                 shape->AddPoint( convert( point ) );
@@ -756,11 +901,42 @@ namespace
         }
         else if( aGraphic.kind == MODEL_GRAPHIC_KIND::CIRCLE && aGraphic.points.size() >= 2 )
         {
-            SOURCE_POINT center;
-            center.x = ( aGraphic.points[0].x + aGraphic.points[1].x ) / 2;
-            center.y = ( aGraphic.points[0].y + aGraphic.points[1].y ) / 2;
-            shape->SetStart( convert( center ) );
-            shape->SetEnd( convert( aGraphic.points[0] ) );
+            if( aGraphic.source.version == 0x0009
+                || aGraphic.source.version == 0x000D )
+            {
+                const SOURCE_POINT& first = aGraphic.points[0];
+                const SOURCE_POINT& second = aGraphic.points[1];
+
+                // Preserve fractional half-mils until final IU conversion.
+                const double cx =
+                        ( static_cast<double>( first.x ) + second.x ) / 2.0;
+                const double cy =
+                        ( static_cast<double>( first.y ) + second.y ) / 2.0;
+
+                const double radius =
+                        std::hypot( static_cast<double>( second.x ) - first.x,
+                                    static_cast<double>( second.y ) - first.y )
+                        / 2.0;
+
+                const int cxIU = schIUScale.MilsToIU( cx / 2.0 );
+                const int cyIU = schIUScale.MilsToIU( cy / 2.0 );
+                const int radiusIU = schIUScale.MilsToIU( radius / 2.0 );
+
+                const VECTOR2I center(
+                        cxIU,
+                        aPageCoordinates ? aPageHeight - cyIU : -cyIU );
+
+                shape->SetStart( center );
+                shape->SetEnd( center + VECTOR2I( radiusIU, 0 ) );
+            }
+            else
+            {
+                SOURCE_POINT center;
+                center.x = ( aGraphic.points[0].x + aGraphic.points[1].x ) / 2;
+                center.y = ( aGraphic.points[0].y + aGraphic.points[1].y ) / 2;
+                shape->SetStart( convert( center ) );
+                shape->SetEnd( convert( aGraphic.points[0] ) );
+            }
         }
         else if( aGraphic.kind == MODEL_GRAPHIC_KIND::ARC && aGraphic.points.size() >= 2 )
         {
@@ -815,7 +991,9 @@ namespace
                 aGraphic.presentation.visible,
                 aDiagnostics );
 
-        if( aGraphic.source.version != 0x0009 )
+        constexpr bool CENTER_V9_EMBEDDED_TEXT = true;
+
+        if( aGraphic.source.version != 0x0009 || CENTER_V9_EMBEDDED_TEXT )
         {
             // PADS anchors embedded symbol text by a justified point on the
             // rendered text cell.  KiCad keeps library text right-reading as
@@ -920,7 +1098,10 @@ namespace
     }
 
 
-    std::unique_ptr<LIB_SYMBOL> makePadsPowerLibrary( const MODEL_LABEL& aLabel )
+    std::unique_ptr<LIB_SYMBOL> makePadsPowerLibrary(
+            const MODEL_LABEL& aLabel,
+            const MODEL_SYMBOL_DEFINITION* aDefinition,
+            std::vector<PARSER_DIAGNOSTIC>& aDiagnostics )
     {
         wxString name;
 
@@ -944,6 +1125,49 @@ namespace
         if( !symbol )
             return nullptr;
 
+        if( aLabel.source.version == 0x0006 && aDefinition )
+        {
+            // Keep mandatory fields and the electrical power pin.
+            // Replace only the synthetic graphical representation.
+            std::vector<SCH_ITEM*> syntheticGraphics;
+
+            for( SCH_ITEM& item : symbol->GetDrawItems() )
+            {
+                if( item.Type() == SCH_SHAPE_T
+                    || item.Type() == SCH_TEXT_T )
+                {
+                    syntheticGraphics.push_back( &item );
+                }
+            }
+
+            for( SCH_ITEM* item : syntheticGraphics )
+                symbol->RemoveDrawItem( item );
+
+            for( const MODEL_GRAPHIC& graphic : aDefinition->graphics )
+            {
+                if( graphic.kind == MODEL_GRAPHIC_KIND::TEXT )
+                {
+                    auto text = makeGraphicText(
+                            graphic, aDiagnostics );
+
+                    text->SetUnit( 0 );
+                    symbol->AddDrawItem( text.release() );
+                }
+                else
+                {
+                    auto shape = makeShape( graphic, false, 0 );
+
+                    shape->SetUnit( 0 );
+                    symbol->AddDrawItem( shape.release() );
+                }
+            }
+
+            // Distinct native definitions must not share a library ID.
+            name += wxString::Format(
+                    wxS( "_V6_%u" ),
+                    aDefinition->id.Value() );
+        }
+
         // Keep the binary import's private library identifier stable.
         symbol->SetName( name );
         return symbol;
@@ -966,14 +1190,18 @@ namespace
     }
 
 
-    std::unique_ptr<SCH_SYMBOL> makePowerSymbol( const MODEL_LABEL& aLabel, const SCH_SHEET_PATH& aPath,
+    std::unique_ptr<SCH_SYMBOL> makePowerSymbol( const MODEL_LABEL& aLabel,
+                                                 const MODEL_SYMBOL_DEFINITION* aDefinition,
+                                                 const SCH_SHEET_PATH& aPath,
                                                  int aPageHeight, int aOrdinal,
                                                  std::vector<PARSER_DIAGNOSTIC>& aDiagnostics )
     {
         // PADS off-page mirror flags require a mutable symbol orientation.
         int orientation = padsPowerOrientation( aLabel );
 
-        std::unique_ptr<LIB_SYMBOL> library = makePadsPowerLibrary( aLabel );
+        std::unique_ptr<LIB_SYMBOL> library =
+                makePadsPowerLibrary(
+                        aLabel, aDefinition, aDiagnostics );
 
         if( !library )
             THROW_IO_ERROR( FormatParserError( aLabel.source, wxS( "could not construct power symbol" ) ) );
@@ -989,6 +1217,15 @@ namespace
         // symbolAngle is already the final PADS power/ground orientation:
         // the binary parser has folded the OFFPAGE mirror flags into it.
         // Applying those flags again here would mirror the symbol twice.
+        if( aLabel.source.version == 0x0006 )
+        {
+            if( aLabel.offpageMirrorFlags & 1 )
+                orientation |= SYM_MIRROR_Y;
+
+            if( aLabel.offpageMirrorFlags & 2 )
+                orientation |= SYM_MIRROR_X;
+        }
+
         symbol->SetOrientation( orientation );
         const wxString reference = wxString::Format( wxS( "#PWR%04d" ), aOrdinal );
         symbol->SetRef( &aPath, reference );
@@ -2159,7 +2396,18 @@ namespace
                 if( graphic.angle != 0 )
                     output << ") (rotate " << static_cast<double>( graphic.angle ) / 10.0;
 
-                const VECTOR2I size = PADS_SCH_BINARY_BUILDER::TextSize( graphic.presentation );
+                VECTOR2I size =
+                        PADS_SCH_BINARY_BUILDER::TextSize(
+                                graphic.presentation );
+
+                // Fit literal text only. Title fields and worksheet
+                // variables may change after the schematic is imported.
+                if( worksheetText( graphic.text.text, aSheet, titleVariables )
+                    == quoteWorksheetText( graphic.text.text ) )
+                {
+                    size = fittedStrokeTextSize(
+                            graphic.text.text, graphic.presentation );
+                }
                 output << ") (font";
 
                 if( hasSystemFace( graphic.presentation ) )
@@ -2225,7 +2473,7 @@ namespace
                 continue;
             }
 
-            if( isV000DEllipticalArc( graphic ) )
+            if( isPolarEllipticalArc( graphic ) )
             {
                 const auto points = ellipticalArcPoints( graphic );
 
@@ -3945,8 +4193,15 @@ namespace
 
             case MODEL_LABEL_KIND::GROUND:
             case MODEL_LABEL_KIND::POWER:
-                item = makePowerSymbol( label, aPath, pageHeight, aStaged.nextPowerOrdinal++,
-                                        aStaged.result.diagnostics );
+                item = makePowerSymbol(
+                        label,
+                        label.source.version == 0x0006
+                                && label.definition.id.IsValid()
+                                ? &definitionById( aIndex, label.definition.id )
+                                : nullptr,
+                        aPath, pageHeight,
+                        aStaged.nextPowerOrdinal++,
+                        aStaged.result.diagnostics );
                 ++aStaged.result.counts.symbols;
                 break;
 
@@ -4115,16 +4370,6 @@ namespace
             // free text that is actually rendered with the native PADS stroke
             // font.  Newstroke fallback and all other text classes retain
             // their existing dimensions.
-            if( g_padsV9StrokeFont
-                && text->GetFont() == g_padsV9StrokeFont )
-            {
-                const VECTOR2I size = text->GetTextSize();
-
-                text->SetTextSize(
-                        VECTOR2I(
-                                KiROUND( size.x * 1.125 ),
-                                KiROUND( size.y * 0.920 ) ) );
-            }
 
             aScreen->Append( text.get() );
             text.release();
@@ -4580,13 +4825,13 @@ BUILD_RESULT PADS_SCH_BINARY_BUILDER::Build( const PADS_SCH_MODEL& aModel, SCHEM
     MODEL_INDEX      modelIndex( aModel );
     STAGED_SCHEMATIC staged;
 
-    KIFONT::FONT* padsV9StrokeFont =
-            preparePadsV9StrokeFont(
+    KIFONT::FONT* padsStrokeFont =
+            preparePadsStrokeFont(
                     aModel,
                     staged.result.diagnostics );
 
-    PADS_V9_FONT_SCOPE padsV9FontScope(
-            padsV9StrokeFont );
+    PADS_STROKE_FONT_SCOPE padsStrokeFontScope(
+            padsStrokeFont );
 
     staged.result.counts.sheets = aModel.sheets.size();
     staged.connectionGraph = std::make_unique<CONNECTION_GRAPH>( aSchematic );
@@ -5012,8 +5257,10 @@ VECTOR2I PADS_SCH_BINARY_BUILDER::TextSize( const MODEL_TEXT_PRESENTATION& aPres
     //
     // This restores the visual calibration previously used by the
     // binary importer before TextSize() was centralized.
-    constexpr double PADS_BINARY_STROKE_TEXT_WIDTH_SCALE  = 0.72;
-    constexpr double PADS_BINARY_STROKE_TEXT_HEIGHT_SCALE = 0.68;
+    // Fallback calibrated against actual PADS stroke glyph geometry.
+    // Median factors from 742 distinct strings: X=0.5975, Y=0.6563.
+    constexpr double PADS_BINARY_STROKE_TEXT_WIDTH_SCALE  = 0.60;
+    constexpr double PADS_BINARY_STROKE_TEXT_HEIGHT_SCALE = 0.65625;
 
     return {
         KiROUND( height * PADS_BINARY_STROKE_TEXT_WIDTH_SCALE ),

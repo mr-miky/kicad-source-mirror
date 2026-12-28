@@ -389,6 +389,7 @@ namespace
         return aLeft.kind == aRight.kind && aLeft.text.text == aRight.text.text && aLeft.lineStyle == aRight.lineStyle
                && aLeft.strokeWidth == aRight.strokeWidth && aLeft.fill == aRight.fill
                && samePresentationValue( aLeft.presentation, aRight.presentation ) && aLeft.angle == aRight.angle
+               && aLeft.arcStartAngle == aRight.arcStartAngle
                && aLeft.arcSweepAngle == aRight.arcSweepAngle && aLeft.arcClockwise == aRight.arcClockwise
                && samePointValue( aLeft.arcCenter, aRight.arcCenter )
                && samePointValue( aLeft.arcBoundsStart, aRight.arcBoundsStart )
@@ -3114,14 +3115,26 @@ namespace
 
             label.symbolVariant = variant;
 
-            /*
-             * Walker validates the numeric OFFPAGE rotation/mirror fields,
-             * but does not claim a new matrix-composition proof here.
-             * Preserve the exact numeric rotation for the existing builder.
-             */
-            label.symbolAngle =
-                    NormalizeAngle(
-                            static_cast<int>( rotation ) );
+            // Preserve the OFFPAGE rotation and apply the power/ground
+            // mirror convention used by the later PADS binary versions.
+            int symbolAngle =
+                    NormalizeAngle( static_cast<int>( rotation ) );
+
+            // POWER/GROUND retains the native rotation. Its complete
+            // rotation/mirror transform is applied by the builder.
+            if( kind == MODEL_LABEL_KIND::GLOBAL )
+            {
+                // Ordinary OFFPAGE decals use the OSR mirror convention.
+                if( mirror & 1 )
+                    symbolAngle = NormalizeAngle( 1800 - symbolAngle );
+
+                if( mirror & 2 )
+                    symbolAngle = NormalizeAngle( -symbolAngle );
+            }
+
+            label.symbolAngle = symbolAngle;
+            label.angle = symbolAngle;
+            label.offpageMirrorFlags = mirror;
 
             label.globalNetRecordIndex =
                     static_cast<uint32_t>(
@@ -8044,7 +8057,7 @@ namespace
                                 sourceAt( aSourceName, aModel.version, wxS( "page arc" ), 6, arcRecord, arcOffset,
                                           SYMBOL_ARC_BYTES, static_cast<int>( aSheetIndex ) );
                         graphic.kind = MODEL_GRAPHIC_KIND::ARC;
-                        if( aModel.version == 0x000D )
+                        if( aModel.version == 0x000D || aModel.version == 0x0009 )
                         {
                             graphic.arcStartAngle = aCursor.U16At( arcOffset );
                             const int sweep = static_cast<int16_t>(
@@ -8182,7 +8195,32 @@ namespace
                                                             && ( aPoint.y == minY.y || aPoint.y == maxY.y );
                                                  } );
 
-                    if( cornersOnly )
+                    // A closed path visiting bounding-box corners
+                    // is not necessarily a rectangle (e.g. 4066).
+                    bool rectangular = cornersOnly
+                                       && minX.x != maxX.x
+                                       && minY.y != maxY.y;
+
+                    bool previousHorizontal = false;
+
+                    for( size_t i = 1; rectangular && i < graphic.points.size(); ++i )
+                    {
+                        const SOURCE_POINT& a = graphic.points[i - 1];
+                        const SOURCE_POINT& b = graphic.points[i];
+
+                        const bool horizontal = a.y == b.y && a.x != b.x;
+                        const bool vertical = a.x == b.x && a.y != b.y;
+
+                        if( ( !horizontal && !vertical )
+                            || ( i > 1 && horizontal == previousHorizontal ) )
+                        {
+                            rectangular = false;
+                        }
+
+                        previousHorizontal = horizontal;
+                    }
+
+                    if( rectangular )
                     {
                         graphic.kind = MODEL_GRAPHIC_KIND::RECTANGLE;
                         graphic.points = { { minX.x, minY.y, graphicSource }, { maxX.x, maxY.y, graphicSource } };
@@ -8203,7 +8241,7 @@ namespace
                     SOURCE_PROVENANCE arcSource =
                             sourceAt( aSourceName, aModel.version, wxS( "symbol arc" ), 6, arcRecord, arcOffset,
                                       SYMBOL_ARC_BYTES, static_cast<int>( aSheetIndex ) );
-                    if( aModel.version == 0x000D )
+                    if( aModel.version == 0x000D || aModel.version == 0x0009 )
                     {
                         graphic.arcStartAngle = aCursor.U16At( arcOffset );
                         const int sweep = static_cast<int16_t>(
