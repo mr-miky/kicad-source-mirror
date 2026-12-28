@@ -1247,13 +1247,31 @@ namespace
                 value->SetPosition( symbol->GetPosition()
                                     + localPoint( aLabel.textOffset ) );
                 // NETNAMES stores the authored text angle independently from
-                // the OFFPAGE/power-symbol orientation.  SCH_FIELD keeps text
-                // readable across 180-degree parent symbol rotations, so do
-                // not subtract the power-symbol angle here.
-                value->SetTextAngle(
-                        EDA_ANGLE( aLabel.textAngle, TENTHS_OF_A_DEGREE_T ) );
+                // the OFFPAGE/power-symbol orientation.
+                EDA_ANGLE textAngle( aLabel.textAngle, TENTHS_OF_A_DEGREE_T );
+
+                // SCH_FIELD::GetDrawRotation swaps horizontal and vertical
+                // text when the parent symbol transform exchanges axes.
+                // Preserve the absolute V000D NETNAMES text orientation.
+                if( aLabel.source.version == 0x000D
+                    && symbol->GetTransform().y1 )
+                {
+                    textAngle = textAngle.IsHorizontal()
+                                        ? ANGLE_VERTICAL
+                                        : ANGLE_HORIZONTAL;
+                }
+
+                value->SetTextAngle( textAngle );
                 applyTextPresentation( value, aLabel.presentation,
                                        aLabel.presentation.visible, aDiagnostics );
+
+                // NETNAMES justification is expressed in the
+                // authored text frame, not the parent symbol frame.
+                if( aLabel.source.version == 0x000D )
+                {
+                    value->SetEffectiveHorizJustify( value->GetHorizJustify() );
+                    value->SetEffectiveVertJustify( value->GetVertJustify() );
+                }
             }
             else if( aLabel.hasDefaultPresentation )
             {
