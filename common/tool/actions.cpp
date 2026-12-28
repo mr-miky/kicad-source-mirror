@@ -154,7 +154,7 @@ TOOL_ACTION ACTIONS::teamPartCancelRevision( TOOL_ACTION_ARGS()
 TOOL_ACTION ACTIONS::teamPartReleaseClaim( TOOL_ACTION_ARGS()
         .Name( "common.Control.teamPartReleaseClaim" )
         .Scope( AS_GLOBAL )
-        .FriendlyName( _( "Release Editing Claim..." ) )
+        .FriendlyName( _( "Clear Editing Claim..." ) )
         .Tooltip( _( "Remove a teammate's editing claim on the part, telling them why" ) ) );
 
 TOOL_ACTION ACTIONS::teamPartRelease( TOOL_ACTION_ARGS()
@@ -792,17 +792,17 @@ TOOL_ACTION ACTIONS::zoomRedraw( TOOL_ACTION_ARGS()
         .Icon( BITMAPS::refresh ) );
 
 TOOL_ACTION ACTIONS::zoomFitScreen( TOOL_ACTION_ARGS()
-        .Name( "common.Control.zoomFitScreen" )
-        .Scope( AS_GLOBAL )
+                                            .Name( "common.Control.zoomFitScreen" )
+                                            .Scope( AS_GLOBAL )
 #if defined( __WXMAC__ )
-        .DefaultHotkey( MD_CTRL + '0' )
+                                            .DefaultHotkey( MD_CTRL + '0' )
 #else
-        .DefaultHotkey( WXK_HOME )
+                                            .DefaultHotkey( WXK_HOME )
 #endif
-        .LegacyHotkeyName( "Zoom Auto" )
-        .FriendlyName( _( "Zoom to Fit" ) )
-        .Tooltip( _( "Zoom to worksheet area if exists or edited object" ) )
-        .Icon( BITMAPS::zoom_fit_in_page ) );
+                                            .LegacyHotkeyName( "Zoom Auto" )
+                                            .FriendlyName( _( "Zoom to Fit" ) )
+                                            .Tooltip( _( "Zoom to drawing sheet area if exists or edited object" ) )
+                                            .Icon( BITMAPS::zoom_fit_in_page ) );
 
 TOOL_ACTION ACTIONS::zoomFitObjects( TOOL_ACTION_ARGS()
         .Name( "common.Control.zoomFitObjects" )

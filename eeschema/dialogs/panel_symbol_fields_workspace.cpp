@@ -61,10 +61,6 @@ enum COLUMN
     COL_COUNT
 };
 
-/// Members per Resolve request, as the contract allows; the rest follow in later requests
-constexpr size_t MAX_RESOLVE = 1000;
-
-
 /// One sentence for a failed read; the backend's reason may lack its own full stop
 wxString readFailure( const wxString& aWhat, const MDW_RESULT& aResult, const wxString& aSourceName )
 {
@@ -283,8 +279,9 @@ void PANEL_SYMBOL_FIELDS_WORKSPACE::resolveParts()
         }
     }
 
-    if( unresolved.size() > MAX_RESOLVE )
-        unresolved.resize( MAX_RESOLVE );
+    // The rest follow in later requests
+    if( unresolved.size() > MDW_MAX_RESOLVE_MEMBERS )
+        unresolved.resize( MDW_MAX_RESOLVE_MEMBERS );
 
     if( unresolved.empty() || !m_source->Has( MDW_CAPABILITY_GROUP::PARTS ) )
     {
@@ -523,13 +520,13 @@ void PANEL_SYMBOL_FIELDS_WORKSPACE::fetchActivity()
 void PANEL_SYMBOL_FIELDS_WORKSPACE::fetchEcoActivity()
 {
     // A missing sentence would read as no change orders, so a failed read says so
-    m_ecoOp = MdwReadAllPages<kiapi::mdw::Eco>(
-            [this]( const MDW_PAGE& aPage, MDW_DONE<MDW_PAGED<kiapi::mdw::Eco>> aDone )
+    m_ecoOp = MdwReadAllPages<kicad::mdw::Eco>(
+            [this]( const MDW_PAGE& aPage, MDW_DONE<MDW_PAGED<kicad::mdw::Eco>> aDone )
             {
                 return m_source->Ecos().List( { m_project }, false, aPage, std::move( aDone ) );
             },
             0,
-            [this]( const MDW_RESULT& aResult, const MDW_PAGED<kiapi::mdw::Eco>& aRead )
+            [this]( const MDW_RESULT& aResult, const MDW_PAGED<kicad::mdw::Eco>& aRead )
             {
                 if( !aResult.IsOk() )
                     m_ecoNote = readFailure( _( "Could not load change orders." ), aResult, m_source->Info().Name() );

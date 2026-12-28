@@ -75,7 +75,7 @@ void LIBGIT_BACKEND::Init()
 }
 
 
-void LIBGIT_BACKEND::Shutdown()
+bool LIBGIT_BACKEND::Shutdown()
 {
     // Wait for any abandoned git cleanup threads to finish before tearing
     // down libgit2.  A worker still inside libgit2 (for example, blocked on
@@ -92,17 +92,20 @@ void LIBGIT_BACKEND::Shutdown()
         wxLogTrace( KIGIT::traceKigit,
                     "LIBGIT_BACKEND::Shutdown(): %zu orphan git thread(s) did not finish within %lld ms; "
                     "skipping libgit2 shutdown",
-                    stuck, static_cast<long long>( kOrphanJoinTimeout.count() ) );
+                    stuck,
+                    static_cast<long long>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>( kOrphanJoinTimeout ).count() ) );
 
         // A stuck worker is still executing inside libgit2.  Calling
         // git_libgit2_shutdown() now would free state the worker is actively
         // reading.  Leave libgit2 initialised and let the OS reclaim
         // resources when the process exits.
 
-        return;
+        return false;
     }
 
     git_libgit2_shutdown();
+    return true;
 }
 
 
@@ -963,7 +966,6 @@ static int reachableFromRemote( git_repository* aRepo, const git_oid& aCommit, w
     if( tips.empty() )
         return 0;
 
-#if LIBGIT2_VER_MAJOR > 1 || ( LIBGIT2_VER_MAJOR == 1 && LIBGIT2_VER_MINOR >= 5 )
     int reachable = git_graph_reachable_from_any( aRepo, &aCommit, tips.data(), tips.size() );
 
     if( reachable <= 0 ) // Not reachable, or an error occurred
@@ -985,24 +987,6 @@ static int reachableFromRemote( git_repository* aRepo, const git_oid& aCommit, w
     }
 
     return 1;
-#else
-    for( size_t ii = 0; ii < tips.size(); ++ii )
-    {
-        int reachable =
-                git_oid_equal( &aCommit, &tips[ii] ) ? 1 : git_graph_descendant_of( aRepo, &tips[ii], &aCommit );
-
-        if( reachable < 0 ) // Error occurred
-            return reachable;
-
-        if( reachable > 0 )
-        {
-            aRemoteRef = names[ii];
-            return 1;
-        }
-    }
-
-    return 0;
-#endif
 }
 
 
@@ -1477,11 +1461,7 @@ bool LIBGIT_BACKEND::IsRepository( GIT_INIT_HANDLER* aHandler, const wxString& a
 
     // A repository git refuses to open is still a repository. Answering false here sends the
     // initialize path into reinitializing it.
-#if KIGIT_HAS_EOWNER
     return error == GIT_EOWNER;
-#else
-    return false;
-#endif
 }
 
 
@@ -1606,7 +1586,9 @@ bool LIBGIT_BACKEND::SetupRemote( GIT_INIT_HANDLER* aHandler, const RemoteConfig
     common->SetRemote( parsed.url );
     common->SetUsername( parsed.username.IsEmpty() ? aConfig.username : parsed.username );
     common->SetPassword( aConfig.password.IsEmpty() ? parsed.password : aConfig.password );
-    common->SetSSHKey( aConfig.sshKey );
+
+    // Every caller takes the key from a remote dialog, where none means the box was left unticked
+    common->ReplaceSSHKey( aConfig.sshKey );
 
     wxLogTrace( KIGIT::traceKigit, "Successfully set up remote origin" );
     return true;
@@ -2917,7 +2899,6 @@ git_repository* LIBGIT_BACKEND::GetRepositoryForFile( const char* aFilename, wxS
     {
         wxLogTrace( KIGIT::traceKigit, "Can't open repo for %s: %s", aFilename, KIGIT_COMMON::GetLastGitError() );
 
-#if KIGIT_HAS_EOWNER
         // Left unexplained, a repository git refuses to open looks like no repository at all.
         if( rc == GIT_EOWNER && aError )
         {
@@ -2939,7 +2920,6 @@ git_repository* LIBGIT_BACKEND::GetRepositoryForFile( const char* aFilename, wxS
                     *aTrustCommand = refusal.trustCommand;
             }
         }
-#endif
 
         return nullptr;
     }

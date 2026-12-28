@@ -68,6 +68,7 @@
 #include <notifications_manager.h>
 #include <paths.h>
 #include <pgm_base.h>
+#include <reporter.h>
 #include <design_block_library_adapter.h>
 #include <policy_keys.h>
 #include <scoped_set_reset.h>
@@ -238,7 +239,7 @@ void PGM_BASE::ExitIfTeardownUnsafe()
 {
     ExitFastIfAccessWorkerAbandoned( m_runResult );
 
-    if( m_mdw_abandoned || MdwRevisionSweepRunning() )
+    if( m_mdw_abandoned || m_git_abandoned || MdwRevisionSweepRunning() )
         KIPLATFORM::APP::TerminateWithCode( m_runResult );
 }
 
@@ -677,9 +678,6 @@ bool PGM_BASE::InitPgm( bool aHeadless, bool aIsUnitTest )
     // (if the value contains some non ASCII7 chars, the env var is not initialized)
     SetLanguage( tmp, true );
 
-    // Now that translations are available, inform the user if the OS is unsupported
-    WarnUserIfOperatingSystemUnsupported();
-
     loadCommonSettings();
 
     ReadPdfBrowserInfos();      // needs GetCommonSettings()
@@ -691,7 +689,10 @@ bool PGM_BASE::InitPgm( bool aHeadless, bool aIsUnitTest )
     GetSettingsManager().LoadProject( "" );
 
     if( commonSettings->m_Api.enable_server )
-        m_plugin_manager->ReloadPlugins();
+    {
+        std::shared_ptr<REPORTER> reporter( &WXLOG_REPORTER::GetInstance(), []( REPORTER* ) {} );
+        m_plugin_manager->ReloadPlugins( std::nullopt, reporter );
+    }
 
     // This sets the maximum tooltip display duration to 10s (up from 5) but only affects
     // Windows as other platforms display tooltips while the mouse is not moving

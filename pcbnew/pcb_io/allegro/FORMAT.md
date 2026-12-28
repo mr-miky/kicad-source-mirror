@@ -117,7 +117,7 @@ have 24 descriptors starting at offset 0x60.
 
 | Pos | Field               | Contents | Notes |
 |-----|---------------------|----------|-------|
-| 0   | m_LL_0x04           | 0x04 net assignments | Usually empty. Assignments are reached per net through NET.m_Assignment instead. |
+| 0   | m_LL_0x04_Unassigned | 0x04 net assignments | Holds assignments for items on no net. Empty when the board has no such items. Assignments on a net are reached through NET.m_Assignment instead.
 | 1   | m_LL_0x06           | 0x06 component definitions | |
 | 2   | m_LL_0x0C           | 0x0C pin definitions | |
 | 3   | m_LL_Shapes         | 0x28 shapes | |
@@ -157,7 +157,7 @@ have 24 descriptors starting at offset 0x60.
 | 0x0A | BLK_0x0A_DRC            | DRC error marker                     |
 | 0x0C | BLK_0x0C                | Pin definition                       |
 | 0x0D | BLK_0x0D_PAD            | Pad geometry and placement           |
-| 0x0E | BLK_0x0E                | Shape/fill segment                   |
+| 0x0E | BLK_0x0E                | Filled rectangle shape               |
 | 0x0F | BLK_0x0F                | Function slot reference              |
 | 0x10 | BLK_0x10                | Function instance reference          |
 | 0x11 | BLK_0x11                | Pin name                             |
@@ -172,11 +172,11 @@ have 24 descriptors starting at offset 0x60.
 | 0x1D | BLK_0x1D                | Physical constraint set (see below)  |
 | 0x1E | BLK_0x1E                | Signal integrity model (IBIS data)   |
 | 0x1F | BLK_0x1F                | Linked list connector (empty)        |
-| 0x20 | BLK_0x20_UNKNOWN        | Unknown                              |
+| 0x20 | BLK_0x20_HATCH          | Hatch fill style (one per direction) |
 | 0x21 | BLK_0x21                | Headered block (rules, stackup)      |
 | 0x22 | BLK_0x22                | Unknown                              |
 | 0x23 | BLK_0x23_RATLINE        | Ratsnest line                        |
-| 0x24 | BLK_0x24_RECT           | Rectangle shape                      |
+| 0x24 | BLK_0x24_RECT           | Unfilled rectangle shape             |
 | 0x26 | BLK_0x26                | Group indirection (groups, fills)    |
 | 0x27 | BLK_0x27                | Constraint manager cross-ref table   |
 | 0x28 | BLK_0x28_SHAPE          | Polygon shape (zones, fills, pads)   |
@@ -219,7 +219,7 @@ horizontally/diagonally/vertically oriented segments respectively.
 The parent field can be:
 * 0x05: Track
 * 0x14: Graphics container
-* 0x20: Unknown
+* 0x20: Hatch fill style (owns its hatch lines)
 * 0x28: Polygon shape
 * 0x34: Keepout area
 
@@ -275,16 +275,20 @@ Importer rules:
 - `count == 1` or `count >= totalCu`: import as a through via
   (F_Cu to B_Cu)
 
-#### Drill Diameter
+#### Drill and Slot Dimensions
 
-The drill field location is version-dependent:
+Both header variants hold `m_DrillSize`, `m_SlotX` and `m_SlotY`, in
+internal coordinate units.
 
-- Pre-V172: `m_Drill` field directly in the padstack header, in
-  internal coordinate units (mils * divisor).
-- V172+: `m_DrillArr[4]` holds the drill width, `m_DrillArr[7]`
-  holds the drill height. For round drills, height is 0 (treated as
-  equal to width). The old `m_Drill` field still exists in V172+ but
-  does NOT contain the drill diameter.
+`m_DrillSize` is the width of the tool that makes the hole. When
+`m_SlotY` is zero, the hole is round. When it is nonzero, the hole is
+slot-shaped, and `m_DrillSize` is the slot's smaller dimension.
+
+`m_SlotX` and `m_SlotY` are the slot outline's (X, Y) in the padstack
+frame, the same frame as the copper pad component's `m_W`/`m_H`.
+
+`m_DrillMarkSizeX/Y` is the size of the drill map marker, not the size
+of any physical feature.
 
 ### Component list
 
@@ -295,23 +299,21 @@ The fixed slots are technical layers, the variable slots are stack-up layers.
 
 #### Fixed Slots (Technical Layers)
 
-The number of fixed slots varies by version: 10 for pre-V165, 10 for
-pre-V172, 21 for 172+. Verified slot assignments:
+The number of fixed slots varies by version: 10 for pre-V165, 11 for
+V165+, 21 for V172+.
 
-V165+, pre-V172 (11 fixed):
+There are a set of "fixed" slots that correspond to:'
 
-| Slot | Layer                    |
-|------|--------------------------|
-| 1    | Top solder mask (~TSM)   |
-| 6    | Top paste mask (~TPM)    |
-| 8    | Top film mask (~TFM)     |
+* Bounding box of the padstack (union of all components)
+* Solder mask layers
+* Paste mask layers
+* Film mask layer
+* Antipads for the whole padstack
+* Thermal relief for the whole padstack
+* A single component representing the padstack itself (simple pads?)
+* Route keepout for the whole padstack (V172+ only)
 
-V172+ (21 fixed):
-
-| Slot | Layer                    |
-|------|--------------------------|
-| 14   | Top solder mask (~TSM)   |
-| 15   | Bottom solder mask       |
+The slot indexes can vary by version, refer to the `SLOTS` enum.
 
 #### Per-Layer Components
 
@@ -319,6 +321,7 @@ Per-layer component order (`m_NumCompsPerLayer` entries per layer):
 - Index 0: Antipad (clearance)
 - Index 1: Thermal relief
 - Index 2: Pad shape
+- Index 3: Route keepout (V172+ only)
 
 #### Thermal Relief
 
@@ -369,6 +372,33 @@ form the polygon outline.
 Used for: zone outlines, copper fills, board outline, keepout areas,
 and custom pad shapes.
 
+### Fill Styles
+
+The shape's fill state is bit 0 of the flags word. In the `.alg` export,
+filled becomes `SHAPE` versus `POLYGON` for unfilled shapes.
+
+`m_HatchPtr` is the hatch of the fill. It is 0 when the shape has no hatch
+directions, which is true of both solid-filled and unfilled shapes. Otherwise it
+is the key of a 0x20 HATCH block.
+
+A hatched shape gets one 0x20 block per hatch direction. `m_Next` forms
+a ring of hatch blocks.
+
+Each 0x20 points to the actual line geometry, so the lines can be reconstructed
+exactly. `m_FirstSegmentPtr` heads an ordinary segment (0x15/0x16/0x17) chain
+whose segments name the 0x20 as their parent.
+
+The 0x20 payload, in order:
+
+| Field | Meaning |
+|---|---|
+| `m_FirstSegmentPtr` | key of first hatch line segment (0x15/0x16/0x17) |
+| `m_LineWidth` | width of the hatch lines |
+| `m_Spacing` | distance between hatch lines |
+| `m_Unknown1`, `m_Unknown2` | 0 in every sample |
+| `m_Unknown3` | 1 on the first direction, 3 on the second |
+| `m_Angle` | hatch angle in millidegrees: 45000 is 45 degrees |
+
 ### Zone Outlines vs Copper Fills
 
 0x28 shapes appear in these contexts:
@@ -389,16 +419,15 @@ and custom pad shapes.
    on ETCH layers). They are imported as filled PCB_SHAPE objects with the
    appropriate net assignment.
 
-   On V172+ boards, the m_Unknown2 field in 0x28 SHAPE blocks is a
-   discriminator for dynamic copper. Bit 12 (0x1000) marks shapes that
-   Allegro auto-generated (teardrops, via fillets, pad connection
-   polygons). Observed values:
+   The flags word in a 0x28 SHAPE block (`m_Flags` on V172+, `m_Flags16x`
+   before that) carries the fill state in bit 0 and a dynamic-copper marker
+   in bit 12 (0x1000). Observed values:
 
    - 0x3001: classic teardrop shapes (5 vertices, asymmetric bbox)
    - 0x1001: dynamic copper fillets at via/pad junctions
    - 0x0101: boundaries and calculated fills on tested boards
-   - 0x0001: standalone copper shapes on tested boards
-   - 0x0000: pre-V172 boards (field absent, value_or(0) returns 0)
+   - 0x0001: standalone copper shapes on tested boards, filled
+   - 0x0000: unfilled polygons
 
    The meaning of bit 0x100 is not confirmed. The importer does not use
    that bit alone to identify a fill's boundary.
@@ -421,16 +450,17 @@ To find the net for a BOUNDARY shape, follow this pointer chain:
 
 ```
 BOUNDARY 0x28 shape
-  └─ m_TablePtr (V172+) or m_TablePtr_16x (pre-V172)
-       └─ 0x2C TABLE
+  └─ m_TablePtr
+       └─ 0x2C TABLE (or a 0x26 block that resolves to one)
             └─ m_Ptr1
                  └─ 0x37 pointer array
                       └─ m_Ptrs[0] (usually)
                            └─ 0x1B NET block
 ```
 
-The table pointer is version-conditional: `m_TablePtr` exists in V172+,
-`m_TablePtr_16x` exists in pre-V172. One or the other will be populated.
+A table pointer can name a 0x26 MATCH_GROUP block rather than a 0x2C TABLE,
+which is how a fill reaches the same table as its boundary without being listed
+in the boundary's pointer array.
 
 A boundary that also belongs to a module or replicate group points at a
 0x26 group indirection instead of at its 0x2C TABLE. Its `m_MemberPtr`
@@ -554,9 +584,12 @@ A template that multiple placed instances share.
 
 ### 3D Models
 
-The 3D model assignment is a pair of string fields on the definition's
-0x03 chain. Both are comma separated and both are optional; a definition
-with no model has neither.
+The 3D model assignment is a pair of string fields. Both are comma
+separated and both are optional; a definition with no model has neither.
+
+On a board they sit on the 0x2B definition's 0x03 chain, so every placed
+instance of that definition shares one model. A .dra has no 0x2B and the
+fields sit at the top level of the drawing's field list (`m_LL_0x03_0x30`).
 
 | Field code | Content |
 |------------|---------|
@@ -627,19 +660,6 @@ The 0x0D block holds per-pad geometry:
 Use `SetFPRelativePosition` / `SetFPRelativeOrientation` so KiCad
 applies the parent footprint's Flip/Rotate to bring pads into
 board space.
-
-## Drill Slot Orientation
-
-Allegro stores slot drill dimensions as (primary, secondary) rather
-than (X, Y). The primary dimension is always the larger value
-regardless of pad orientation. For OBLONG_X pads this works naturally
-(slot width > height), but for OBLONG_Y pads the raw dimensions
-produce a horizontal slot instead of the intended vertical slot.
-
-The importer corrects this by comparing the first copper layer's pad
-aspect ratio (m_W vs m_H) with the drill aspect ratio (drillW vs
-drillH). If they disagree on orientation, the drill dimensions are
-swapped. Round drills (equal W and H) skip the check.
 
 ## Field blocks (0x03)
 
@@ -1029,3 +1049,19 @@ encountering a zero type tag is a mis-read of a previous block's length.
 (`m_V180Trailer`) between the fixed arrays and the component table.
 These are read via `COND_GE<FMT_VER::V_180>` and their purpose is
 not yet determined.
+
+## Package Symbols (.dra files)
+
+A .dra is a package symbol drawing. Its footprint content is entirely at the
+top level. There is no placed 0x2D instance holding it together.
+
+### Pin Objects
+
+A .dra places its pads as 0x29 pins rather than as 0x32 placed pads. Each pin
+carries:
+
+- its padstack (`m_PtrPadstack`)
+- its position in the drawing (`m_Coord1,2`)
+- its orientation in millidegrees (`m_Rotation`)
+- a text chain headed by `m_PtrX30`, whose first member holds the pin number,
+  (or no number text at all).

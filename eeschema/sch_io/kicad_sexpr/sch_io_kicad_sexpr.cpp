@@ -44,6 +44,7 @@
 #include <schematic_lexer.h>
 #include <sch_bitmap.h>
 #include <sch_bus_entry.h>
+#include <gestfich.h>
 #include <sch_edit_frame.h>       // SYMBOL_ORIENTATION_T
 #include <sch_group.h>
 #include <sch_io/kicad_sexpr/sch_io_kicad_sexpr.h>
@@ -78,6 +79,9 @@ using namespace TSCHEMATIC_T;
                        reader.LineNumber(), pos - reader.Line() )
 
 
+static const std::string SHEET_FILE_PROP_PREFIX = "sheet_file:";
+
+
 SCH_IO_KICAD_SEXPR::SCH_IO_KICAD_SEXPR() : SCH_IO( wxS( "Eeschema s-expression" ) )
 {
     init( nullptr );
@@ -102,6 +106,18 @@ void SCH_IO_KICAD_SEXPR::init( SCHEMATIC* aSchematic,
     m_version   = 0;
     m_appending = false;
     m_sheetLoad = aProperties && aProperties->count( "hierarchical_sheet_load" );
+
+    m_sheetFileNames.clear();
+
+    if( aProperties )
+    {
+        for( const auto& [key, value] : *aProperties )
+        {
+            if( key.starts_with( SHEET_FILE_PROP_PREFIX ) )
+                m_sheetFileNames[KIID( key.substr( SHEET_FILE_PROP_PREFIX.size() ) )] = value.wx_str();
+        }
+    }
+
     m_rootSheet = nullptr;
     m_schematic = aSchematic;
     m_cache     = nullptr;
@@ -199,6 +215,18 @@ SCH_SHEET* SCH_IO_KICAD_SEXPR::LoadSchematicFile( const wxString& aFileName, SCH
 void SCH_IO_KICAD_SEXPR::loadHierarchy( const SCH_SHEET_PATH& aParentSheetPath, SCH_SHEET* aSheet )
 {
     m_currentSheetPath.push_back( aSheet );
+
+    // If someone created a subsheet with no filename, don't let it block the rest of the load
+    if( !aSheet->GetScreen() && aSheet->GetFileName().IsEmpty() )
+    {
+        m_currentSheetPath.pop_back();
+
+        // shouldn't happen...
+        if( aSheet == m_rootSheet )
+            THROW_IO_ERROR( _( "The root schematic has no file name." ) );
+
+        return;
+    }
 
     SCH_SCREEN* screen = nullptr;
 
@@ -331,6 +359,11 @@ void SCH_IO_KICAD_SEXPR::loadHierarchy( const SCH_SHEET_PATH& aParentSheetPath, 
 
 void SCH_IO_KICAD_SEXPR::loadFile( const wxString& aFileName, SCH_SHEET* aSheet )
 {
+    std::error_code ec;
+
+    // Taken before the open, so a write during the load leaves this time older than the file
+    m_fileTimesAtOpen[aFileName] = std::filesystem::last_write_time( ToFsPath( aFileName ), ec );
+
     FILE_LINE_READER reader( aFileName );
 
     size_t lineCount = 0;
@@ -460,6 +493,8 @@ void SCH_IO_KICAD_SEXPR::Format( SCH_SHEET* aSheet )
 
     wxCHECK( screen, /* void */ );
 
+    std::optional<SCH_SHEET_PATH> ordinalPath = sheets.GetOrdinalPath( screen );
+
     // If we've requested to embed the fonts in the schematic, do so.
     // Otherwise, clear the embedded fonts from the schematic.  Embedded
     // fonts will be used if available
@@ -512,7 +547,7 @@ void SCH_IO_KICAD_SEXPR::Format( SCH_SHEET* aSheet )
         switch( item->Type() )
         {
         case SCH_SYMBOL_T:
-            saveSymbol( static_cast<SCH_SYMBOL*>( item ), *m_schematic, sheets, false );
+            saveSymbol( static_cast<SCH_SYMBOL*>( item ), *m_schematic, sheets, ordinalPath, false );
             break;
 
         case SCH_BITMAP_T:
@@ -721,8 +756,14 @@ void SCH_IO_KICAD_SEXPR::Format( SCH_SELECTION* aSelection, SCH_SHEET_PATH* aSel
         switch( item->Type() )
         {
         case SCH_SYMBOL_T:
-            saveSymbol( static_cast<SCH_SYMBOL*>( item ), aSchematic, sheets, aForClipboard, aSelectionPath );
+        {
+            SCH_SYMBOL*       symbol = static_cast<SCH_SYMBOL*>( item );
+            const SCH_SCREEN* parentScreen = static_cast<const SCH_SCREEN*>( symbol->GetParent() );
+
+            saveSymbol( symbol, aSchematic, sheets, sheets.GetOrdinalPath( parentScreen ), aForClipboard,
+                        aSelectionPath );
             break;
+        }
 
         case SCH_BITMAP_T:
             saveBitmap( static_cast<SCH_BITMAP&>( *item ) );
@@ -831,7 +872,8 @@ static void formatPinMapOverride( OUTPUTFORMATTER* aOut, const PIN_MAP_INSTANCE_
 
 
 void SCH_IO_KICAD_SEXPR::saveSymbol( SCH_SYMBOL* aSymbol, const SCHEMATIC& aSchematic,
-                                     const SCH_SHEET_LIST& aSheetList, bool aForClipboard,
+                                     const SCH_SHEET_LIST& aSheetList,
+                                     const std::optional<SCH_SHEET_PATH>& aOrdinalPath, bool aForClipboard,
                                      const SCH_SHEET_PATH* aRelativePath )
 {
     wxCHECK_RET( aSymbol != nullptr && m_out != nullptr, "" );
@@ -893,24 +935,12 @@ void SCH_IO_KICAD_SEXPR::saveSymbol( SCH_SYMBOL* aSymbol, const SCHEMATIC& aSche
 
     ordinalInstance.m_Reference = aSymbol->GetPrefix();
 
-    const SCH_SCREEN* parentScreen = static_cast<const SCH_SCREEN*>( aSymbol->GetParent() );
-
-    wxASSERT( parentScreen );
-
-    if( parentScreen && m_schematic )
-    {
-        std::optional<SCH_SHEET_PATH> ordinalPath =
-                m_schematic->Hierarchy().GetOrdinalPath( parentScreen );
-
-        // Design blocks are saved from a temporary sheet & screen which will not be found in
-        // the schematic, and will therefore have no ordinal path.
-        // wxASSERT( ordinalPath );
-
-        if( ordinalPath )
-            aSymbol->GetInstance( ordinalInstance, ordinalPath->Path() );
-        else if( aSymbol->GetInstances().size() )
-            ordinalInstance = aSymbol->GetInstances()[0];
-    }
+    // Design blocks are saved from a temporary sheet & screen which will not be found in
+    // the schematic, and will therefore have no ordinal path.
+    if( aOrdinalPath )
+        aSymbol->GetInstance( ordinalInstance, aOrdinalPath->Path() );
+    else if( aSymbol->GetInstances().size() )
+        ordinalInstance = aSymbol->GetInstances()[0];
 
     int unit = ordinalInstance.m_Unit;
 
@@ -1279,11 +1309,21 @@ void SCH_IO_KICAD_SEXPR::saveSheet( SCH_SHEET* aSheet, const SCH_SHEET_LIST& aSh
 
     KICAD_FORMAT::FormatUuid( m_out, aSheet->m_Uuid );
 
+    auto fileName = m_sheetFileNames.find( aSheet->m_Uuid );
+
     for( SCH_FIELD& field : aSheet->GetFields() )
     {
         // An empty suffix is the same as none, so designs without suffixes do not churn
         if( field.GetId() == FIELD_T::SHEET_REF_SUFFIX && field.GetText().IsEmpty() )
             continue;
+
+        if( field.GetId() == FIELD_T::SHEET_FILENAME && fileName != m_sheetFileNames.end() )
+        {
+            SCH_FIELD copy( field );
+            copy.SetText( fileName->second );
+            saveField( &copy );
+            continue;
+        }
 
         saveField( &field );
     }
@@ -2333,3 +2373,9 @@ void SCH_IO_KICAD_SEXPR::FormatLibSymbol( LIB_SYMBOL* symbol, OUTPUTFORMATTER & 
 
 
 const char* SCH_IO_KICAD_SEXPR::PropBuffering = "buffering";
+
+
+std::string SCH_IO_KICAD_SEXPR::PropSheetFileName( const KIID& aSheet )
+{
+    return SHEET_FILE_PROP_PREFIX + aSheet.AsStdString();
+}

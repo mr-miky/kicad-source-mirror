@@ -80,13 +80,17 @@ public:
     explicit MDW_GIT_BACKEND( MDW_BACKEND_SERVER& aServer, MDW_EVENT_PUBLISHER* aPublisher = nullptr );
 
     /// What the backend advertises, with the journal scoped to the repository a Hello names
-    static MDW_BACKEND_DESCRIPTOR Descriptor();
+    MDW_BACKEND_DESCRIPTOR Descriptor() const;
 
-    /// Register every handler and the filter that refuses a Hello naming no working tree. Call before serving.
+    /// Register every handler. Call before serving.
     void Register();
 
 private:
     friend class MDW_GIT_LIFECYCLE;
+
+    /// Refuse a binding whose fields do not fit its role, else fill what it may use
+    kicad::mdw::WorkspaceError capabilitiesFor( const kicad::mdw::Hello&      aHello,
+                                                      kicad::mdw::Capabilities& aCapabilities ) const;
 
     /// Open the repository the accepted Hello names, once it exists; call with m_repoMutex held
     bool ensureOpen();
@@ -95,13 +99,16 @@ private:
     std::string remoteUrl();
 
     /// Connect to this workspace's remote with the kept credentials, or find it when it is a local path
-    kiapi::workspace::WorkspaceError checkConnection();
+    kicad::mdw::WorkspaceError checkConnection() { return checkConnection( remoteUrl() ); }
+
+    /// checkConnection() for the remote at aUrl, read once by a caller that checked it already
+    kicad::mdw::WorkspaceError checkConnection( const std::string& aUrl );
 
     /// Who the backend acts as, signed in as aUser
-    kiapi::workspace::Account account( const std::string& aUser ) const;
+    kicad::mdw::Account account( const std::string& aUser ) const;
 
     /// Whether this library source may be written, which is pushed whether as a check-in, a release or a state tag
-    kiapi::workspace::Permission writePermission( const std::string& aName );
+    kicad::mdw::Permission writePermission( const std::string& aName );
 
     /// Open aRepo on the bound tree apart from m_repo, so a connection check never waits for a transfer's lock
     bool openBoundTree( MDW_GIT_REPO& aRepo ) const;
@@ -123,7 +130,7 @@ private:
 
     /// Take the action lock of the repository whose working tree aTarget is written into, or none
     /// when aTarget is in no repository. A copy written there must not land inside a branch switch.
-    kiapi::workspace::WorkspaceError lockDestination( const std::filesystem::path&              aTarget,
+    kicad::mdw::WorkspaceError lockDestination( const std::filesystem::path&              aTarget,
                                                       std::unique_ptr<KIGIT::REPO_ACTION_LOCK>& aLock );
 
     void registerItemHandlers();
@@ -139,40 +146,49 @@ private:
 
     /// Open library member aRequest.item_id() for edits in the copy's library file, claiming it when asked;
     /// run it inside withRepo
-    kiapi::workspace::WorkspaceError checkoutMember( const kiapi::mdw::CheckoutRequest& aRequest,
-                                                     kiapi::mdw::CheckoutReply&         aReply );
+    kicad::mdw::WorkspaceError checkoutMember( const kicad::mdw::CheckoutRequest& aRequest,
+                                                     kicad::mdw::CheckoutReply&         aReply );
 
     /// Keep aResult as the claims' outcome when it says something of the remote; call with m_repoMutex held
-    kiapi::workspace::WorkspaceError settleClaims( MDW_GIT_CHECKOUTS::RESULT aResult );
+    kicad::mdw::WorkspaceError settleClaims( MDW_GIT_CHECKOUTS::RESULT aResult );
 
     /// The poller's fetch of the remote's claims and design release mirrors, announcing the claims that changed.
     /// Takes m_repoMutex only around local reads, never across the fetch, which runs on a handle of its own
-    kiapi::workspace::WorkspaceError pollClaims();
+    kicad::mdw::WorkspaceError pollClaims();
 
     /// Announce a library branch tip the bound copy lacks, once per tip. Answers how the remote read went
-    kiapi::workspace::WorkspaceError announceLibrary();
+    kicad::mdw::WorkspaceError announceLibrary();
 
     /// Hand the poller what a connection check found. A good one reads claims again and resumes polling, and a
     /// refused one holds it, while one that met no server resumes only aNewCredentials. Answers aChecked
-    kiapi::workspace::WorkspaceError answered( const kiapi::workspace::WorkspaceError& aChecked,
+    kicad::mdw::WorkspaceError answered( const kicad::mdw::WorkspaceError& aChecked,
                                                bool                                    aNewCredentials = false );
 
     /// What the last poll left of the claims, polling first when none has since the repository opened, or since a
     /// failed one was followed by a good connection check; call with m_repoMutex held and claims set up
-    kiapi::workspace::WorkspaceError readClaims();
+    kicad::mdw::WorkspaceError readClaims();
+
+    /// Refusal when aUrl reaches a server other than the one the project's login was entered for
+    kicad::mdw::WorkspaceError movedRemote( const std::string& aUrl );
+
+    /// movedRemote() for the fetch and push addresses of the current branch's remote and of the claims' remote
+    kicad::mdw::WorkspaceError movedAddresses();
 
     /// Claim aItemId for this repository's git identity; call with m_repoMutex held and claims set up
-    MDW_GIT_CHECKOUTS::RESULT takeClaim( const std::string& aItemId, std::string* aCreated = nullptr );
+    MDW_GIT_CHECKOUTS::RESULT takeClaim( const std::string& aItemId, std::string* aCreated = nullptr,
+                                         std::optional<MDW_GIT_CLAIM>* aTaken = nullptr );
 
     /// The reply for a claim call that did not succeed. Throws when the remote may have changed, leaving the
     /// request to recovery
-    kiapi::workspace::WorkspaceError claimFailure( MDW_GIT_CHECKOUTS::RESULT aResult );
+    kicad::mdw::WorkspaceError claimFailure( MDW_GIT_CHECKOUTS::RESULT aResult );
 
     /// Announce claims a fetch found changed, which nobody in this session asked for
     void publishClaimChanges( const std::vector<MDW_GIT_CHECKOUTS::CHANGE>& aChanges );
 
-    /// Announce the claim on aItemId as it now stands, as the echo of request aOperationId
-    void echoClaim( const std::string& aItemId, const std::string& aOperationId );
+    /// Announce aTaken, the claim the request took, or else the claim on aItemId as it now stands, as the echo of
+    /// request aOperationId
+    void echoClaim( const std::string& aItemId, const std::string& aOperationId,
+                    const std::optional<kicad::mdw::LockInfo>& aTaken = std::nullopt );
 
     MDW_BACKEND_SERVER&  m_server;
     MDW_EVENT_PUBLISHER* m_publisher;
@@ -183,11 +199,15 @@ private:
     bool         m_open = false;
     std::string  m_prefix; ///< The bound root relative to the repository root, empty at the top
 
+    /// The remote the claims travel to, kept apart from m_claims so a connection check reads it without m_repoMutex
+    std::mutex  m_claimsRemoteMutex;
+    std::string m_claimsRemote;
+
     /// Credentials from Authenticate, kept in memory only and never written anywhere
     MDW_GIT_REMOTE                     m_remote;
     std::unique_ptr<MDW_GIT_CHECKOUTS> m_claims; ///< Null when the repository has no remote to share claims
 
-    std::optional<kiapi::workspace::WorkspaceError> m_polled;           ///< The last poll's outcome
+    std::optional<kicad::mdw::WorkspaceError> m_polled;           ///< The last poll's outcome
     std::atomic<bool>                               m_answered = false; ///< A connection check passed since it
     std::string                                     m_announcedTip;     ///< The library branch tip last announced
 

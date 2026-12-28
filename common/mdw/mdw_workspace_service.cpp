@@ -24,10 +24,12 @@
 #include <mdw/mdw_workspace_service.h>
 #include <mdw/mdw_proto_convert.h>
 
-#include <api/mdw/backend_base.pb.h>
-#include <api/mdw/backend_locking.pb.h>
+#include <kicad/mdw/backend_base.pb.h>
+#include <kicad/mdw/backend_locking.pb.h>
 
 #include <kiid.h>
+
+#include <wx/intl.h>
 
 #include <functional>
 #include <set>
@@ -37,6 +39,9 @@ namespace
 {
 
 constexpr int OPERATION_TIMEOUT_MS = 60000;
+
+// Far above any real lock list, which must arrive whole
+constexpr size_t LOCK_PAGES = 1000;
 
 
 /// Send aRequest for every page, handing each reply to aEach
@@ -57,7 +62,10 @@ MDW_RESULT allPages( MDW_BACKEND& aBackend, REQUEST& aRequest, const std::functi
 
         // A backend that hands back a token it gave before would keep us here forever
         if( !reply.next_page_token().empty() && !tokens.insert( reply.next_page_token() ).second )
-            return MDW_RESULT::Fail( MDW_ERROR_CODE::PROTOCOL );
+            return MDW_RESULT::Fail( MDW_ERROR_CODE::PROTOCOL, _( "The workspace backend returned an invalid list." ) );
+
+        if( tokens.size() >= LOCK_PAGES )
+            return MDW_RESULT::Fail( MDW_ERROR_CODE::PROTOCOL, _( "The list is too long to load in full." ) );
 
         aRequest.mutable_page()->set_page_token( reply.next_page_token() );
     } while( !aRequest.page().page_token().empty() );
@@ -119,7 +127,7 @@ void MDW_WORKSPACE_SERVICE::AbandonOperation( const wxString& aOperationId, MDW_
 
 
 void MDW_WORKSPACE_SERVICE::Emit( MDW_EVENT_TYPE aType, const wxString& aItemId, const wxString& aOperationId,
-                                  const std::function<void()>& aApply )
+                                  const std::function<void()>& aApply, const std::optional<MDW_LOCK_INFO>& aLock )
 {
     MDW_EVENT event;
     event.type = aType;
@@ -127,6 +135,7 @@ void MDW_WORKSPACE_SERVICE::Emit( MDW_EVENT_TYPE aType, const wxString& aItemId,
     event.item_id = aItemId;
     event.client_identity = m_clientIdentity;
     event.operation_id = aOperationId;
+    event.lock = aLock;
 
     m_bus->PublishLocal( event, aApply );
 }
@@ -135,29 +144,32 @@ void MDW_WORKSPACE_SERVICE::Emit( MDW_EVENT_TYPE aType, const wxString& aItemId,
 void MDW_WORKSPACE_SERVICE::ApplyLock( const wxString& aItemId, const MDW_LOCK_INFO& aLock, MDW_EVENT_TYPE aType,
                                        const wxString& aOperationId )
 {
-    Emit( aType, aItemId, aOperationId,
-          [&]()
-          {
-              m_locks->Set( aItemId, aLock );
-          } );
+    // This stands in for the backend's echo, whose ITEM_LOCKED names the holder
+    Emit(
+            aType, aItemId, aOperationId,
+            [&]()
+            {
+                m_locks->Set( aItemId, aLock );
+            },
+            aType == MDW_EVENT_TYPE::ITEM_LOCKED ? std::optional<MDW_LOCK_INFO>( aLock ) : std::nullopt );
 }
 
 
 MDW_RESULT MDW_WORKSPACE_SERVICE::ListLocks()
 {
     const std::uint64_t               since = m_locks->Clock();
-    kiapi::mdw::ListLocksRequest      request;
+    kicad::mdw::ListLocksRequest      request;
     std::map<wxString, MDW_LOCK_INFO> locks;
     MDW_RESULT                        result = MDW_RESULT::Fail( MDW_ERROR_CODE::NOT_SUPPORTED );
 
     // Every lock missing from the list is dropped, so the list must be whole
     if( Supports( MDW_CAPABILITY_GROUP::LOCKING ) )
     {
-        result = allPages<kiapi::mdw::ListLocksRequest, kiapi::mdw::ListLocksReply>(
+        result = allPages<kicad::mdw::ListLocksRequest, kicad::mdw::ListLocksReply>(
                 *m_backend, request,
-                [&]( const kiapi::mdw::ListLocksReply& aReply )
+                [&]( const kicad::mdw::ListLocksReply& aReply )
                 {
-                    for( const kiapi::mdw::ItemLock& entry : aReply.locks() )
+                    for( const kicad::mdw::ItemLock& entry : aReply.locks() )
                         locks[MdwFromUtf8( entry.item_id() )] = MdwToStruct( entry.lock() );
                 } );
     }

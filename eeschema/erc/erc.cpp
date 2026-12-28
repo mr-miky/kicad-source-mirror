@@ -352,7 +352,8 @@ ERC_TESTER::ERC_TESTER( SCHEMATIC* aSchematic, bool aShowAllErrors ) :
                     if( MDW_LIBRARY_SOURCES::TeamLibrariesEnabled() )
                         return MDW_MEMBER_INDEX::Get().Listing( MDW_LIBRARY_TYPE::SYMBOL, aNickname );
 
-                    return UnintegratedListing( MDW_LIBRARY_SOURCES::Get() )( aNickname );
+                    // With the workspace off no library reads as a team's
+                    return MDW_LIBRARY_LISTING();
                 } )
 {
     if( !ADVANCED_CFG::GetCfg().m_ConnectivityEngine )
@@ -1163,33 +1164,15 @@ int ERC_TESTER::TestRefSuffixMismatch()
 }
 
 
-ERC_TESTER::LIBRARY_LISTING ERC_TESTER::UnintegratedListing( const MDW_LIBRARY_SOURCES& aSources )
-{
-    // Nothing lists a team library without integration, as under kicad-cli, so it reads as unlisted
-    return [&aSources]( const wxString& aNickname )
-    {
-        std::optional<LIBRARY_TABLE_ROW*> row =
-                Pgm().GetLibraryManager().GetRow( LIBRARY_TABLE_TYPE::SYMBOL, aNickname );
-        MDW_LIBRARY_LISTING listing;
-
-        listing.team = row
-                       && aSources.ForRowAt( MDW_LIBRARY_TYPE::SYMBOL, ( *row )->Options(),
-                                             LIBRARY_MANAGER::GetFullURI( *row, true ) )
-                                  .has_value();
-        return listing;
-    };
-}
-
-
 int ERC_TESTER::TestLibPartNotReleased()
 {
     ERC_MARKER_PLACER markers( *m_schematic );
 
     // The statuses that block a design at release, and a part never checked in
-    auto unreleased = []( kiapi::mdw::PlacedPartStatus aStatus )
+    auto unreleased = []( kicad::mdw::PlacedPartStatus aStatus )
     {
-        return aStatus != kiapi::mdw::PPS_RELEASED && aStatus != kiapi::mdw::PPS_OUTDATED
-               && aStatus != kiapi::mdw::PPS_NOT_FOR_NEW_DESIGNS;
+        return aStatus != kicad::mdw::PPS_RELEASED && aStatus != kicad::mdw::PPS_OUTDATED
+               && aStatus != kicad::mdw::PPS_NOT_FOR_NEW_DESIGNS;
     };
 
     struct UNCHECKED
@@ -1245,7 +1228,7 @@ int ERC_TESTER::TestLibPartNotReleased()
                 msg = wxString::Format( _( "Symbol '%s' is not released as placed: %s" ), name,
                                         MdwPlacedStatusText( facts ) );
             }
-            else if( std::ranges::find( facts.statuses, kiapi::mdw::PPS_NOT_FOR_NEW_DESIGNS ) != facts.statuses.end() )
+            else if( std::ranges::find( facts.statuses, kicad::mdw::PPS_NOT_FOR_NEW_DESIGNS ) != facts.statuses.end() )
             {
                 msg = wxString::Format( _( "Symbol '%s' is placed from revision %s, which is not for new designs" ),
                                         name, facts.matched_revision_label );

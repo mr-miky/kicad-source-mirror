@@ -206,6 +206,9 @@ static POINT mapPt( const VECTOR2I& pt, FOOTPRINT* aFootprint )
  */
 static bool isRoundKeepout( PAD* aPad )
 {
+    if( !aPad->IsRoundDrill() )
+        return false;
+
     std::vector<PCB_LAYER_ID> layers = aPad->Padstack().UniqueLayers();
 
     // Any layer with real copper makes this a pad, not a keepout.  An empty padstack passes
@@ -214,17 +217,14 @@ static bool isRoundKeepout( PAD* aPad )
 
     for( PCB_LAYER_ID layer : layers )
     {
-        if( aPad->GetShape( layer ) != PAD_SHAPE::CIRCLE
-            || aPad->GetDrillSize().x < aPad->GetSize( layer ).x )
-        {
+        if( !aPad->IsRound( layer ) || aPad->GetDrillSize().x < aPad->GetSize( layer ).x )
             swallowedByHole = false;
-        }
     }
 
     if( swallowedByHole )
         return true;
 
-    return aPad->GetShape( aPad->Padstack().EffectiveLayerFor( F_Cu ) ) == PAD_SHAPE::CIRCLE
+    return aPad->IsRound( aPad->Padstack().EffectiveLayerFor( F_Cu ) )
            && !( aPad->GetLayerSet() & LSET::AllCuMask() ).any();
 }
 
@@ -796,7 +796,7 @@ IMAGE* SPECCTRA_DB::makeIMAGE( BOARD* aBoard, FOOTPRINT* aFootprint )
         PATH*      path;
 
         if( graphic->IsOnLayer( F_CrtYd ) || graphic->IsOnLayer( B_CrtYd ) )
-            continue; // Courtyard already handled above 
+            continue; // Courtyard already handled above
 
         switch( graphic->GetShape() )
         {
@@ -1019,7 +1019,6 @@ IMAGE* SPECCTRA_DB::makeIMAGE( BOARD* aBoard, FOOTPRINT* aFootprint )
 PADSTACK* SPECCTRA_DB::makeVia( int aCopperDiameter, int aDrillDiameter,
                                 int aTopLayer, int aBotLayer )
 {
-    char        name[48];
     PADSTACK*   padstack = new PADSTACK();
     double      dsnDiameter = scale( aCopperDiameter );
 
@@ -1037,13 +1036,11 @@ PADSTACK* SPECCTRA_DB::makeVia( int aCopperDiameter, int aDrillDiameter,
         circle->SetLayerId( m_layerIds[layer] );
     }
 
-    snprintf( name, sizeof( name ), "Via[%d-%d]_%.6g:%.6g_um",
-              aTopLayer, aBotLayer, dsnDiameter,
-              // encode the drill value into the name for later import
-              IU2um( aDrillDiameter ) );
+    // the drill value is encoded in the name for later import
+    std::string name = fmt::format( "Via[{}-{}]_{}:{}_um", aTopLayer, aBotLayer, FormatDouble2Str( dsnDiameter ),
+                                    FormatDouble2Str( IU2um( aDrillDiameter ) ) );
 
-    name[ sizeof(name) - 1 ] = 0;
-    padstack->SetPadstackId( name );
+    padstack->SetPadstackId( name.c_str() );
 
     return padstack;
 }
@@ -1103,6 +1100,17 @@ PADSTACK* SPECCTRA_DB::makeVia( const PCB_VIA* aVia )
 
 void SPECCTRA_DB::fillBOUNDARY( BOARD* aBoard, BOUNDARY* boundary )
 {
+    // Make the board perimeter for the DSN file by filling the BOUNDARY element
+    // in the specctra element tree.
+    // Holes are added as keepout
+    // A keepout for board edge to copper is also added as keepout
+
+    std::vector<SEG> edge_segs; // list of segments from board outlines, to build the board edge keepout;
+    int copper_to_edges_clearance = aBoard->GetDesignSettings().m_CopperEdgeClearance;
+    // keepouts for board edge to copper will be created only for a clearance bigger than
+    // a minimal value chosen arbitrary to 0.01 mm to avoid creating very small and useless polygons
+    const int clearance_min_value = pcbIUScale.mmToIU( 0.01 );
+
     for( int cnt = 0; cnt < m_brd_outlines.OutlineCount(); cnt++ )   // Should be one outline
     {
         PATH*  path = new PATH( boundary );
@@ -1110,11 +1118,21 @@ void SPECCTRA_DB::fillBOUNDARY( BOARD* aBoard, BOUNDARY* boundary )
         path->layer_id = "pcb";
 
         SHAPE_LINE_CHAIN& outline = m_brd_outlines.Outline( cnt );
+        VECTOR2I last_point;
 
         for( int ii = 0; ii < outline.PointCount(); ii++ )
         {
             VECTOR2I pos( outline.CPoint( ii ).x, outline.CPoint( ii ).y );
             path->AppendPoint( mapPt( pos ) );
+
+            if( copper_to_edges_clearance > clearance_min_value )
+            {
+                if( ii == 0 )
+                    last_point = { outline.CPoint( outline.PointCount()-1 ).x,
+                                   outline.CPoint( outline.PointCount()-1 ).y };
+                edge_segs.emplace_back( last_point, pos );
+                last_point = pos;
+            }
         }
 
         // Close polygon:
@@ -1133,6 +1151,47 @@ void SPECCTRA_DB::fillBOUNDARY( BOARD* aBoard, BOUNDARY* boundary )
             m_pcb->m_structure->m_keepouts.push_back( keepout );
 
             SHAPE_LINE_CHAIN& hole = m_brd_outlines.Hole( cnt, ii );
+
+            for( int jj = 0; jj < hole.PointCount(); jj++ )
+            {
+                VECTOR2I pos( hole.CPoint( jj ).x, hole.CPoint( jj ).y );
+                poly_ko->AppendPoint( mapPt( pos ) );
+
+                if( copper_to_edges_clearance > clearance_min_value )
+                {
+                    if( jj == 0 )
+                        last_point = { hole.CPoint( hole.PointCount()-1 ).x,
+                                       hole.CPoint( hole.PointCount()-1 ).y };
+                    edge_segs.emplace_back( last_point, pos );
+                    last_point = pos;
+                }
+            }
+
+            // Close polygon:
+            VECTOR2I pos( hole.CPoint( 0 ).x, hole.CPoint( 0 ).y );
+            poly_ko->AppendPoint( mapPt( pos ) );
+        }
+    }
+
+    // Add keepout around board edges due to copper to edge board clearance
+    if( copper_to_edges_clearance > clearance_min_value )
+    {
+        int seg_width = copper_to_edges_clearance*2;
+
+        for( size_t ii = 0; ii < edge_segs.size(); ii++ )
+        {
+            SHAPE_POLY_SET buffer;
+            KEEPOUT*    keepout = new KEEPOUT( nullptr, T_keepout );
+            PATH*       poly_ko = new PATH( nullptr, T_polygon );
+
+            keepout->SetShape( poly_ko );
+            poly_ko->SetLayerId( "signal" );
+            m_pcb->m_structure->m_keepouts.push_back( keepout );
+
+            TransformOvalToPolygon( buffer, edge_segs[ii].A, edge_segs[ii].B,
+                                    seg_width, ARC_LOW_DEF, ERROR_OUTSIDE, 4 );
+
+            SHAPE_LINE_CHAIN& hole = buffer.Outline( 0 );
 
             for( int jj = 0; jj < hole.PointCount(); jj++ )
             {
@@ -1278,7 +1337,7 @@ void SPECCTRA_DB::FromBOARD( BOARD* aBoard )
 
     //-----<zones (not keepout areas) become wiring polygons>-----------------------
     // Specctra treats (plane ...) as pins; export copper zones as (wire (polygon ...))
-    // instead. Top-level polygon = fractured zone outline; windows = outline − fill.
+    // instead. Top-level polygon = fractured zone outline; windows = not allowed to fill areas.
     {
         int     netlessZones = 0;
         WIRING* wiring = m_pcb->m_wiring;
@@ -1304,6 +1363,7 @@ void SPECCTRA_DB::FromBOARD( BOARD* aBoard )
 
             // Fracture the zone outline with potential cutouts to fit as top-level wire polygon.
             SHAPE_POLY_SET zoneOutlineFractured( *zoneOutline );
+
             zoneOutlineFractured.Fracture();
             wxCHECK2( zoneOutlineFractured.OutlineCount() == 1, continue );
 
@@ -1336,16 +1396,19 @@ void SPECCTRA_DB::FromBOARD( BOARD* aBoard )
                 mainPolygon->layer_id = layerId;
                 appendClosedChain( mainPolygon, zoneOutlineFractured.COutline( 0 ) );
 
-                SHAPE_POLY_SET* zoneFill = zone->GetFill( layer );
+                // Remove rule areas with do not allow fill rule inside the current copper zone
+                SHAPE_POLY_SET cutouts;
 
-                if( !zoneFill || zoneFill->IsEmpty() )
-                    continue;
+                for( ZONE* zone_rule : aBoard->Zones() )
+                {
+                    if( !zone_rule->GetIsRuleArea() || !zone_rule->GetDoNotAllowZoneFills() )
+                        continue;
 
-                SHAPE_POLY_SET fill( *zoneFill );
-                fill.Unfracture();
+                    if( ( zone_rule->GetLayerSet() & zone->GetLayerSet() ).empty()  )
+                        continue;
 
-                SHAPE_POLY_SET cutouts( *zoneOutline );
-                cutouts.BooleanSubtract( fill );
+                    cutouts.Append( *zone_rule->Outline() );
+                }
 
                 for( int c = 0; c < cutouts.OutlineCount(); c++ )
                 {

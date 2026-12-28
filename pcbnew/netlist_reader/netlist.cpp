@@ -36,7 +36,6 @@ using namespace std::placeholders;
 #include <footprint.h>
 #include <pad.h>
 #include <pcb_track.h>
-#include <spread_footprints.h>
 #include "board_netlist_updater.h"
 #include <tool/tool_manager.h>
 #include <tools/drc_tool.h>
@@ -135,13 +134,10 @@ void PCB_EDIT_FRAME::OnNetlistChanged( BOARD_NETLIST_UPDATER& aUpdater, bool* aD
                 return 0;
             } );
 
-    // Spread new footprints.
     std::vector<FOOTPRINT*> newFootprints = aUpdater.GetAddedFootprints();
 
     if( aInteractive )
         GetToolManager()->RunAction( ACTIONS::selectionClear );
-
-    SpreadFootprints( &newFootprints, { 0, 0 }, true );
 
     // Start drag command for new footprints
     if( aInteractive && !newFootprints.empty() )
@@ -149,6 +145,23 @@ void PCB_EDIT_FRAME::OnNetlistChanged( BOARD_NETLIST_UPDATER& aUpdater, bool* aD
         EDA_ITEMS items;
         std::copy( newFootprints.begin(), newFootprints.end(), std::back_inserter( items ) );
         GetToolManager()->RunAction<EDA_ITEMS*>( ACTIONS::selectItems, &items );
+
+        PCB_SELECTION& selection = GetToolManager()->GetTool<PCB_SELECTION_TOOL>()->GetSelection();
+
+        if( selection.Size() > 0 )
+        {
+            VECTOR2I anchor = newFootprints.front()->GetPosition();
+
+            for( FOOTPRINT* footprint : newFootprints )
+            {
+                VECTOR2I pos = footprint->GetPosition();
+
+                if( pos.x < anchor.x || ( pos.x == anchor.x && pos.y < anchor.y ) )
+                    anchor = pos;
+            }
+
+            selection.SetReferencePoint( anchor );
+        }
 
         *aDidRunDragCommand = true;
     }

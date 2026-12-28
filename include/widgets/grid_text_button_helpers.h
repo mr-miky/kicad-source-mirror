@@ -130,9 +130,19 @@ public:
             m_contextProvider( aContextProvider )
     { }
 
+    /**
+     * Set the text variable expansion for a cell, which the cell cannot do itself.
+     */
+    void SetUriResolver( const std::function<wxString( int, int, const wxString& )>& aResolver )
+    {
+        m_uriResolver = aResolver;
+    }
+
     wxGridCellEditor* Clone() const override
     {
-        return new GRID_CELL_URL_EDITOR( m_dlg, m_searchStack, m_contextProvider );
+        GRID_CELL_URL_EDITOR* editor = new GRID_CELL_URL_EDITOR( m_dlg, m_searchStack, m_contextProvider );
+        editor->m_uriResolver = m_uriResolver;
+        return editor;
     }
 
     void Create( wxWindow* aParent, wxWindowID aId, wxEvtHandler* aEventHandler ) override;
@@ -142,6 +152,7 @@ protected:
     SEARCH_STACK* m_searchStack; // No ownership.
 
     std::function<GRID_CELL_URL_EDITOR_CONTEXT( int )> m_contextProvider;
+    std::function<wxString( int, int, const wxString& )> m_uriResolver;
 };
 
 
@@ -239,18 +250,19 @@ class KICOMMON_API GRID_CELL_RUN_FUNCTION_EDITOR : public GRID_CELL_TEXT_BUTTON,
 {
 public:
     GRID_CELL_RUN_FUNCTION_EDITOR( DIALOG_SHIM* aParent, const std::function<void( int, int )> aFunction,
-                                   const bool aIsNullable = false ) :
+                                   BITMAPS aButtonBitmap, const bool aIsNullable = false ) :
             GRID_CELL_NULLABLE_INTERFACE( aIsNullable ),
             m_dlg( aParent ),
             m_row( -1 ),
             m_col( -1 ),
-            m_function( aFunction )
+            m_function( aFunction ),
+            m_buttonBitmap( aButtonBitmap )
     {
     }
 
     wxGridCellEditor* Clone() const override
     {
-        return new GRID_CELL_RUN_FUNCTION_EDITOR( m_dlg, m_function, IsNullable() );
+        return new GRID_CELL_RUN_FUNCTION_EDITOR( m_dlg, m_function, m_buttonBitmap, IsNullable() );
     }
 
     void Create( wxWindow* aParent, wxWindowID aId, wxEvtHandler* aEventHandler ) override;
@@ -262,6 +274,7 @@ protected:
     int          m_row;
     int          m_col;
     std::function<void( int, int )> m_function;
+    BITMAPS                         m_buttonBitmap;
 };
 
 #endif  // GRID_TEXT_BUTTON_HELPERS_H

@@ -21,10 +21,10 @@
 #include "mdw_git_repo.h"
 #include "mdw_git_test_utils.h"
 
-#include <api/mdw/backend_base.pb.h>
-#include <api/mdw/backend_shared_libs.pb.h>
-#include <api/mdw/mdw_envelope.pb.h>
-#include <api/workspace/workspace_types.pb.h>
+#include <kicad/mdw/backend_base.pb.h>
+#include <kicad/mdw/backend_shared_libs.pb.h>
+#include <kicad/mdw/mdw_envelope.pb.h>
+#include <kicad/mdw/types.pb.h>
 #include <git/kigit_failure.h>
 #include <kinng.h>
 #include <lib_id.h>
@@ -49,7 +49,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace mdw = kiapi::mdw;
+namespace mdw = kicad::mdw;
 
 
 namespace
@@ -319,6 +319,44 @@ BOOST_FIXTURE_TEST_CASE( OlderCopyTakesTheCommittedBytes, MDW_GIT_LIBRARY_FIXTUR
     librarian.SyncOk();
     BOOST_CHECK( ReadFile( librarian.Copy() / ics ) == Upstream( ics ) );
     BOOST_CHECK( ReadFile( librarian.Copy() / LIBRARY ) == edited );
+}
+
+
+// A caller bypassing the client may hand the backend a token, which the copy's config must not keep
+BOOST_FIXTURE_TEST_CASE( CopyConfigKeepsNoToken, MDW_GIT_LIBRARY_FIXTURE )
+{
+    const fs::path    home = m_temp.Path() / "home";
+    const std::string upstream = ( m_temp.Path() / "acme-library.git" ).generic_string();
+    const std::string tokenUrl = "https://alice:tok@127.0.0.1:9/acme-library.git?private_token=abc&ref=main";
+    const std::string storedUrl = "https://127.0.0.1:9/acme-library.git?ref=main";
+
+    // Only the stored address leads to the fixture's remote, and dialing the raw one is refused at once
+    fs::create_directories( home );
+    std::ofstream( home / ".gitconfig" ) << "[url \"" << upstream << "\"]\n\tinsteadOf = " << storedUrl << "\n";
+
+    KI_TEST::SCOPED_PROCESS_ENV_VAR homeEnv( wxS( "HOME" ), wxString::FromUTF8( home.string() ) );
+    KI_TEST::SCOPED_PROCESS_ENV_VAR xdgEnv( wxS( "XDG_CONFIG_HOME" ), wxString::FromUTF8( home.string() ) );
+
+    fs::copy_file( Seed() / LIBRARY, Source() / LIBRARY );
+    Publish( wxS( "Import acme-library" ) );
+
+    // The client stores and syncs only the stripped locator, so the backend is driven directly
+    MDW_GIT_LIBRARIAN librarian = Connect();
+    librarian.config.locator = wxString::FromUTF8( tokenUrl );
+    Reconnect( librarian );
+
+    mdw::MaterializeSharedLibrariesRequest request;
+    mdw::MaterializeSharedLibrariesReply   reply;
+    request.set_local_root( librarian.Copy().string() );
+    request.set_idempotency_id( "materialize-with-token" );
+
+    MDW_RESULT result = librarian.backend->CallSync( request, reply, 30000 );
+    BOOST_REQUIRE_MESSAGE( result.IsOk(), result.message );
+
+    const std::string config = ReadFile( librarian.Copy() / ".git" / "config" );
+
+    BOOST_CHECK( config.find( "alice:tok" ) == std::string::npos );
+    BOOST_CHECK( config.find( "private_token" ) == std::string::npos );
 }
 
 
@@ -1039,7 +1077,7 @@ BOOST_FIXTURE_TEST_CASE( BlankRepositoryAuthorFallsBackToHello, MDW_GIT_LIBRARY_
     KIGIT::GitRepositoryPtr                repo =
             KI_TEST::InitGitRepository( wxString::FromUTF8( Source().string() ), "main", " ", "  " );
 
-    kiapi::workspace::Account hello;
+    kicad::mdw::Account hello;
     hello.set_display_name( "Alice Librarian" );
     hello.set_email( "alice@acme.test" );
 
@@ -1108,7 +1146,8 @@ BOOST_FIXTURE_TEST_CASE( SyncSurvivesARespawnedBackend, ONE_LIBRARIAN )
 
     const MDW_LIBRARY_SOURCE_CONFIG& config = m_alice.config;
     std::shared_ptr<MDW_SESSION>     session = framework->OpenSession(
-            m_alice.sources->SessionKey( config ), { config.backend_id, config.name, config.locator }, 8000 );
+            m_alice.sources->SessionKey( config ), { config.backend_id, config.name, config.locator }, 8000,
+            wxEmptyString, nullptr, kicad::mdw::BR_LIBRARY_SOURCE );
     BOOST_REQUIRE( session );
 
     auto source = std::make_shared<MDW_SOURCE>( session );
@@ -1132,14 +1171,14 @@ BOOST_FIXTURE_TEST_CASE( SyncSurvivesARespawnedBackend, ONE_LIBRARIAN )
     standIn.SetCallback(
             [&]( std::string* aMessage )
             {
-                kiapi::mdw::MdwRequest envelope;
+                kicad::mdw::MdwRequest envelope;
                 envelope.ParseFromString( *aMessage );
 
                 const google::protobuf::Any& payload = envelope.payload();
 
                 // The pings that found the backend gone leave cancels queued, and the sync must get past them
-                if( payload.Is<kiapi::mdw::PingRequest>() || payload.Is<kiapi::mdw::CancelRequestRequest>()
-                    || payload.Is<kiapi::mdw::ByeRequest>() )
+                if( payload.Is<kicad::mdw::PingRequest>() || payload.Is<kicad::mdw::CancelRequestRequest>()
+                    || payload.Is<kicad::mdw::ByeRequest>() )
                 {
                     standIn.Reply( std::string() );
                     return;

@@ -266,6 +266,17 @@ public:
     VECTOR2I       GetLibraryBezierC2() const;
     SHAPE_POLY_SET GetLibraryPolyShape() const;
 
+    /**
+     * @return true if the stored library polygon still yields the board polygon exactly, so saving it
+     *         avoids rounding each vertex back through the inverse transform.
+     */
+    bool LibraryPolyMatchesBoard() const;
+
+    /**
+     * Bring the library polygon up to date after the board polygon was edited in place.
+     */
+    void SyncLibPolyFromBoard();
+
     void RebakeFromLib();
 
     void RebakeWithScale( double aScaleX, double aScaleY );

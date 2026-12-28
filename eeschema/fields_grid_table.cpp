@@ -58,6 +58,12 @@ enum
 
 wxString BuildFootprintChooserSymbolNetlist( const LIB_SYMBOL* aSymbol )
 {
+    return BuildFootprintChooserSymbolNetlist( aSymbol, aSymbol ? aSymbol->GetFPFilters() : wxArrayString() );
+}
+
+
+wxString BuildFootprintChooserSymbolNetlist( const LIB_SYMBOL* aSymbol, const wxArrayString& aFPFilters )
+{
     /*
      * Symbol netlist format:
      *   pinNumber pinName <tab> pinNumber pinName...
@@ -94,13 +100,8 @@ wxString BuildFootprintChooserSymbolNetlist( const LIB_SYMBOL* aSymbol )
 
     netlist << wxS( "\r" );
 
-    if( aSymbol )
-    {
-        wxArrayString fpFilters = aSymbol->GetFPFilters();
-
-        if( !fpFilters.IsEmpty() )
-            netlist << EscapeString( wxJoin( fpFilters, ' ' ), CTX_LINE );
-    }
+    if( !aFPFilters.IsEmpty() )
+        netlist << EscapeString( wxJoin( aFPFilters, ' ' ), CTX_LINE );
 
     netlist << wxS( "\r" );
 
@@ -164,14 +165,13 @@ std::vector<SCH_FIELD> GetSheetFieldsForEditing( const SCH_SHEET& aSheet )
 }
 
 
-FIELDS_GRID_TABLE::FIELDS_GRID_TABLE( DIALOG_SHIM* aDialog, SCH_BASE_FRAME* aFrame, WX_GRID* aGrid,
-                                      LIB_SYMBOL* aSymbol, std::vector<EMBEDDED_FILES*>& aFilesStack ) :
+FIELDS_GRID_TABLE::FIELDS_GRID_TABLE( DIALOG_SHIM* aDialog, SCH_BASE_FRAME* aFrame, WX_GRID* aGrid, LIB_SYMBOL* aSymbol,
+                                      std::vector<EMBEDDED_FILES*>& aFilesStack ) :
         m_frame( aFrame ),
         m_dialog( aDialog ),
         m_parentType( LIB_SYMBOL_T ),
         m_part( aSymbol ),
         m_filesStack( aFilesStack ),
-        m_symbolNetlist( BuildFootprintChooserSymbolNetlist( aSymbol ) ),
         m_fieldNameValidator( FIELD_T::USER ),
         m_referenceValidator( FIELD_T::REFERENCE ),
         m_valueValidator( FIELD_T::VALUE ),
@@ -183,15 +183,13 @@ FIELDS_GRID_TABLE::FIELDS_GRID_TABLE( DIALOG_SHIM* aDialog, SCH_BASE_FRAME* aFra
 }
 
 
-FIELDS_GRID_TABLE::FIELDS_GRID_TABLE( DIALOG_SHIM* aDialog, SCH_EDIT_FRAME* aFrame, WX_GRID* aGrid,
-                                      SCH_SYMBOL* aSymbol, LIB_SYMBOL* aPart,
-                                      std::vector<EMBEDDED_FILES*>& aFilesStack ) :
+FIELDS_GRID_TABLE::FIELDS_GRID_TABLE( DIALOG_SHIM* aDialog, SCH_EDIT_FRAME* aFrame, WX_GRID* aGrid, SCH_SYMBOL* aSymbol,
+                                      LIB_SYMBOL* aPart, std::vector<EMBEDDED_FILES*>& aFilesStack ) :
         m_frame( aFrame ),
         m_dialog( aDialog ),
         m_parentType( SCH_SYMBOL_T ),
         m_part( aPart ),
         m_filesStack( aFilesStack ),
-        m_symbolNetlist( BuildFootprintChooserSymbolNetlist( aSymbol->GetLibSymbolRef().get() ) ),
         m_fieldNameValidator( FIELD_T::USER ),
         m_referenceValidator( FIELD_T::REFERENCE ),
         m_valueValidator( FIELD_T::VALUE ),
@@ -305,7 +303,10 @@ void FIELDS_GRID_TABLE::initGrid( WX_GRID* aGrid )
             m_dialog,
             [this]( int )
             {
-                return m_symbolNetlist;
+                if( m_fpFilterProvider )
+                    return BuildFootprintChooserSymbolNetlist( m_part, m_fpFilterProvider() );
+
+                return BuildFootprintChooserSymbolNetlist( m_part );
             } );
     fpIdEditor->SetValidator( m_nonUrlValidator );
     m_footprintAttr->SetEditor( fpIdEditor );
@@ -313,6 +314,11 @@ void FIELDS_GRID_TABLE::initGrid( WX_GRID* aGrid )
     m_urlAttr = new wxGridCellAttr;
     SEARCH_STACK* prjSearchStack = PROJECT_SCH::SchSearchS( &m_frame->Prj() );
     GRID_CELL_URL_EDITOR* urlEditor = new GRID_CELL_URL_EDITOR( m_dialog, prjSearchStack, m_filesStack );
+    urlEditor->SetUriResolver(
+            [this]( int aRow, int, const wxString& aUri )
+            {
+                return ResolveUriTextVars( aRow, aUri );
+            } );
     urlEditor->SetValidator( m_urlValidator );
     m_urlAttr->SetEditor( urlEditor );
 
@@ -924,7 +930,8 @@ void FIELDS_GRID_TABLE::SetValue( int aRow, int aCol, const wxString &aValue )
         break;
 
     case FDC_VALUE:
-        if( m_parentType == SCH_SHEET_T && field.GetId() == FIELD_T::SHEET_FILENAME )
+        if( m_parentType == SCH_SHEET_T && field.GetId() == FIELD_T::SHEET_FILENAME
+                && !value.IsEmpty() )
         {
             value = EnsureFileExtension( value, FILEEXT::KiCadSchematicFileExtension );
         }
@@ -1156,6 +1163,15 @@ int FIELDS_GRID_TABLE::GetFieldRow( FIELD_T aFieldId )
 }
 
 
+wxString FIELDS_GRID_TABLE::ResolveUriTextVars( int aRow, const wxString& aUri )
+{
+    if( aRow < 0 || aRow >= GetNumberRows() )
+        return aUri;
+
+    return getField( aRow ).ResolveUri( UnescapeString( aUri ) );
+}
+
+
 bool FIELDS_GRID_TABLE::IsInherited( size_t aRow ) const
 {
     int fieldIndex = getFieldIndex( static_cast<int>( aRow ) );
@@ -1263,9 +1279,15 @@ void FIELDS_GRID_TABLE::DetachFields()
 }
 
 
+FIELDS_GRID_TABLE* FIELDS_GRID_TRICKS::getTable()
+{
+    return static_cast<FIELDS_GRID_TABLE*>( m_grid->GetTable() );
+}
+
+
 int FIELDS_GRID_TRICKS::getFieldRow( FIELD_T aFieldId )
 {
-    return static_cast<FIELDS_GRID_TABLE*>( m_grid->GetTable() )->GetFieldRow( aFieldId );
+    return getTable()->GetFieldRow( aFieldId );
 }
 
 
@@ -1302,7 +1324,8 @@ void FIELDS_GRID_TRICKS::doPopupSelection( wxCommandEvent& event )
     }
     else if (event.GetId() == MYID_SHOW_DATASHEET )
     {
-        wxString datasheet_uri = m_grid->GetCellValue( getFieldRow( FIELD_T::DATASHEET ), FDC_VALUE );
+        int      row = getFieldRow( FIELD_T::DATASHEET );
+        wxString datasheet_uri = getTable()->ResolveUriTextVars( row, m_grid->GetCellValue( row, FDC_VALUE ) );
 
         GetAssociatedDocument( m_dlg, datasheet_uri, &m_dlg->Prj(), PROJECT_SCH::SchSearchS( &m_dlg->Prj() ),
                                m_filesStack );

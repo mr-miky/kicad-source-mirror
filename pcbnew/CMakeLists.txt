@@ -336,38 +336,37 @@ set( PCBNEW_DRC_SRCS
     drc/drc_creepage_utils.cpp
     drc/drc_creepage_engine.cpp
     drc/drc_report.cpp
-    drc/drc_test_provider.cpp
-    drc/drc_test_provider_annular_width.cpp
-    drc/drc_test_provider_disallow.cpp
-    drc/drc_test_provider_creepage.cpp
-    drc/drc_test_provider_connectivity.cpp
-    drc/drc_test_provider_connection_width.cpp
-    drc/drc_test_provider_copper_clearance.cpp
-    drc/drc_test_provider_physical_clearance.cpp
-    drc/drc_test_provider_courtyard_clearance.cpp
-    drc/drc_test_provider_edge_clearance.cpp
-    drc/drc_test_provider_footprint_checks.cpp
-    drc/drc_test_provider_hole_to_hole.cpp
-    drc/drc_test_provider_hole_size.cpp
-    drc/drc_test_provider_library_parity.cpp
-    drc/drc_test_provider_line_width.cpp
-    drc/drc_test_provider_schematic_parity.cpp
-    drc/drc_test_provider_misc.cpp
-    drc/drc_test_provider_net_chain_tuning_profiles.cpp
-    drc/drc_test_provider_text_dims.cpp
-    drc/drc_test_provider_track_angle.cpp
-    drc/drc_test_provider_track_width.cpp
-    drc/drc_test_provider_track_segment_length.cpp
-    drc/drc_test_provider_zone_connections.cpp
-    drc/drc_test_provider_via_diameter.cpp
-    drc/drc_test_provider_via_stack.cpp
-    drc/drc_test_provider_via_stitch.cpp
-    drc/drc_test_provider_solder_mask.cpp
-    drc/drc_test_provider_silk_clearance.cpp
-    drc/drc_test_provider_matched_length.cpp
-    drc/drc_test_provider_diff_pair_coupling.cpp
-    drc/drc_test_provider_sliver_checker.cpp
-    drc/drc_test_provider_text_mirroring.cpp
+    drc/drc_provider.cpp
+    drc/drc_provider_annular_width.cpp
+    drc/drc_provider_disallow.cpp
+    drc/drc_provider_creepage.cpp
+    drc/drc_provider_connectivity.cpp
+    drc/drc_provider_connection_width.cpp
+    drc/drc_provider_copper_clearance.cpp
+    drc/drc_provider_physical_clearance.cpp
+    drc/drc_provider_courtyard_clearance.cpp
+    drc/drc_provider_edge_clearance.cpp
+    drc/drc_provider_footprint_checks.cpp
+    drc/drc_provider_hole_to_hole.cpp
+    drc/drc_provider_hole_size.cpp
+    drc/drc_provider_library_parity.cpp
+    drc/drc_provider_line_width.cpp
+    drc/drc_provider_schematic_parity.cpp
+    drc/drc_provider_misc.cpp
+    drc/drc_provider_net_chain_tuning_profiles.cpp
+    drc/drc_provider_text_dims.cpp
+    drc/drc_provider_track_angle.cpp
+    drc/drc_provider_track_width.cpp
+    drc/drc_provider_track_segment_length.cpp
+    drc/drc_provider_zone_connections.cpp
+    drc/drc_provider_via_diameter.cpp
+    drc/drc_provider_via_stack.cpp
+    drc/drc_provider_via_stitch.cpp
+    drc/drc_provider_solder_mask.cpp
+    drc/drc_provider_silk_clearance.cpp
+    drc/drc_provider_matched_length.cpp
+    drc/drc_provider_diff_pair_coupling.cpp
+    drc/drc_provider_sliver_checker.cpp
 
     drc/rule_editor/drc_rule_editor_utils.cpp
     drc/rule_editor/drc_re_panel_matcher.cpp
@@ -506,6 +505,7 @@ set( PCBNEW_CLASS_SRCS
     edit_zone_helpers.cpp
 
     api/api_handler_board.cpp
+    api/api_handler_board_collisions.cpp
     api/api_handler_fp_libraries.cpp
     api/api_handler_footprint.cpp
     api/api_handler_pcb.cpp
@@ -633,9 +633,10 @@ endif()
 function(callMrkdn2C inFile outFile)
     add_custom_command(
         OUTPUT "${outFile}"
-        COMMAND ${CMAKE_COMMAND} -DinputFile="${inFile}" -DoutputFile="${outFile}" -P "${KICAD_CMAKE_MODULE_PATH}/BuildSteps/markdown2C.cmake"
+        COMMAND ${CMAKE_COMMAND} "-DinputFile=${inFile}" "-DoutputFile=${outFile}" -P "${KICAD_CMAKE_MODULE_PATH}/BuildSteps/markdown2C.cmake"
         DEPENDS "${inFile}" "${KICAD_CMAKE_MODULE_PATH}/BuildSteps/markdown2C.cmake"
         COMMENT "Generating header: ${outFile}"
+        VERBATIM
     )
 endfunction()
 
@@ -721,6 +722,7 @@ if( APPLE )
 endif()
 
 
+add_subdirectory( exporters/step )
 add_subdirectory( pcb_io/pcad )
 add_subdirectory( pcb_io/allegro )
 add_subdirectory( pcb_io/altium )
@@ -871,6 +873,7 @@ if( WIN32 )
         )
     add_custom_command( TARGET pcbnew POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:kiapi>" "$<TARGET_FILE_DIR:pcbnew>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:kimdwproto>" "$<TARGET_FILE_DIR:pcbnew>"
         )
 endif()
 

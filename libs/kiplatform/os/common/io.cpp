@@ -33,6 +33,7 @@
 
 #if defined( _WIN32 )
 #include <process.h>
+#include <shlwapi.h>
 #else
 #include <climits>
 #include <cstdlib>
@@ -63,6 +64,28 @@ wxString KIPLATFORM::IO::MakeSiblingTempPath( const wxString& aTargetPath )
 
 
 #if !defined( _WIN32 )
+
+bool KIPLATFORM::IO::DisableFileExecution( const wxString& aPath )
+{
+    int fd = open( aPath.fn_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC );
+
+    if( fd < 0 )
+        return false;
+
+    constexpr mode_t executeBits = S_IXUSR | S_IXGRP | S_IXOTH;
+    struct stat      info;
+    bool             ok = fstat( fd, &info ) == 0 && S_ISREG( info.st_mode ) && info.st_nlink == 1;
+
+    if( ok && ( info.st_mode & executeBits ) )
+    {
+        ok = fchmod( fd, info.st_mode & ~executeBits ) == 0 && fstat( fd, &info ) == 0
+             && !( info.st_mode & executeBits );
+    }
+
+    close( fd );
+    return ok;
+}
+
 
 FILE* KIPLATFORM::IO::OpenUniqueSiblingTempFile( const wxString& aTargetPath, const wxString& aMode,
                                                  wxString* aTempPathOut, wxString* aError )
@@ -160,7 +183,7 @@ bool KIPLATFORM::IO::FlushDirectory( const wxString& aDirPath )
     int err = errno;
     close( fd );
 
-    return rc == 0 || err == EINVAL;
+    return rc == 0 || err == EINVAL || err == ENOTSUP;
 }
 
 
@@ -697,4 +720,38 @@ KIPLATFORM::IO::FILE_LOCK& KIPLATFORM::IO::FILE_LOCK::operator=( FILE_LOCK&& aOt
     aOther.m_state = STATE::NONE;
 
     return *this;
+}
+
+
+bool KIPLATFORM::IO::IsExtensionDangerous( const wxString& aExt )
+{
+    static const wxString dangerousExtensions[] = {
+        "exe", "com", "dll", "run", "out", "elf", "so",
+        "py", "pyw", "pyz", "pyzw",
+        "jar", "jnlp",
+        "sh", "bash", "zsh", "ksh", "csh", "bat", "cmd",
+        "pl", "rb", "php", "lua",
+        "js", "jse", "mjs", "cjs", "ts",
+        "ps1", "psm1", "ps1xml", "psd1", "ps2", "ps2xml", "psc1", "psc2",
+        "vbs", "vbe", "wsf", "wsh",
+        "scr", "ocx", "cpl", "sys", "drv", "efi", "lnk", "url", "scf", "inf", "reg", "msc", "hta", "chm",
+        "desktop", "appimage", "deb", "rpm", "snap", "flatpakref"
+    };
+
+    wxString ext = aExt.Lower();
+
+    for( const wxString& candidate : dangerousExtensions )
+    {
+        if( ext == candidate )
+            return true;
+    }
+
+#ifdef _WIN32
+    wxString fullExt = '.' + ext;
+
+    if( ::AssocIsDangerous( fullExt.wc_str() ) != FALSE )
+        return true;
+#endif
+
+    return false;
 }

@@ -210,8 +210,8 @@ void MDW_WORKSPACE_STRIP::showLibraries()
 
     if( libraries.notice == MDW_LIBRARY_NOTICE::NOT_SET_UP )
     {
-        m_state->SetLabel(
-                m_state->GetLabel() + wxS( " \u00B7 " )
+        m_state->SetLabelText(
+                m_state->GetLabelText() + wxS( " \u00B7 " )
                 + wxString::Format( wxPLURAL( "%d team library not set up", "%d team libraries not set up", count ),
                                     count ) );
 
@@ -223,8 +223,8 @@ void MDW_WORKSPACE_STRIP::showLibraries()
     }
     else if( libraries.notice == MDW_LIBRARY_NOTICE::NOT_FETCHED )
     {
-        m_state->SetLabel(
-                m_state->GetLabel() + wxS( " \u00B7 " )
+        m_state->SetLabelText(
+                m_state->GetLabelText() + wxS( " \u00B7 " )
                 + wxString::Format( wxPLURAL( "%d team library not fetched", "%d team libraries not fetched", count ),
                                     count ) );
 
@@ -250,7 +250,7 @@ void MDW_WORKSPACE_STRIP::Sync()
     {
         const bool here = project.GetLocalSettings().m_WorkspaceDisabledHere;
 
-        m_state->SetLabel( here ? _( "Disconnected on this computer" ) : _( "Not connected" ) );
+        m_state->SetLabelText( here ? _( "Disconnected on this computer" ) : _( "Not connected" ) );
         m_state->SetToolTip( here ? _( "The project file still holds the team's binding. Choose Connect on This "
                                        "Computer in the menu to use it again." )
                                   : wxString() );
@@ -276,8 +276,8 @@ void MDW_WORKSPACE_STRIP::Sync()
         wxString                     label = MdwConnectionName( status.phase );
 
         // A backend too old to check its server stops again however often it restarts
-        const bool tooOld =
-                status.phase == MDW_CONNECTION::BACKEND_STOPPED && status.reason.error == MDW_ERROR_CODE::PROTOCOL;
+        const bool tooOld = status.phase == MDW_CONNECTION::BACKEND_STOPPED
+                            && status.reason.error == MDW_ERROR_CODE::BACKEND_TOO_OLD;
 
         if( status.phase == MDW_CONNECTION::ONLINE && !status.account.Name().IsEmpty() )
         {
@@ -293,7 +293,7 @@ void MDW_WORKSPACE_STRIP::Sync()
             label << wxS( " \u00B7 " ) << MdwErrorMessage( status.reason );
         }
 
-        m_state->SetLabel( source + wxS( " \u00B7 " ) + label );
+        m_state->SetLabelText( source + wxS( " \u00B7 " ) + label );
         m_state->SetToolTip( status.reason.IsOk() ? wxString() : MdwErrorText( status.reason ) );
 
         switch( status.phase )
@@ -308,7 +308,7 @@ void MDW_WORKSPACE_STRIP::Sync()
     }
 
     if( m_state->GetToolTipText().IsEmpty() )
-        m_state->SetToolTip( m_state->GetLabel() );
+        m_state->SetToolTip( m_state->GetLabelText() );
 
     if( show != IsShown() )
         Show( show );
@@ -387,22 +387,26 @@ void MDW_WORKSPACE_STRIP::ShowSettings()
     PROJECT&                  project = m_frame->Prj();
     PROJECT_LOCAL_SETTINGS&   local = project.GetLocalSettings();
     const MDW_PROJECT_BINDING binding = project.GetProjectFile().WorkspaceBinding();
-    const wxString            username = MDW_CLIENT::BindsGitRemote( binding ) ? local.m_GitRepoUsername : wxString();
-    DIALOG_WORKSPACE_CONFIG   dlg( m_frame, m_projectPath, binding, username, local.m_GitSSHKey );
+    DIALOG_WORKSPACE_CONFIG   dlg( m_frame, m_projectPath, binding,
+                                   MDW_SETUP::ProjectAccount( project, binding.backend_id ), local.m_GitSSHKey );
 
     if( dlg.ShowModal() != wxID_OK )
         return;
 
-    // The session reopens on apply and signs in as whoever was typed here
+    // The session reopens on apply and signs in as whoever was typed here, to the server it was typed for
     MDW_SETUP::RememberProjectAccount( project, dlg.GetBinding(), dlg.GetUsername() );
 
+    // Kept when the dialog read no remote, so a binding that fails to apply and reverts keeps its pin
+    if( !dlg.GetLoginEndpoint().IsEmpty() )
+        local.m_WorkspaceLoginEndpoint = dlg.GetLoginEndpoint();
+
     // The key is the git remote's, so the project's own git operations take it too
-    if( std::optional<wxString> key = dlg.GetSSHKey(); key && MDW_CLIENT::BindsGitRemote( dlg.GetBinding() ) )
+    if( std::optional<wxString> key = dlg.GetSSHKey() )
     {
         local.m_GitSSHKey = *key;
 
-        if( !key->IsEmpty() && project.GetGitCommon() )
-            project.GetGitCommon()->SetSSHKey( *key );
+        if( std::shared_ptr<KIGIT_COMMON> git = project.GetGitCommon() )
+            git->ReplaceSSHKey( *key );
     }
 
     if( !ApplyWorkspaceBinding( project, m_projectPath, dlg.GetBinding() ) )

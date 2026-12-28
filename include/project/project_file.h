@@ -151,6 +151,15 @@ public:
         return m_topLevelSheets;
     }
 
+    /// The listed top-level sheets that are on disk, as absolute paths, in the order listed.
+    std::vector<wxString> ExistingTopLevelSheetFiles() const;
+
+    /// The first of ExistingTopLevelSheetFiles(), or an empty string when the list resolves to none.
+    wxString FirstExistingTopLevelSheetFile() const;
+
+    /// The listed top-level sheet that aFilePath names, or nullptr if the list does not name it.
+    const TOP_LEVEL_SHEET_INFO* FindTopLevelSheet( const wxString& aFilePath ) const;
+
     /// True when the last read of the file replaced a top-level sheet list held from before it
     bool TopLevelSheetsChangedOnLoad() const { return m_topLevelSheetsChanged; }
 
@@ -255,9 +264,12 @@ public:
         m_WorkspaceBinding = aBinding.binding;
     }
 
-    /// The library sources the project's libraries come from. Locators never carry credentials, and an
-    /// entry without a backend or locator, or naming one already listed, is dropped on load.
+    /// The library sources the project's libraries come from. Locators never carry credentials. An entry
+    /// naming a source already listed is dropped on load, and one without a backend or locator is kept aside.
     std::vector<MDW_LIBRARY_REQUIREMENT> m_WorkspaceLibrarySources;
+
+    /// The library_sources entries this build cannot read, written back after the others
+    nlohmann::json m_WorkspaceLibrarySourcesKept = nlohmann::json::array();
 
     /// Recent queries for Find by Properties dialog
     std::vector<wxString> m_FindByPropertiesQueries;

@@ -138,6 +138,24 @@ public:
     static GAL_TYPE ResolveStoredCanvasType( int aStoredCanvasType );
 
     /**
+     * Return the canvas type the user has asked for.
+     *
+     * This is the stored setting with the KICAD_SOFTWARE_RENDERING override and the platform
+     * rules applied. A panel with no editor frame to copy a backend from asks this instead of
+     * falling back to #GAL_FALLBACK, which on Windows and Linux is Cairo.
+     */
+    static GAL_TYPE PreferredCanvasType();
+
+    /**
+     * Return the canvas type for a panel living under @p aWindow.
+     *
+     * A canvas inside an editor uses that editor's backend, so it matches what the user is
+     * already looking at. Anywhere else, such as the project manager, falls back to the
+     * canvas type the user picked.
+     */
+    static GAL_TYPE PreferredCanvasType( wxWindow* aWindow );
+
+    /**
      * Return the canvas that takes over from one that could not be used.
      *
      * A failed accelerated canvas goes straight to #GAL_FALLBACK.
@@ -399,6 +417,7 @@ public:
 protected:
     virtual void onPaint( wxPaintEvent& WXUNUSED( aEvent ) );
     void onSize( wxSizeEvent& aEvent );
+    void         onDPIChanged( wxDPIChangedEvent& aEvent );
     void onEnter( wxMouseEvent& aEvent );
     void onLostFocus( wxFocusEvent& aEvent );
     void onIdle( wxIdleEvent& aEvent );
@@ -533,6 +552,9 @@ protected:
 
     /// Set when a size change could not be applied because the GL context was unavailable
     bool                     m_pendingResize;
+
+    /// Content scale factor the GAL was last sized for, 0 until the first ResizeGal()
+    double m_lastContentScale = 0.0;
 
     /// Rows at the top of the panel left to the infobars where the backend window would hide them
     int                      m_overlayInsetTop = 0;

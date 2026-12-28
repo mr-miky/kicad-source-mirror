@@ -425,6 +425,9 @@ void BOARD_ADAPTER::createPadWithMargin( const PAD* aPad, CONTAINER_2D_BASE* aCo
     {
         auto padShapes = std::static_pointer_cast<SHAPE_COMPOUND>( aPad->GetEffectiveShape( aLayer ) );
 
+        if( IsSolderMaskLayer( aLayer ) )
+            clearance = { 0, 0 };
+
         for( const SHAPE* shape : padShapes->Shapes() )
         {
             switch( shape->Type() )
@@ -1074,7 +1077,7 @@ void BOARD_ADAPTER::addSolidAreasShapes( const ZONE* aZone, CONTAINER_2D_BASE* a
 void BOARD_ADAPTER::buildPadOutlineAsSegments( const PAD* aPad, PCB_LAYER_ID aLayer,
                                                CONTAINER_2D_BASE* aContainer, int aWidth )
 {
-    if( aPad->GetShape( aLayer ) == PAD_SHAPE::CIRCLE )    // Draw a ring
+    if( aPad->IsRound( aLayer ) )    // Draw a ring
     {
         const SFVEC2F center3DU = TO_SFVEC2F( aPad->ShapePos( aLayer ) );
         const int     radius = aPad->GetSize( aLayer ).x / 2;

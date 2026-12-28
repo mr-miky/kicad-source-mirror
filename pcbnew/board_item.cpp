@@ -405,8 +405,7 @@ void BOARD_ITEM::TransformShapeToPolygon( SHAPE_POLY_SET& aBuffer, PCB_LAYER_ID 
                                           int aClearance, int aError, ERROR_LOC aErrorLoc,
                                           bool ignoreLineWidth ) const
 {
-    wxCHECK_MSG( false, /* void */,
-                 wxString::Format( wxT( "%s doesn't implement TransformShapeToPolygon()" ), GetClass() ) );
+    UNIMPLEMENTED_FOR( GetClass() );
 }
 
 
@@ -453,7 +452,14 @@ bool BOARD_ITEM::ptr_cmp::operator() ( const BOARD_ITEM* a, const BOARD_ITEM* b 
         return a->Type() < b->Type();
 
     if( a->GetLayerSet() != b->GetLayerSet() )
-        return a->GetLayerSet().Seq() < b->GetLayerSet().Seq();
+    {
+        const LSEQ aLayers = a->GetLayerSet().Seq();
+        const LSEQ bLayers = b->GetLayerSet().Seq();
+
+        // Sets of different bit length can hold the same layers
+        if( aLayers != bLayers )
+            return aLayers < bLayers;
+    }
 
     if( a->m_Uuid != b->m_Uuid )       // UUIDs *should* always be unique (for valid boards anyway)
         return a->m_Uuid < b->m_Uuid;
@@ -502,25 +508,25 @@ void BOARD_ITEM::SetFPRelativePosition( const VECTOR2I& aPos )
 
 void BOARD_ITEM::Rotate( const VECTOR2I& aRotCentre, const EDA_ANGLE& aAngle )
 {
-    wxMessageBox( wxT( "virtual BOARD_ITEM::Rotate used, should not occur" ), GetClass() );
+    UNIMPLEMENTED_FOR( GetClass() );
 }
 
 
 void BOARD_ITEM::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
 {
-    wxMessageBox( wxT( "virtual BOARD_ITEM::Flip used, should not occur" ), GetClass() );
+    UNIMPLEMENTED_FOR( GetClass() );
 }
 
 
 void BOARD_ITEM::Mirror( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
 {
-    wxMessageBox( wxT( "virtual BOARD_ITEM::Mirror used, should not occur" ), GetClass() );
+    UNIMPLEMENTED_FOR( GetClass() );
 }
 
 
 void BOARD_ITEM::Mirror( const SEG& aAxis )
 {
-    wxMessageBox( wxT( "virtual BOARD_ITEM::Mirror used, should not occur" ), GetClass() );
+    UNIMPLEMENTED_FOR( GetClass() );
 }
 
 

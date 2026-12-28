@@ -26,6 +26,7 @@
 #include <git/git_config_handler.h>
 #include <git/kicad_git_common.h>
 #include <git/kicad_git_memory.h>
+#include <git/kigit_remote_url.h>
 #include <git/kigit_ssh_keys.h>
 #include <git/project_git_utils.h>
 #include <git/git_branch_handler.h>
@@ -2780,6 +2781,16 @@ BOOST_AUTO_TEST_CASE( SetRemoteStripsUserinfoContainingAtSign )
 }
 
 
+// A login is tied to the server, so every spelling of one reaches it and a path never stands in for the host
+BOOST_AUTO_TEST_CASE( RemoteEndpointNamesTheServer )
+{
+    BOOST_CHECK_EQUAL( KIGIT::RemoteEndpoint( wxS( "git@Host.example:team/board.git" ) ).ToStdString(),
+                       "ssh://host.example" );
+    BOOST_CHECK_EQUAL( KIGIT::RemoteEndpoint( wxS( "https://u:p@host.example:8443/team@x/board.git" ) ).ToStdString(),
+                       "https://host.example:8443" );
+}
+
+
 BOOST_AUTO_TEST_CASE( ParseRemoteURLPreservesSSHAddress )
 {
     struct TEST_CASE
@@ -2938,6 +2949,23 @@ BOOST_AUTO_TEST_CASE( SetSSHKeyIgnoresEmptyKey )
     common.ResetNextKey();
 
     BOOST_CHECK_EQUAL( common.GetNextPublicKey(), key );
+}
+
+
+// Unticking the project key in a settings dialog must stop the live session offering it
+BOOST_AUTO_TEST_CASE( ReplaceSSHKeyForgetsAnEmptyOne )
+{
+    KI_TEST::WriteGitFile( TempPath(), wxS( "keys/kicad" ), c_opensshPlain );
+    KI_TEST::WriteGitFile( TempPath(), wxS( "keys/kicad.pub" ), "ssh-ed25519 AAAA qa\n" );
+
+    const wxString key = wxFileName( TempPath() + wxS( "/keys/kicad" ) ).GetFullPath();
+    KIGIT_COMMON   common( nullptr );
+
+    common.SetSSHKey( key );
+    BOOST_REQUIRE_EQUAL( common.GetFirstOfferedSSHKey(), key );
+
+    common.ReplaceSSHKey( wxEmptyString );
+    BOOST_CHECK_NE( common.GetFirstOfferedSSHKey(), key );
 }
 
 

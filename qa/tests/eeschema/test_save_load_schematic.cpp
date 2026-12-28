@@ -25,16 +25,23 @@
 #include <boost/test/unit_test.hpp>
 #include <eeschema_test_utils.h>
 
+#include <eeschema/api/sch_api_save.h>
 #include <sch_io/kicad_sexpr/sch_io_kicad_sexpr.h>
 #include <sch_shape.h>
 #include <sch_screen.h>
 #include <sch_sheet.h>
 #include <sch_symbol.h>
 #include <schematic.h>
+#include <schematic_utils/schematic_file_util.h>
 #include <kiid.h>
 #include <geometry/shape_segment.h>
+#include <pgm_base.h>
+#include <project.h>
 #include <sch_file_versions.h>
+#include <locale_io.h>
+#include <qa_utils/file_utils.h>
 #include <qa_utils/wx_utils/unit_test_utils.h>
+#include <wildcards_and_files_ext.h>
 
 #include <wx/ffile.h>
 #include <wx/filename.h>
@@ -265,9 +272,8 @@ BOOST_AUTO_TEST_CASE( TestSaveLoadHatchedPolygonPreservesClosingEdge )
     polygon->AddPoint( VECTOR2I( schIUScale.MilsToIU( 1000 ), schIUScale.MilsToIU( 0 ) ) );
     polygon->AddPoint( VECTOR2I( schIUScale.MilsToIU( 500 ), schIUScale.MilsToIU( 1000 ) ) );
 
-    // Emulate the polygon tool's double-click closure artifact: the final point duplicates the
-    // previous one rather than the first.  Reload should normalize that back into an explicit
-    // closing segment while keeping the stored outline open.
+    // The old polygon tool left the final point duplicating the previous one rather than
+    // the first. Reload should turn that back into a closed outline.
     polygon->AddPoint( VECTOR2I( schIUScale.MilsToIU( 500 ), schIUScale.MilsToIU( 1000 ) ) );
 
     screen->Append( polygon.release() );
@@ -302,10 +308,9 @@ BOOST_AUTO_TEST_CASE( TestSaveLoadHatchedPolygonPreservesClosingEdge )
     BOOST_REQUIRE( loadedPolygon != nullptr );
 
     const SHAPE_LINE_CHAIN& outline = loadedPolygon->GetPolyShape().COutline( 0 );
-    BOOST_REQUIRE_EQUAL( outline.PointCount(), 4 );
-    BOOST_CHECK_EQUAL( outline.CLastPoint(), outline.CPoint( 0 ) );
-    BOOST_CHECK_NE( outline.CLastPoint(), outline.CPoint( outline.PointCount() - 2 ) );
-    BOOST_CHECK( !outline.IsClosed() );
+    BOOST_REQUIRE_EQUAL( outline.PointCount(), 3 );
+    BOOST_CHECK_NE( outline.CLastPoint(), outline.CPoint( 0 ) );
+    BOOST_CHECK( outline.IsClosed() );
 
     loadedPolygon->UpdateHatching();
     BOOST_CHECK( !loadedPolygon->GetHatchLines().empty() );
@@ -320,7 +325,7 @@ BOOST_AUTO_TEST_CASE( TestSaveLoadHatchedPolygonPreservesClosingEdge )
     BOOST_REQUIRE_EQUAL( segments.size(), 3 );
 
     const SEG& closingSeg = static_cast<SHAPE_SEGMENT*>( segments.back() )->GetSeg();
-    BOOST_CHECK_EQUAL( closingSeg.A, outline.CPoint( outline.PointCount() - 2 ) );
+    BOOST_CHECK_EQUAL( closingSeg.A, outline.CLastPoint() );
     BOOST_CHECK_EQUAL( closingSeg.B, outline.CPoint( 0 ) );
 
     for( SHAPE* segment : segments )
@@ -614,6 +619,111 @@ BOOST_AUTO_TEST_CASE( TestLoadSheetFileWithTextVariable )
 
     wxFileName loadedScreenFn( loadedSub->GetScreen()->GetFileName() );
     BOOST_CHECK_EQUAL( loadedScreenFn.GetFullName(), wxString( "resolved_subsheet.kicad_sch" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( FilelessSheetLoadSaveRoundTrip )
+{
+    LOCALE_IO dummy;
+
+    KI_TEST::SCOPED_TEMP_DIR tempDir( wxS( "kicad_fileless_sheet_" ) );
+
+    SETTINGS_MANAGER&          manager = Pgm().GetSettingsManager();
+    std::unique_ptr<SCHEMATIC> schematic;
+
+    KI_TEST::LoadSchematic( manager, "fileless_sheet/fileless_sheet", schematic );
+
+    wxFileName projectFile( KI_TEST::GetEeschemaTestDataDir() );
+    projectFile.AppendDir( wxS( "fileless_sheet" ) );
+    projectFile.SetName( wxS( "fileless_sheet" ) );
+    projectFile.SetExt( FILEEXT::ProjectFileExtension );
+
+    PROJECT* project = manager.GetProject( projectFile.GetFullPath() );
+    BOOST_REQUIRE( project );
+
+    struct UNLOAD_GUARD
+    {
+        SETTINGS_MANAGER&          manager;
+        PROJECT*                   project;
+        std::unique_ptr<SCHEMATIC>& schematic;
+
+        ~UNLOAD_GUARD()
+        {
+            schematic.reset();
+            manager.UnloadProject( project, false );
+        }
+    } unloadGuard{ manager, project, schematic };
+
+    auto findFilelessChild = []( SCHEMATIC& aSchematic ) -> SCH_SHEET*
+    {
+        if( !aSchematic.RootScreen() )
+            return nullptr;
+
+        for( SCH_ITEM* item : aSchematic.RootScreen()->Items().OfType( SCH_SHEET_T ) )
+        {
+            SCH_SHEET* sheet = static_cast<SCH_SHEET*>( item );
+
+            if( sheet->GetFileName().IsEmpty() )
+                return sheet;
+        }
+
+        return nullptr;
+    };
+
+    SCH_SHEET* child = findFilelessChild( *schematic );
+    BOOST_REQUIRE( child );
+    BOOST_CHECK( child->GetScreen() == nullptr );
+    BOOST_CHECK( child->GetFileName().IsEmpty() );
+    BOOST_CHECK_EQUAL( child->GetPins().size(), 1 );
+
+    SCH_SHEET_LIST hierarchy = schematic->BuildSheetListSortedByPageNumbers();
+    BOOST_CHECK_EQUAL( hierarchy.size(), 1 );
+
+    for( const SCH_SHEET_PATH& path : hierarchy )
+        BOOST_CHECK( path.Last() != child );
+
+    wxFileName out( tempDir.ChildPathStr( wxS( "fileless_sheet.kicad_sch" ) ) );
+
+    BOOST_REQUIRE( SCH_API_SAVE::SaveSchematicAs( *schematic, *project, out.GetFullPath() ) );
+    BOOST_REQUIRE( wxFileExists( out.GetFullPath() ) );
+
+    auto                    reloaded = std::make_unique<SCHEMATIC>( project );
+    SCH_IO_KICAD_SEXPR      io;
+    SCH_SHEET*              reloadedRoot = nullptr;
+
+    BOOST_REQUIRE_NO_THROW( reloadedRoot = io.LoadSchematicFile( out.GetFullPath(), reloaded.get() ) );
+    BOOST_REQUIRE( reloadedRoot != nullptr );
+    BOOST_CHECK( io.GetError().IsEmpty() );
+
+    reloaded->SetTopLevelSheets( { reloadedRoot } );
+
+    SCH_SHEET* reloadedChild = findFilelessChild( *reloaded );
+    BOOST_REQUIRE( reloadedChild );
+    BOOST_CHECK( reloadedChild->GetScreen() == nullptr );
+    BOOST_CHECK( reloadedChild->GetFileName().IsEmpty() );
+    BOOST_CHECK_EQUAL( reloadedChild->GetPins().size(), 1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( FilelessChildDoesNotTripRecursionGuard )
+{
+    m_schematic->Reset();
+
+    SCH_SHEET* rootSheet = m_schematic->GetTopLevelSheet( 0 );
+    BOOST_REQUIRE( rootSheet );
+    BOOST_REQUIRE( rootSheet->GetScreen() );
+    BOOST_REQUIRE( rootSheet->GetFileName().IsEmpty() );
+
+    SCH_SHEET* child = new SCH_SHEET( rootSheet );
+    BOOST_REQUIRE( !child->HasSchematicFile() );
+
+    rootSheet->GetScreen()->Append( child );
+
+    BOOST_CHECK_NO_THROW( m_schematic->RefreshHierarchy() );
+
+    SCH_SHEET_LIST hierarchy = m_schematic->BuildSheetListSortedByPageNumbers();
+    BOOST_CHECK_EQUAL( hierarchy.size(), 1 );
+    BOOST_CHECK( hierarchy[0].Last() == rootSheet );
 }
 
 

@@ -765,7 +765,7 @@ void PCB_TUNING_PATTERN::EditStart( GENERATOR_TOOL* aTool, BOARD* aBoard, BOARD_
     }
 
     PCB_TRACK* track = nullptr;
-    m_origin = PNS::HELPERS::SnapToNearestTrack( m_origin, aBoard, nullptr, &track );
+    m_origin = PNS::HELPERS::SnapToNearestTrack( m_origin, aBoard, nullptr, &track, GetLayer() );
     wxCHECK( track, /* void */ );
 
     m_settings.m_netClass = track->GetEffectiveNetClass();
@@ -822,7 +822,7 @@ void PCB_TUNING_PATTERN::EditStart( GENERATOR_TOOL* aTool, BOARD* aBoard, BOARD_
             NETINFO_ITEM* coupledNet = aBoard->DpCoupledNet( net );
 
             if( coupledNet )
-                PNS::HELPERS::SnapToNearestTrack( m_origin, aBoard, coupledNet, &coupledTrack );
+                PNS::HELPERS::SnapToNearestTrack( m_origin, aBoard, coupledNet, &coupledTrack, GetLayer() );
 
             pnsCoupledItem.SetParent( coupledTrack );
             pnsCoupledItem.SetNet( coupledNet );
@@ -908,8 +908,8 @@ bool PCB_TUNING_PATTERN::initBaseLine( PNS::ROUTER* aRouter, int aPNSLayer, BOAR
 {
     PNS::NODE* world = aRouter->GetWorld();
 
-    aStart = PNS::HELPERS::SnapToNearestTrack( aStart, aBoard, aNet, nullptr );
-    aEnd = PNS::HELPERS::SnapToNearestTrack( aEnd, aBoard, aNet, nullptr );
+    aStart = PNS::HELPERS::SnapToNearestTrack( aStart, aBoard, aNet, nullptr, GetLayer() );
+    aEnd = PNS::HELPERS::SnapToNearestTrack( aEnd, aBoard, aNet, nullptr, GetLayer() );
 
     VECTOR2I startSnapPoint, endSnapPoint;
 
@@ -948,7 +948,7 @@ bool PCB_TUNING_PATTERN::initBaseLines( PNS::ROUTER* aRouter, int aPNSLayer, BOA
 
     PCB_TRACK* track = nullptr;
 
-    m_origin = PNS::HELPERS::SnapToNearestTrack( m_origin, aBoard, nullptr, &track );
+    m_origin = PNS::HELPERS::SnapToNearestTrack( m_origin, aBoard, nullptr, &track, GetLayer() );
     wxCHECK( track, false );
 
     NETINFO_ITEM* net = track->GetNet();
@@ -962,8 +962,8 @@ bool PCB_TUNING_PATTERN::initBaseLines( PNS::ROUTER* aRouter, int aPNSLayer, BOA
     {
         if( NETINFO_ITEM* coupledNet = aBoard->DpCoupledNet( net ) )
         {
-            VECTOR2I coupledStart = PNS::HELPERS::SnapToNearestTrack( m_origin, aBoard, coupledNet, nullptr );
-            VECTOR2I coupledEnd = PNS::HELPERS::SnapToNearestTrack( m_end, aBoard, coupledNet, nullptr );
+            VECTOR2I coupledStart = m_origin;
+            VECTOR2I coupledEnd = m_end;
 
             return initBaseLine( aRouter, aPNSLayer, aBoard, coupledStart, coupledEnd, coupledNet,
                                  m_baseLineCoupled );
@@ -1053,7 +1053,7 @@ void PCB_TUNING_PATTERN::Remove( GENERATOR_TOOL* aTool, BOARD* aBoard, BOARD_COM
     // PNS layers and PCB layers have different coding. so convert PCB layer to PNS layer
     int pnslayer = iface->GetPNSLayerFromBoardLayer( GetLayer() );
 
-    if( baselineValid() )
+    if( baselineValid() && !GetItems().empty() )
     {
         bool success = true;
 
@@ -1335,8 +1335,6 @@ bool PCB_TUNING_PATTERN::Update( GENERATOR_TOOL* aTool, BOARD* aBoard, BOARD_COM
             }
         }
     };
-
-    iface->SetStartLayerFromPCBNew( pcblayer );
 
     if( router->RoutingInProgress() )
     {

@@ -253,6 +253,8 @@ SYMBOL_EDIT_FRAME::SYMBOL_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
     configureToolbars();
     RecreateToolbars();
 
+    GetToolManager()->RunAction( ACTIONS::pluginsReload );
+
     UpdateSymbolMsgPanelInfo();
     RebuildSymbolUnitAndBodyStyleLists();
 
@@ -1450,7 +1452,7 @@ wxString SYMBOL_EDIT_FRAME::AddLibraryFile( bool aCreateNew )
     wxCHECK( optTable.has_value(), wxEmptyString );
     LIBRARY_TABLE* table = optTable.value();
 
-    wxString libName = fn.GetName();
+    wxString libName = LIB_ID::FixIllegalLibNicknameChars( fn.GetName() );
 
     if( libName.IsEmpty() )
         return wxEmptyString;
@@ -2496,18 +2498,9 @@ bool SYMBOL_EDIT_FRAME::addLibTableEntry( const wxString& aLibFile, LIBRARY_TABL
     LIBRARY_MANAGER&        manager = Pgm().GetLibraryManager();
     const ENV_VAR_MAP&      envVars = Pgm().GetLocalEnvVariables();
 
-    if( adapter->HasLibrary( libNickname ) )
-    {
-        wxString tmp;
-        int suffix = 1;
-
-        while( adapter->HasLibrary( libNickname ) )
-        {
-            tmp.Printf( "%s%d", fn.GetName(), suffix );
-            libNickname = tmp;
-            suffix += 1;
-        }
-    }
+    // Rows that failed to load still own their nickname
+    for( int suffix = 1; adapter->GetRow( libNickname ); ++suffix )
+        libNickname = wxString::Format( wxS( "%s%d" ), fn.GetName(), suffix );
 
     std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, aScope );
     wxCHECK( optTable.has_value(), false );
@@ -2523,7 +2516,7 @@ bool SYMBOL_EDIT_FRAME::addLibTableEntry( const wxString& aLibFile, LIBRARY_TABL
                                                                                     : wxString( wxEmptyString ) );
 
     row->SetURI( normalizedPath );
-    row->SetType( SCH_IO_MGR::ShowType( SCH_IO_MGR::GuessPluginTypeFromLibPath( normalizedPath ) ) );
+    row->SetType( SCH_IO_MGR::ShowType( SCH_IO_MGR::SCH_KICAD ) );
 
     bool success = true;
 
@@ -2553,27 +2546,16 @@ bool SYMBOL_EDIT_FRAME::replaceLibTableEntry( const wxString& aLibNickname, cons
     SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( &Prj() );
     LIBRARY_MANAGER&        manager = Pgm().GetLibraryManager();
     LIBRARY_TABLE*          table = nullptr;
-    LIBRARY_TABLE_SCOPE     scope = LIBRARY_TABLE_SCOPE::GLOBAL;
+    LIBRARY_TABLE_SCOPE     scope = LIBRARY_TABLE_SCOPE::PROJECT;
 
-    // Check the global library table first because checking the project library table
-    // checks the global library table as well due to library chaining.
+    // Prefer the project row, which shadows a global row of the same name
+    if( !adapter->GetRow( aLibNickname, scope ) )
+        scope = LIBRARY_TABLE_SCOPE::GLOBAL;
+
     if( adapter->GetRow( aLibNickname, scope ) )
     {
-        std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, scope );
-        wxCHECK( optTable.has_value(), false );
-        table = optTable.value();
-    }
-    else
-    {
-        scope = LIBRARY_TABLE_SCOPE::PROJECT;
-
-        if( adapter->GetRow( aLibNickname, scope ) )
-        {
-            std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, scope );
-
-            if( optTable.has_value() )
-                table = optTable.value();
-        }
+        if( std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL, scope ) )
+            table = optTable.value();
     }
 
     wxCHECK( table, false );

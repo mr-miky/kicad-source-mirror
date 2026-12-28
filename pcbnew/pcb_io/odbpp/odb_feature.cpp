@@ -636,9 +636,8 @@ void FEATURES_MANAGER::AddTrack( PCB_LAYER_ID aLayer, PCB_TRACK* track )
                         if( via->GetViaType() == VIATYPE::MICROVIA && m_role == ODB_LAYER_ROLE::DRILL )
                             AddSystemAttribute( feature, ODB_ATTR::VIA_TYPE::LASER );
 
-                        AddSystemAttribute(
-                                feature,
-                                ODB_ATTR::GEOMETRY{ "VIA_RoundD" + std::to_string( via->GetWidth( aLayer ) ) } );
+                        AddSystemAttribute( feature,
+                                            ODB_ATTR::GEOMETRY{ m_plugin->GetViaGeometryName( via ).ToStdString() } );
                     } );
         }
         else
@@ -654,8 +653,8 @@ void FEATURES_MANAGER::AddTrack( PCB_LAYER_ID aLayer, PCB_TRACK* track )
 
                                    AddSystemAttribute( feature, ODB_ATTR::PAD_USAGE::VIA );
                                    AddSystemAttribute(
-                                           feature, ODB_ATTR::GEOMETRY{ "VIA_RoundD"
-                                                                        + std::to_string( via->GetWidth( aLayer ) ) } );
+                                           feature,
+                                           ODB_ATTR::GEOMETRY{ m_plugin->GetViaGeometryName( via ).ToStdString() } );
                                } );
         }
     }
@@ -957,9 +956,13 @@ void FEATURES_MANAGER::AddDimension( PCB_LAYER_ID aLayer, PCB_DIMENSION_BASE* di
 
 void FEATURES_MANAGER::AddPad( PCB_LAYER_ID aLayer, PAD* pad )
 {
-    auto iter = GetODBPlugin()->GetPadSubnetMap().find( pad );
+    const auto& subnetMap = GetODBPlugin()->GetPadSubnetMap();
+    const auto  iter = subnetMap.find( pad );
 
-    if( iter == GetODBPlugin()->GetPadSubnetMap().end() )
+    EDA_DATA::SUB_NET_TOEPRINT* subnet = iter != subnetMap.end() ? iter->second : nullptr;
+
+    // An aperture has no pin, so it has no subnet to hang its paste or mask feature on
+    if( !subnet && !IsAperture( *pad ) )
     {
         wxLogTrace( traceOdbppIo, wxT( "Failed to get subnet top data" ) );
         return;
@@ -976,9 +979,8 @@ void FEATURES_MANAGER::AddPad( PCB_LAYER_ID aLayer, PAD* pad )
         forEachNewFeature( first,
                            [&]( ODB_FEATURE& feature, size_t index )
                            {
-                               if( IsCopperLayer( aLayer ) )
-                                   iter->second->AddFeatureID( EDA_DATA::FEATURE_ID::TYPE::COPPER, m_layerName,
-                                                               index );
+                               if( subnet && IsCopperLayer( aLayer ) )
+                                   subnet->AddFeatureID( EDA_DATA::FEATURE_ID::TYPE::COPPER, m_layerName, index );
 
                                switch( role )
                                {
@@ -1029,14 +1031,13 @@ void FEATURES_MANAGER::AddPad( PCB_LAYER_ID aLayer, PAD* pad )
                 AddPadCircle( operation->m_Position, operation->m_Diameter );
             }
 
-            if( pad->GetAttribute() == PAD_ATTRIB::PTH && !operation->IsBackdrill() )
+            if( subnet && pad->GetAttribute() == PAD_ATTRIB::PTH && !operation->IsBackdrill() )
             {
                 // only plated holes link to subnet
                 forEachNewFeature( first,
                                    [&]( ODB_FEATURE& feature, size_t index )
                                    {
-                                       iter->second->AddFeatureID( EDA_DATA::FEATURE_ID::TYPE::HOLE, m_layerName,
-                                                                   index );
+                                       subnet->AddFeatureID( EDA_DATA::FEATURE_ID::TYPE::HOLE, m_layerName, index );
                                        AddSystemAttribute( feature, ODB_ATTR::DRILL::PLATED );
 
                                        if( GetFabPadRole( *pad ) == FAB_PAD_ROLE::PRESSFIT )

@@ -142,6 +142,16 @@ EDA_3D_VIEWER_FRAME* PCB_BASE_FRAME::GetOur3DViewerFrame()
 }
 
 
+void PCB_BASE_FRAME::Stop3DViewLoad()
+{
+    if( EDA_3D_VIEWER_FRAME* viewer = GetOur3DViewerFrame() )
+    {
+        if( EDA_3D_CANVAS* canvas = viewer->GetCanvas() )
+            canvas->StopBgWorker();
+    }
+}
+
+
 void PCB_BASE_FRAME::Update3DView( bool aMarkDirty, bool aRefresh, const wxString* aTitle )
 {
     if( EDA_3D_VIEWER_FRAME* draw3DFrame = GetOur3DViewerFrame() )
@@ -304,6 +314,10 @@ void PCB_BASE_FRAME::FocusOnItems( const std::vector<BOARD_ITEM*>& aItems, PCB_L
     {
         if( item && item != DELETED_BOARD_ITEM::GetInstance() )
         {
+            // A marker brightened along with its item must not take the focus from it
+            if( item->Type() == PCB_MARKER_T && aItems.size() > 1 )
+                continue;
+
             // Focus on the object's location.  Prefer a visible part of the object to its anchor
             // in order to keep from scrolling around.
 
@@ -994,8 +1008,16 @@ void PCB_BASE_FRAME::OnModify()
 void PCB_BASE_FRAME::rebuildConnectivity()
 {
     GetBoard()->BuildConnectivity();
+    GetBoard()->OnRatsnestChanged();
     GetToolManager()->PostEvent( EVENTS::ConnectivityChangedEvent );
     GetCanvas()->RedrawRatsnest();
+}
+
+
+void PCB_BASE_FRAME::deleteAllFootprints()
+{
+    Stop3DViewLoad();
+    GetBoard()->DeleteAllFootprints();
 }
 
 

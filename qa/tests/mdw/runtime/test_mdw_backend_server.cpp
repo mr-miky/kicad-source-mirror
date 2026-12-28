@@ -22,11 +22,13 @@
 
 #include <mdw_runtime/mdw_backend_server.h>
 
+#include <kinng_version_shim.h>
 #include <nng/nng.h>
-#include <nng/protocol/reqrep0/req.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <limits>
 #include <random>
 #include <string>
 #include <thread>
@@ -40,8 +42,8 @@ BOOST_AUTO_TEST_SUITE( MdwBackendServer )
 // once spend nearly all their time in nng, which is where the stop has to land
 BOOST_AUTO_TEST_CASE( StopDuringReplyIsSafe )
 {
-    kiapi::mdw::MdwRequest request;
-    BOOST_REQUIRE( request.mutable_payload()->PackFrom( kiapi::mdw::PingRequest() ) );
+    kicad::mdw::MdwRequest request;
+    BOOST_REQUIRE( request.mutable_payload()->PackFrom( kicad::mdw::PingRequest() ) );
 
     const std::string                  wire = request.SerializeAsString();
     std::mt19937                       random( 2026 );
@@ -53,8 +55,8 @@ BOOST_AUTO_TEST_CASE( StopDuringReplyIsSafe )
         const std::string  url = "inproc://mdw-stop-during-reply-" + std::to_string( i );
         MDW_BACKEND_SERVER server;
 
-        server.RegisterHandler<kiapi::mdw::PingRequest, kiapi::mdw::PingReply>(
-                []( const kiapi::mdw::PingRequest&, kiapi::mdw::PingReply& )
+        server.RegisterHandler<kicad::mdw::PingRequest, kicad::mdw::PingReply>(
+                []( const kicad::mdw::PingRequest&, kicad::mdw::PingReply& )
                 {
                     return MdwOk();
                 } );
@@ -77,13 +79,12 @@ BOOST_AUTO_TEST_CASE( StopDuringReplyIsSafe )
                     {
                         while( sending.load() )
                         {
-                            void*  reply = nullptr;
-                            size_t size = 0;
+                            nng_msg* reply = nullptr;
 
                             if( nng_send( client, const_cast<char*>( wire.data() ), wire.size(), 0 ) == 0
-                                && nng_recv( client, &reply, &size, NNG_FLAG_ALLOC ) == 0 )
+                                && nng_recvmsg( client, &reply, 0 ) == 0 )
                             {
-                                nng_free( reply, size );
+                                nng_msg_free( reply );
                                 ++replies;
                             }
                         }
@@ -99,11 +100,50 @@ BOOST_AUTO_TEST_CASE( StopDuringReplyIsSafe )
             sender.join();
 
         for( nng_socket client : clients )
-            nng_close( client );
+            KINNG_CloseSocket( client );
     }
 
     // Workers left idle would make every stop trivially safe
     BOOST_CHECK_GT( replies.load(), 0 );
+}
+
+
+// A pid that is no parent ends a Run that skips the token check, which would otherwise serve until killed
+BOOST_AUTO_TEST_CASE( RunRefusesALaunchWithoutAToken )
+{
+    MDW_BACKEND_LAUNCH launch;
+    launch.control_url = "inproc://mdw-no-token";
+    launch.parent_pid = std::numeric_limits<int>::max();
+    launch.valid = true;
+
+    MDW_BACKEND_SERVER server;
+    BOOST_CHECK_EQUAL( server.Run( launch, MDW_BACKEND_DESCRIPTOR(), nullptr ), 2 );
+}
+
+
+// The backend's own children must not inherit the token
+BOOST_AUTO_TEST_CASE( ParseLaunchTakesTheTokenOutOfTheEnvironment )
+{
+#if defined( _WIN32 )
+    BOOST_REQUIRE_EQUAL( _putenv_s( "KICAD_MDW_TOKEN", "abc" ), 0 );
+#else
+    BOOST_REQUIRE_EQUAL( setenv( "KICAD_MDW_TOKEN", "abc", 1 ), 0 );
+#endif
+
+    char  program[] = "backend";
+    char  control[] = "--control";
+    char  url[] = "inproc://x";
+    char* argv[] = { program, control, url };
+
+    MDW_ParseLaunch( 3, argv );
+    BOOST_CHECK( std::getenv( "KICAD_MDW_TOKEN" ) == nullptr );
+}
+
+
+// The package is part of every Any type URL on the wire, so it is fixed for protocol 1
+BOOST_AUTO_TEST_CASE( RequestsAreNamedInTheMdwPackage )
+{
+    BOOST_CHECK_EQUAL( std::string( kicad::mdw::Hello::descriptor()->full_name() ), "kicad.mdw.Hello" );
 }
 
 

@@ -31,14 +31,17 @@
 
 #include <wx/filename.h>
 #include <wx/log.h>
-#include <wx/process.h>
 #include <wx/utils.h>
 
+#include <nng/nng.h>
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined( __unix__ ) || defined( __APPLE__ )
@@ -50,6 +53,11 @@
 #include <unistd.h>
 #elif defined( _WIN32 )
 #include <windows.h>
+
+// MinGW headers hide it unless the build targets Windows 10
+#ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+#define PROC_THREAD_ATTRIBUTE_JOB_LIST ProcThreadAttributeValue( 13, FALSE, TRUE, FALSE )
+#endif
 #endif
 
 
@@ -68,28 +76,56 @@ MDW_BACKEND_SUPERVISOR::MDW_BACKEND_SUPERVISOR( const MDW_BACKEND_MANIFEST& aMan
         m_manifest( aManifest ),
         m_context( aContext )
 {
+#if defined( _WIN32 )
+    // The job closes with the last handle to it, a crash included, and kills the backend instead of orphaning it
+    m_job = CreateJobObjectW( nullptr, nullptr );
+
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+    if( m_job && !SetInformationJobObject( m_job, JobObjectExtendedLimitInformation, &limits, sizeof( limits ) ) )
+    {
+        CloseHandle( m_job );
+        m_job = nullptr;
+    }
+#endif
 }
 
 
 MDW_BACKEND_SUPERVISOR::~MDW_BACKEND_SUPERVISOR()
 {
     Shutdown();
+
+#if defined( _WIN32 )
+    // A child that outlived Shutdown() ends with the job
+    if( m_process )
+        CloseHandle( m_process );
+
+    if( m_job )
+        CloseHandle( m_job );
+
+    // Its pipes are not files, so the directory can go before the child does
+    if( !m_runtimeDir.IsEmpty() )
+        wxFileName::Rmdir( m_runtimeDir, wxPATH_RMDIR_RECURSIVE );
+#endif
 }
 
 
-/// True when an ipc:// url fits the platform's socket address, about 104 bytes on macOS and 108 on Linux
+/// True when an ipc:// url fits the platform's socket address, about 104 bytes on macOS and 108 on Linux, and
+/// NNG_MAXADDRLEN for a Windows named pipe
 static bool ipcUrlFits( const wxString& aUrl )
 {
 #if defined( __unix__ ) || defined( __APPLE__ )
+    // sun_path also holds the terminating NUL
+    const size_t limit = sizeof( sockaddr_un::sun_path );
+#else
+    const size_t limit = NNG_MAXADDRLEN;
+#endif
+
     const wxString prefix = wxS( "ipc://" );
     const size_t   pathBytes = aUrl.Mid( prefix.length() ).utf8_string().size();
 
-    // sun_path also holds the terminating NUL
-    return aUrl.StartsWith( prefix ) && pathBytes < sizeof( sockaddr_un::sun_path );
-#else
-    // Windows ipc:// is a named pipe, which has no short length limit
-    return aUrl.StartsWith( wxS( "ipc://" ) );
-#endif
+    return aUrl.StartsWith( prefix ) && pathBytes < limit;
 }
 
 
@@ -125,13 +161,48 @@ static wxString runtimeRoot()
 }
 
 
-/// Launch a child without wxExecute, which may only run on the main thread while every
-/// launch and restart happens on a worker. Returns the pid, or 0 on failure
-static long spawnDetached( const std::vector<wxString>& aArgv, const wxEnvVariableHashMap& aEnv )
+#if defined( _WIN32 )
+/// aArg quoted so the child's C runtime reads it back unchanged
+static wxString quoteArgument( const wxString& aArg )
 {
+    wxString quoted = wxS( "\"" );
+    size_t   slashes = 0;
+
+    for( wxUniChar c : aArg )
+    {
+        if( c == '\\' )
+        {
+            ++slashes;
+            continue;
+        }
+
+        // Backslashes escape only before a quote, which needs one more of its own
+        quoted.Append( '\\', c == '"' ? 2 * slashes + 1 : slashes );
+        quoted += c;
+        slashes = 0;
+    }
+
+    // Doubled so the closing quote is not escaped
+    quoted.Append( '\\', 2 * slashes );
+    quoted += '"';
+
+    return quoted;
+}
+#endif
+
+
+/// Launch a child in aDir, when set, without wxExecute, which may only run on the main thread while every
+/// launch and restart happens on a worker. Returns the pid, or 0 on failure. On Windows the child runs
+/// in aJob and aProcess receives its handle, which the caller must close
+static long spawnDetached( const std::vector<wxString>& aArgv, const wxEnvVariableHashMap& aEnv, const wxString& aDir,
+                           void* aJob, void*& aProcess )
+{
+    aProcess = nullptr;
+
 #if defined( __unix__ ) || defined( __APPLE__ )
     std::vector<std::string> argStrings;
     std::vector<std::string> envStrings;
+    const std::string        dir = aDir.utf8_string();
 
     for( const wxString& arg : aArgv )
         argStrings.push_back( arg.utf8_string() );
@@ -167,6 +238,9 @@ static long spawnDetached( const std::vector<wxString>& aArgv, const wxEnvVariab
         for( int fd = 3; fd < maxFd; ++fd )
             close( fd );
 
+        if( !dir.empty() && chdir( dir.c_str() ) != 0 )
+            _exit( 127 );
+
         execve( argvPtrs[0], argvPtrs.data(), envPtrs.data() );
         _exit( 127 );
     }
@@ -175,13 +249,12 @@ static long spawnDetached( const std::vector<wxString>& aArgv, const wxEnvVariab
 #elif defined( _WIN32 )
     wxString commandLine;
 
-    // None of the arguments contains a quote or ends in a backslash, so plain quoting is exact
     for( const wxString& arg : aArgv )
     {
         if( !commandLine.IsEmpty() )
             commandLine += wxS( " " );
 
-        commandLine += wxS( "\"" ) + arg + wxS( "\"" );
+        commandLine += quoteArgument( arg );
     }
 
     std::vector<wxString> names;
@@ -206,21 +279,47 @@ static long spawnDetached( const std::vector<wxString>& aArgv, const wxEnvVariab
 
     envBlock.push_back( L'\0' );
 
+    // A backend outside the job would outlive a crashed KiCad
+    if( !aJob )
+        return 0;
+
+    SIZE_T attributeBytes = 0;
+    InitializeProcThreadAttributeList( nullptr, 1, 0, &attributeBytes );
+
+    std::vector<char>            attributeStorage( attributeBytes );
+    LPPROC_THREAD_ATTRIBUTE_LIST attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>( attributeStorage.data() );
+
+    if( !InitializeProcThreadAttributeList( attributes, 1, 0, &attributeBytes ) )
+        return 0;
+
     std::wstring        cmd = commandLine.ToStdWstring();
-    STARTUPINFOW        startup = {};
+    std::wstring        dir = aDir.ToStdWstring();
+    HANDLE              job = aJob;
+    STARTUPINFOEXW      startup = {};
     PROCESS_INFORMATION info = {};
 
-    startup.cb = sizeof( startup );
+    startup.StartupInfo.cb = sizeof( startup );
+    startup.lpAttributeList = attributes;
 
-    if( !CreateProcessW( nullptr, cmd.data(), nullptr, nullptr, FALSE,
-                         CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, envBlock.data(), nullptr, &startup,
-                         &info ) )
+    // Born in the job, so a KiCad exit at any moment takes the backend with it
+    bool created =
+            UpdateProcThreadAttribute( attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof( job ), nullptr,
+                                       nullptr )
+            && CreateProcessW( nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                               CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                               envBlock.data(), dir.empty() ? nullptr : dir.c_str(), &startup.StartupInfo, &info );
+    DWORD error = created ? ERROR_SUCCESS : GetLastError();
+
+    DeleteProcThreadAttributeList( attributes );
+
+    if( !created )
     {
+        wxLogTrace( traceMdw, wxS( "MDW backend could not start in its job (error %lu)" ), error );
         return 0;
     }
 
     CloseHandle( info.hThread );
-    CloseHandle( info.hProcess );
+    aProcess = info.hProcess;
     return static_cast<long>( info.dwProcessId );
 #else
     return 0;
@@ -260,6 +359,11 @@ bool MDW_BACKEND_SUPERVISOR::makeRuntimeDir()
     {
         std::lock_guard<std::mutex> lock( m_backendMutex );
         m_runtimeDir = dir.GetPath();
+
+#if defined( _WIN32 )
+        static std::atomic<unsigned long> spawns{ 0 };
+        m_spawnSerial = ++spawns;
+#endif
     }
 
     m_channelToken = token;
@@ -279,30 +383,41 @@ bool MDW_BACKEND_SUPERVISOR::makeRuntimeDir()
 
 bool MDW_BACKEND_SUPERVISOR::spawnProcess()
 {
+    // A child that outlived its kill still owns the handle and directory a new spawn would overwrite
+    if( !reapSurvivor() )
+    {
+        wxLogTrace( traceMdw, wxS( "MDW backend %ld still running; not starting another" ), m_pid );
+        return false;
+    }
+
+    // A relative program would be found from whatever folder the child starts in
+    if( m_manifest.command.empty() || !MdwIsAbsolutePath( m_manifest.command.front() ) )
+    {
+        wxLogTrace( traceMdw, wxS( "MDW manifest %s names no absolute program" ), m_manifest.backend_id );
+        return false;
+    }
+
     if( !makeRuntimeDir() )
         return false;
 
     wxString eventsUrl = IpcUrl( wxS( "events.sock" ) );
 
-    std::vector<wxString> argv = { m_manifest.executable_path,
-                                   wxS( "--kicad-mdw" ),
-                                   wxS( "--control" ),
-                                   m_controlUrl,
-                                   wxS( "--events" ),
-                                   eventsUrl,
-                                   wxS( "--parent-pid" ),
-                                   wxString::Format( wxS( "%ld" ), static_cast<long>( wxGetProcessId() ) ) };
+    std::vector<wxString> argv = m_manifest.command;
+
+    argv.insert( argv.end(),
+                 { wxS( "--kicad-mdw" ), wxS( "--control" ), m_controlUrl, wxS( "--events" ), eventsUrl,
+                   wxS( "--parent-pid" ), wxString::Format( wxS( "%ld" ), static_cast<long>( wxGetProcessId() ) ) } );
 
     // The channel token travels in the environment, never on the command line
     wxEnvVariableHashMap env;
     wxGetEnvMap( &env );
     env[wxS( "KICAD_MDW_TOKEN" )] = m_channelToken;
 
-    m_pid = spawnDetached( argv, env );
+    m_pid = spawnDetached( argv, env, m_manifest.working_dir, m_job, m_process );
 
     if( m_pid <= 0 )
     {
-        wxLogTrace( traceMdw, wxS( "MDW supervisor failed to launch %s" ), m_manifest.executable_path );
+        wxLogTrace( traceMdw, wxS( "MDW supervisor failed to launch %s" ), m_manifest.command.front() );
         return false;
     }
 
@@ -324,7 +439,14 @@ wxString MDW_BACKEND_SUPERVISOR::IpcUrl( const wxString& aSocketName ) const
     if( m_runtimeDir.IsEmpty() )
         return wxEmptyString;
 
+#if defined( _WIN32 )
+    // %TEMP% can exceed NNG's limit or the ANSI code page of the backend's argv, so it stays out of the name
+    // The pid and serial make the name unique and the random leaf keeps it from being guessed
+    return wxString::Format( wxS( "ipc://kicad-mdw-%ld-%lu-%s-%s" ), static_cast<long>( wxGetProcessId() ),
+                             m_spawnSerial, m_runtimeDir.AfterLast( wxFileName::GetPathSeparator() ), aSocketName );
+#else
     return wxS( "ipc://" ) + m_runtimeDir + wxFileName::GetPathSeparator() + aSocketName;
+#endif
 }
 
 
@@ -336,44 +458,67 @@ std::shared_ptr<MDW_BACKEND> MDW_BACKEND_SUPERVISOR::exchangeBackend( std::share
 }
 
 
-bool MDW_BACKEND_SUPERVISOR::Launch( int aHandshakeTimeoutMs )
+MDW_RESULT MDW_BACKEND_SUPERVISOR::Launch( int aHandshakeTimeoutMs )
 {
     m_shutdownRequested = false;
 
+    const wxString   name = m_manifest.display_name.IsEmpty() ? m_manifest.backend_id : m_manifest.display_name;
+    const MDW_RESULT notStarted =
+            MDW_RESULT::Fail( MDW_ERROR_CODE::NETWORK, wxString::Format( _( "%s could not be started." ), name ) );
+
     if( !spawnProcess() )
-        return false;
+        return notStarted;
 
     auto              backend = std::make_shared<MDW_BACKEND>( m_controlUrl.utf8_string(), m_channelToken );
-    kiapi::mdw::Hello hello = makeHello();
+    kicad::mdw::Hello hello = makeHello();
     backend->SetOutcomeHook( outcomeHook() );
+    backend->SetBoundServer( m_manifest.server_scheme, m_manifest.binds_project_repository
+                                                               && m_context.role == kicad::mdw::BR_PROJECT
+                                                               && !m_context.projectPath.IsEmpty() );
 
     if( !backend->Start() )
     {
         terminateProcess();
-        return false;
+        return notStarted;
     }
 
-    if( !backend->Handshake( hello, aHandshakeTimeoutMs ) )
+    bool       answered = false;
+    MDW_RESULT handshake = backend->Handshake( hello, aHandshakeTimeoutMs, &answered );
+
+    if( !handshake.IsOk() )
     {
         wxLogTrace( traceMdw, wxS( "MDW handshake with %s failed" ), m_manifest.backend_id );
         backend->Stop();
         terminateProcess();
-        return false;
+
+        // A backend that never answered the Hello never started, whatever ended the wait
+        // A cancel made here stays one, for the caller that asked for it
+        if( !answered )
+            return handshake.error == MDW_ERROR_CODE::CANCELLED ? handshake : notStarted;
+
+        // A backend that refused to start has no operation outcome for a caller to act on
+        const wxString& why = handshake.message.IsEmpty() ? notStarted.message : handshake.message;
+        MDW_RESULT      refused = MDW_RESULT::Fail( MDW_ERROR_CODE::NETWORK, why );
+
+        refused.detail = handshake.detail;
+        return refused;
     }
 
     // Published only once usable, so no other thread sees a half-started backend
     exchangeBackend( std::move( backend ) );
     m_online.store( true );
 
-    return true;
+    return handshake;
 }
 
 
-kiapi::mdw::Hello MDW_BACKEND_SUPERVISOR::makeHello()
+kicad::mdw::Hello MDW_BACKEND_SUPERVISOR::makeHello()
 {
-    kiapi::mdw::Hello hello;
+    kicad::mdw::Hello hello;
     hello.mutable_workspace()->set_workspace_id( MdwToUtf8( m_context.workspaceId ) );
     hello.mutable_workspace()->set_locator( MdwToUtf8( m_context.locator ) );
+    hello.mutable_workspace()->set_role( m_context.role );
+    hello.mutable_workspace()->set_login_endpoint( MdwToUtf8( m_context.loginEndpoint ) );
 
     if( !m_context.projectPath.IsEmpty() )
         hello.mutable_workspace()->set_local_root( MdwToUtf8( wxFileName( m_context.projectPath ).GetPath() ) );
@@ -444,7 +589,7 @@ void MDW_BACKEND_SUPERVISOR::awaitExit( const std::vector<MDW_BACKEND_SUPERVISOR
     {
         bool running = false;
 
-        // An exited child stays a zombie until reaped and still looks alive to wxProcess::Exists()
+        // Reaped rather than probed, as an exited child stays a zombie that still looks alive until reaped
         for( MDW_BACKEND_SUPERVISOR* supervisor : aSupervisors )
             running |= supervisor->m_pid > 0 && !supervisor->reapIfExited();
 
@@ -458,6 +603,7 @@ void MDW_BACKEND_SUPERVISOR::awaitExit( const std::vector<MDW_BACKEND_SUPERVISOR
 
 void MDW_BACKEND_SUPERVISOR::terminateAll( const std::vector<MDW_BACKEND_SUPERVISOR*>& aSupervisors )
 {
+#if defined( __unix__ ) || defined( __APPLE__ )
     for( MDW_BACKEND_SUPERVISOR* supervisor : aSupervisors )
     {
         if( supervisor->m_pid > 0 && !supervisor->reapIfExited() )
@@ -472,14 +618,33 @@ void MDW_BACKEND_SUPERVISOR::terminateAll( const std::vector<MDW_BACKEND_SUPERVI
         {
             wxKill( supervisor->m_pid, wxSIGKILL );
 
-#if defined( __unix__ ) || defined( __APPLE__ )
             int status = 0;
 
             while( waitpid( static_cast<pid_t>( supervisor->m_pid ), &status, 0 ) < 0 && errno == EINTR )
                 ;
-#endif
 
             supervisor->m_pid = 0;
+        }
+    }
+#elif defined( _WIN32 )
+    // A windowless backend never sees wxKill's soft close, so waiting on one would only delay the hard kill
+    for( MDW_BACKEND_SUPERVISOR* supervisor : aSupervisors )
+    {
+        if( supervisor->m_pid > 0 && !supervisor->reapIfExited() )
+            TerminateProcess( supervisor->m_process, 1 );
+    }
+
+    // One wait for all of them, so several stuck backends cost no more than one
+    awaitExit( aSupervisors, std::chrono::seconds( 2 ) );
+#endif
+
+    for( MDW_BACKEND_SUPERVISOR* supervisor : aSupervisors )
+    {
+        // Kept until its exit is seen, so its handle and directory are cleaned up later rather than forgotten
+        if( supervisor->m_pid > 0 )
+        {
+            wxLogTrace( traceMdw, wxS( "MDW backend %ld outlived its kill" ), supervisor->m_pid );
+            continue;
         }
 
         // Each spawn mints its own directory, so the old one only holds dead sockets
@@ -499,12 +664,21 @@ void MDW_BACKEND_SUPERVISOR::terminateAll( const std::vector<MDW_BACKEND_SUPERVI
 void MDW_BACKEND_SUPERVISOR::ShutdownAll( const std::vector<MDW_BACKEND_SUPERVISOR*>& aSupervisors )
 {
     const std::chrono::milliseconds           byeGrace( 2000 );
+    std::vector<MDW_BACKEND_SUPERVISOR*>      stopping;
     std::vector<MDW_BACKEND_SUPERVISOR*>      asked;
     std::vector<std::shared_ptr<MDW_BACKEND>> backends;
 
     for( MDW_BACKEND_SUPERVISOR* supervisor : aSupervisors )
     {
-        supervisor->m_shutdownRequested = true;
+        // A child that outlived the first kill would cost another full wait on every later call
+        if( std::exchange( supervisor->m_shutdownRequested, true ) )
+        {
+            // One that has exited since leaves its handle and directory to clean up without a wait
+            supervisor->reapSurvivor();
+            continue;
+        }
+
+        stopping.push_back( supervisor );
         supervisor->m_online.store( false );
 
         if( std::shared_ptr<MDW_BACKEND> backend = supervisor->exchangeBackend( nullptr ) )
@@ -516,13 +690,28 @@ void MDW_BACKEND_SUPERVISOR::ShutdownAll( const std::vector<MDW_BACKEND_SUPERVIS
     }
 
     // Every backend has its Bye before any is waited on, so they exit together
+#if defined( _WIN32 )
+    // No soft kill follows on Windows, so this wait keeps the time one gave a backend finishing its cleanup
+    awaitExit( asked, byeGrace + std::chrono::seconds( 3 ) );
+#else
     awaitExit( asked, byeGrace );
+#endif
 
     // Not sooner, since stopping the transport aborts a Bye still in flight
     for( std::shared_ptr<MDW_BACKEND>& backend : backends )
         backend->Stop();
 
-    terminateAll( aSupervisors );
+    terminateAll( stopping );
+}
+
+
+bool MDW_BACKEND_SUPERVISOR::reapSurvivor()
+{
+    if( m_pid > 0 && !reapIfExited() )
+        return false;
+
+    terminateProcess();
+    return true;
 }
 
 
@@ -539,9 +728,12 @@ bool MDW_BACKEND_SUPERVISOR::reapIfExited()
     // reaped elsewhere counts as gone
     if( reaped == 0 || ( reaped < 0 && errno != ECHILD ) )
         return false;
-#else
-    if( wxProcess::Exists( m_pid ) )
+#elif defined( _WIN32 )
+    if( WaitForSingleObject( m_process, 0 ) != WAIT_OBJECT_0 )
         return false;
+
+    CloseHandle( m_process );
+    m_process = nullptr;
 #endif
 
     m_pid = 0;
@@ -591,5 +783,5 @@ bool MDW_BACKEND_SUPERVISOR::Restart( int aHandshakeTimeoutMs )
 
     terminateProcess();
 
-    return Launch( aHandshakeTimeoutMs );
+    return Launch( aHandshakeTimeoutMs ).IsOk();
 }

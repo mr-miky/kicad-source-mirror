@@ -25,6 +25,7 @@
 #include <qa_utils/file_utils.h>
 #include <qa_utils/wx_utils/unit_test_utils.h>
 #include <project_template.h>
+#include <project_tree_traverser.h>
 #include <settings/settings_manager.h>
 
 #include <wx/dir.h>
@@ -34,6 +35,10 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+
+#ifndef __WINDOWS__
+#include <sys/stat.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -173,6 +178,28 @@ BOOST_AUTO_TEST_CASE( CreateProjectRenamesDirectories )
 
     BOOST_CHECK_MESSAGE( !fs::exists( destPath / "testtemplate-lib" ),
                          "Old directory name should not exist" );
+}
+
+
+// Regression test for https://gitlab.com/kicad/code/kicad/-/issues/25250
+BOOST_AUTO_TEST_CASE( DestinationPathComponentMatchingTemplateIsKept )
+{
+    CreateTemplateStructure( "probe", {}, { "probe.kicad_pro" } );
+
+    fs::path destPath = m_tempDir / "out" / "probe" / "test";
+
+    PROJECT_TEMPLATE tmpl( FromFsPath( m_tempDir / "probe" ) );
+
+    wxFileName newProjectPath;
+    newProjectPath.SetPath( FromFsPath( destPath ) );
+    newProjectPath.SetName( wxS( "test" ) );
+    newProjectPath.SetExt( wxS( "kicad_pro" ) );
+
+    std::vector<wxFileName> destFiles;
+    tmpl.GetDestinationFiles( newProjectPath, destFiles );
+
+    BOOST_REQUIRE_EQUAL( destFiles.size(), 1u );
+    BOOST_CHECK_EQUAL( destFiles[0].GetFullPath(), FromFsPath( destPath / "test.kicad_pro" ) );
 }
 
 
@@ -334,6 +361,21 @@ BOOST_AUTO_TEST_CASE( EnsureDefaultTemplateRejectsEmptyBaseDir )
 }
 
 
+#ifndef __WINDOWS__
+// A FIFO where info.html belongs must not block seeding
+BOOST_AUTO_TEST_CASE( EnsureDefaultTemplateSkipsFifo, *boost::unit_test::timeout( 10 ) )
+{
+    fs::path metaDir = m_tempDir / "default_fifo" / "default" / "meta";
+    fs::create_directories( metaDir );
+    BOOST_REQUIRE( mkfifo( ( metaDir / "info.html" ).c_str(), 0600 ) == 0 );
+
+    EnsureDefaultProjectTemplate( FromFsPath( m_tempDir / "default_fifo" ) );
+
+    BOOST_CHECK( fs::is_fifo( metaDir / "info.html" ) );
+}
+#endif
+
+
 // Calling EnsureDefaultProjectTemplate twice must be idempotent and not clobber existing content.
 BOOST_AUTO_TEST_CASE( EnsureDefaultTemplateIsIdempotent )
 {
@@ -358,6 +400,47 @@ BOOST_AUTO_TEST_CASE( EnsureDefaultTemplateIsIdempotent )
     buffer << in.rdbuf();
 
     BOOST_CHECK_EQUAL( buffer.str(), std::string( "{\"custom\":true}" ) );
+}
+
+
+// Duplicate Template must give a writable copy of a read-only template
+BOOST_AUTO_TEST_CASE( DuplicateOfReadOnlyTemplateIsWritable )
+{
+    wxFileName seeded = EnsureDefaultProjectTemplate( FromFsPath( m_tempDir ) );
+    BOOST_REQUIRE( seeded.IsOk() );
+
+    fs::path srcDir = m_tempDir / "default";
+    fs::path destDir = m_tempDir / "default_copy";
+    fs::create_directory( destDir );
+
+    std::vector<fs::path> templateFiles;
+
+    for( const fs::directory_entry& entry : fs::recursive_directory_iterator( srcDir ) )
+    {
+        if( entry.is_regular_file() )
+            templateFiles.push_back( entry.path() );
+    }
+
+    for( const fs::path& file : templateFiles )
+    {
+        fs::permissions( file, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                         fs::perm_options::remove );
+    }
+
+    PROJECT_TREE_TRAVERSER traverser( nullptr, FromFsPath( srcDir ), wxS( "default" ), FromFsPath( destDir ),
+                                      wxS( "default_copy" ) );
+    wxDir( FromFsPath( srcDir ) ).Traverse( traverser );
+
+    for( const fs::path& file : templateFiles )
+        fs::permissions( file, fs::perms::owner_write, fs::perm_options::add );
+
+    BOOST_CHECK( traverser.GetErrors().IsEmpty() );
+
+    fs::path info = destDir / "meta" / "info.html";
+
+    BOOST_REQUIRE( fs::exists( info ) );
+    BOOST_CHECK_MESSAGE( ( fs::status( info ).permissions() & fs::perms::owner_write ) != fs::perms::none,
+                         "Duplicated meta/info.html is read only" );
 }
 
 
@@ -407,6 +490,27 @@ BOOST_AUTO_TEST_CASE( ReadOnlyTemplateProducesWritableProject )
         BOOST_REQUIRE_MESSAGE( fn.FileExists(), file.string() + " was not created" );
         BOOST_CHECK_MESSAGE( fn.IsFileWritable(), file.string() + " is read only" );
     }
+}
+
+
+// Duplicating a template whose folder shares a meta file's name must keep that meta file
+BOOST_AUTO_TEST_CASE( DuplicateKeepsMetaFileNames )
+{
+    BOOST_REQUIRE( EnsureDefaultProjectTemplate( FromFsPath( m_tempDir ) ).IsOk() );
+
+    fs::path srcDir = m_tempDir / "info";
+    fs::path destDir = m_tempDir / "Board";
+
+    fs::rename( m_tempDir / "default", srcDir );
+    fs::create_directory( destDir );
+
+    PROJECT_TREE_TRAVERSER traverser( nullptr, FromFsPath( srcDir ), wxS( "info" ), FromFsPath( destDir ),
+                                      wxS( "Board" ) );
+    wxDir( FromFsPath( srcDir ) ).Traverse( traverser );
+
+    BOOST_CHECK( traverser.GetErrors().IsEmpty() );
+    BOOST_CHECK_MESSAGE( PROJECT_TEMPLATE( FromFsPath( destDir ) ).GetError().IsEmpty(),
+                         "Duplicate lost meta/info.html" );
 }
 
 

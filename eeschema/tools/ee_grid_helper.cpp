@@ -401,7 +401,7 @@ SNAP_RESULT EE_GRID_HELPER::ResolveSnap( const VECTOR2I& aOrigin, GRID_HELPER_GR
     std::optional<VECTOR2I> guideSnap;
 
     if( m_enableSnapLine )
-        guideSnap = SnapToConstructionLines( aOrigin, nearestGrid, gridSize, snapRange );
+        guideSnap = SnapToConstructionLines( aOrigin, nearestGrid, gridSize, snapRange, snapOut );
 
     const auto anchorId = [&]( const ANCHOR& aAnchor )
     {
@@ -493,7 +493,8 @@ SNAP_RESULT EE_GRID_HELPER::ResolveSnap( const VECTOR2I& aOrigin, GRID_HELPER_GR
         }
     }
 
-    emitAngleBranchCandidates( frame.candidates, aOrigin, snapScale );
+    emitAngleBranchCandidates( frame.candidates, aOrigin, snapScale,
+                               canUseGrid() ? std::optional( aGrid ) : std::nullopt );
 
     if( inferenceEnabled )
     {
@@ -914,8 +915,17 @@ void EE_GRID_HELPER::computeAnchors( SCH_ITEM* aItem, const VECTOR2I& aRefPos, b
     {
         if( aIncludeText )
         {
-            addAnchor( aItem->GetPosition(), SNAPPABLE | CORNER, aItem );
-            addAnchor( static_cast<SCH_SHAPE*>( aItem )->GetEnd(), SNAPPABLE | CORNER, aItem );
+            SCH_SHAPE* box = static_cast<SCH_SHAPE*>( aItem );
+            VECTOR2I   topLeft = box->GetPosition();
+            VECTOR2I   botRight = box->GetEnd();
+
+            addAnchor( topLeft, SNAPPABLE | CORNER, aItem );
+            addAnchor( VECTOR2I( botRight.x, topLeft.y ), SNAPPABLE | CORNER, aItem );
+            addAnchor( botRight, SNAPPABLE | CORNER, aItem );
+            addAnchor( VECTOR2I( topLeft.x, botRight.y ), SNAPPABLE | CORNER, aItem );
+
+            if( aFrom )
+                addAnchor( box->GetCenter(), CORNER, aItem );
         }
 
         break;

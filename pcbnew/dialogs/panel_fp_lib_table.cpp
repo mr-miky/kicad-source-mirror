@@ -707,13 +707,13 @@ void PANEL_FP_LIB_TABLE::browseLibrariesHandler( wxCommandEvent& event )
     for( const wxString& filePath : files )
     {
         wxFileName fn( filePath );
-        wxString   nickname = LIB_ID::FixIllegalChars( fn.GetName(), true );
+        wxString   nickname = LIB_ID::FixIllegalLibNicknameChars( fn.GetName() );
         bool       doAdd    = true;
 
         if( fileType == PCB_IO_MGR::KICAD_SEXP
             && fn.GetExt() != FILEEXT::KiCadFootprintLibPathExtension )
         {
-            nickname = LIB_ID::FixIllegalChars( fn.GetFullName(), true ).wx_str();
+            nickname = LIB_ID::FixIllegalLibNicknameChars( fn.GetFullName() ).wx_str();
         }
 
         if( cur_model()->ContainsNickname( nickname ) )
@@ -1006,9 +1006,7 @@ void PANEL_FP_LIB_TABLE::populateEnvironReadOnlyTable()
         m_path_subs_grid->SetCellValue( row, 0, wxT( "${" ) + evName + wxT( "}" ) );
         m_path_subs_grid->SetCellEditor( row, 0, new GRID_CELL_READONLY_TEXT_EDITOR() );
 
-        wxString evValue;
-        wxGetEnv( evName, &evValue );
-        m_path_subs_grid->SetCellValue( row, 1, evValue );
+        m_path_subs_grid->SetCellValue( row, 1, ResolveEnvVar( evName, m_project ) );
         m_path_subs_grid->SetCellEditor( row, 1, new GRID_CELL_READONLY_TEXT_EDITOR() );
     }
 

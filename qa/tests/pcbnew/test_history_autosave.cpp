@@ -23,6 +23,8 @@
 #include <board.h>
 #include <board_design_settings.h>
 #include <local_history.h>
+#include <notifications_manager.h>
+#include <paths.h>
 #include <pcbnew_utils/board_file_utils.h>
 #include <pgm_base.h>
 #include <project.h>
@@ -32,11 +34,13 @@
 #include <settings/settings_manager.h>
 
 #include <git2.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <memory>
 #include <vector>
 
+#include <wx/app.h>
 #include <wx/datetime.h>
 #include <wx/dir.h>
 #include <wx/ffile.h>
@@ -150,6 +154,16 @@ struct SNAPSHOT_PROJECT
     wxString                             m_proPath;
     std::unique_ptr<SCOPED_PROJECT_LOAD> m_project;
 };
+
+
+void removeLooseObject( const wxString& aGitDir, const wxString& aHash )
+{
+    const wxString object = aGitDir + wxS( "objects/" ) + aHash.Left( 2 ) + wxS( "/" ) + aHash.Mid( 2 );
+
+    // libgit2 writes objects read-only, which Windows will not delete
+    wxFileName( object ).SetPermissions( wxS_DEFAULT );
+    BOOST_REQUIRE( wxRemoveFile( object ) );
+}
 
 
 void addViaStackPreset( BOARD_DESIGN_SETTINGS& aSettings, const wxString& aName )
@@ -308,7 +322,16 @@ BOOST_AUTO_TEST_CASE( CommitFullProjectSnapshotHandlesSubdirectories )
 
     // CommitFullProjectSnapshot must commit using the project root, not derive a wrong
     // root from the first file in the recursive collection.
-    BOOST_CHECK( history.CommitFullProjectSnapshot( path, wxS( "PCB Save" ) ) );
+    // Production passes the project path with its trailing separator
+    BOOST_CHECK( history.CommitFullProjectSnapshot( path + wxFileName::GetPathSeparator(), wxS( "PCB Save" ) ) );
+
+    git_repository* repo = nullptr;
+    git_object*     nested = nullptr;
+    BOOST_REQUIRE_EQUAL( git_repository_open( &repo, historyDir.utf8_str() ), 0 );
+    BOOST_CHECK_EQUAL( git_revparse_single( &nested, repo, "HEAD:libs/fp.kicad_mod" ), 0 );
+    BOOST_CHECK_EQUAL( git_revparse_single( &nested, repo, "HEAD:fp.kicad_mod" ), GIT_ENOTFOUND );
+    git_object_free( nested );
+    git_repository_free( repo );
 
     wxString headAfter = history.GetHeadHash( path );
     BOOST_REQUIRE( !headAfter.IsEmpty() );
@@ -1092,6 +1115,224 @@ BOOST_AUTO_TEST_CASE( ProjectSnapshotTracksRulesAndLibTables )
     BOOST_CHECK( !headHas( "files.kicad_dru" ) );
 
     history.UnregisterSaver( &tc.Project() );
+}
+
+
+// Regression test for https://gitlab.com/kicad/code/kicad/-/issues/26358
+BOOST_AUTO_TEST_CASE( UnusableHistoryIsReportedUntilABackupSucceeds )
+{
+    LIBGIT2_SCOPE              libgit2;
+    SCOPED_PGM_BACKUP_SETTINGS backupSettings;
+    SNAPSHOT_PROJECT           project( wxS( "history_report" ), wxS( "report.kicad_pro" ) );
+
+    const wxString projectPath = project.Project().GetProjectPath();
+    const wxString key = wxS( "local-history:" ) + projectPath;
+    const wxString store = wxFileName( PATHS::GetUserCachePath(), wxS( "notifications.json" ) ).GetFullPath();
+
+    // The QA process shares the user's notification file, so put it back afterwards
+    struct FILE_RESTORE
+    {
+        explicit FILE_RESTORE( const wxString& aPath ) :
+                m_path( aPath ),
+                m_existed( wxFileExists( aPath ) )
+        {
+            if( m_existed )
+                wxCopyFile( m_path, m_backup );
+        }
+
+        ~FILE_RESTORE()
+        {
+            if( m_existed )
+                wxRenameFile( m_backup, m_path, true );
+            else if( wxFileExists( m_path ) )
+                wxRemoveFile( m_path );
+        }
+
+        wxString m_path;
+        wxString m_backup = m_path + wxS( ".qa" );
+        bool     m_existed;
+    } restoreStore( store );
+
+    auto isReported = [&]()
+    {
+        wxAppConsole::GetInstance()->ProcessPendingEvents();
+
+        if( !wxFileExists( store ) )
+            return false;
+
+        nlohmann::json saved = nlohmann::json::parse( readTextFile( store ) );
+
+        return std::any_of( saved.begin(), saved.end(),
+                            [&]( const nlohmann::json& aEntry )
+                            {
+                                return aEntry.at( "key" ) == std::string( key.utf8_str() );
+                            } );
+    };
+
+    LOCAL_HISTORY history;
+    history.RegisterProjectSaver( &project.Project() );
+
+    // A gitdir link to nowhere makes libgit2 refuse the repository
+    const wxString gitLink = projectPath + wxS( ".history/.git" );
+    BOOST_REQUIRE( wxFileName::Mkdir( projectPath + wxS( ".history" ), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) );
+    writeTextFile( gitLink, wxS( "gitdir: missing\n" ) );
+
+    history.RunRegisteredSaversAndCommit( projectPath, wxS( "PCB Save" ), wxS( "pcb" ) );
+    BOOST_CHECK( isReported() );
+
+    // A lasting fault stays dismissed
+    Pgm().GetNotificationsManager().Remove( key );
+    history.RunRegisteredSaversAndCommit( projectPath, wxS( "PCB Save" ), wxS( "pcb" ) );
+    BOOST_CHECK( !isReported() );
+
+    Pgm().GetNotificationsManager().CreateOrUpdate( key, wxS( "stale" ), wxEmptyString );
+    BOOST_REQUIRE( wxRemoveFile( gitLink ) );
+
+    history.RunRegisteredSaversAndCommit( projectPath, wxS( "PCB Save" ), wxS( "pcb" ) );
+    BOOST_CHECK( !isReported() );
+}
+
+
+// A history whose HEAD commit object is gone must be refused, not dereferenced
+BOOST_AUTO_TEST_CASE( MissingHeadCommitIsRefused )
+{
+    LIBGIT2_SCOPE              libgit2;
+    SCOPED_PGM_BACKUP_SETTINGS backupSettings;
+    SNAPSHOT_PROJECT           project( wxS( "history_headless" ), wxS( "headless.kicad_pro" ) );
+
+    const wxString projectPath = project.Project().GetProjectPath();
+    LOCAL_HISTORY  history;
+
+    BOOST_REQUIRE( history.CommitFullProjectSnapshot( projectPath, wxS( "Initial" ) ) );
+
+    const wxString hash = history.GetHeadHash( projectPath );
+
+    removeLooseObject( projectPath + wxS( ".history/.git/" ), hash );
+
+    writeTextFile( project.m_proPath, wxS( "{ \"meta\": { \"version\": 3 }, \"changed\": true }\n" ) );
+
+    BOOST_CHECK( !history.HeadNewerThanLastSave( projectPath ) );
+    BOOST_CHECK( !history.CommitFullProjectSnapshot( projectPath, wxS( "Close" ) ) );
+}
+
+
+// A file that opens but cannot be read must fail that snapshot, not throw out of the save
+BOOST_AUTO_TEST_CASE( UnreadableSourceFailsTheSnapshotQuietly )
+{
+    LIBGIT2_SCOPE              libgit2;
+    SCOPED_PGM_BACKUP_SETTINGS backupSettings;
+    SNAPSHOT_PROJECT           project( wxS( "history_unreadable" ), wxS( "unreadable.kicad_pro" ) );
+
+    const wxString projectPath = project.Project().GetProjectPath();
+    LOCAL_HISTORY  history;
+    int            owner = 0;
+
+    // A directory is the portable stand-in for a drive that fails mid-read
+    history.RegisterSaver( &owner,
+                           [&]( const wxString&, std::vector<HISTORY_FILE_DATA>& aFileData )
+                           {
+                               HISTORY_FILE_DATA entry;
+                               entry.relativePath = wxS( "unreadable.kicad_pcb" );
+                               entry.sourcePath = projectPath;
+                               aFileData.push_back( entry );
+                           } );
+
+    BOOST_CHECK_NO_THROW( history.RunRegisteredSaversAndCommit( projectPath, wxS( "PCB Save" ), wxS( "pcb" ) ) );
+}
+
+
+// A lost blob in an older snapshot must not take down the next one
+BOOST_AUTO_TEST_CASE( MissingBlobDoesNotStopTheNextSnapshot )
+{
+    LIBGIT2_SCOPE              libgit2;
+    SCOPED_PGM_BACKUP_SETTINGS backupSettings;
+    SNAPSHOT_PROJECT           project( wxS( "history_blobless" ), wxS( "blobless.kicad_pro" ) );
+
+    const wxString projectPath = project.Project().GetProjectPath();
+    LOCAL_HISTORY  history;
+
+    BOOST_REQUIRE( history.CommitFullProjectSnapshot( projectPath, wxS( "Initial" ) ) );
+
+    git_repository* repo = nullptr;
+    git_object*     blob = nullptr;
+    const wxString  gitDir = projectPath + wxS( ".history/.git/" );
+
+    BOOST_REQUIRE_EQUAL( git_repository_open( &repo, gitDir.utf8_str() ), 0 );
+    BOOST_REQUIRE_EQUAL( git_revparse_single( &blob, repo, "HEAD:blobless.kicad_pro" ), 0 );
+
+    const wxString hash = wxString::FromUTF8( git_oid_tostr_s( git_object_id( blob ) ) );
+    git_object_free( blob );
+    git_repository_free( repo );
+
+    // Without the index the file can be staged again, so only the diff meets the lost blob
+    removeLooseObject( gitDir, hash );
+    BOOST_REQUIRE( wxRemoveFile( gitDir + wxS( "index" ) ) );
+    writeTextFile( project.m_proPath, wxS( "{ \"meta\": { \"version\": 3 }, \"changed\": true }\n" ) );
+
+    BOOST_CHECK( history.CommitFullProjectSnapshot( projectPath, wxS( "Close" ) ) );
+}
+
+
+// A lost branch ref must not restart the history and orphan the tagged snapshots
+BOOST_AUTO_TEST_CASE( LostBranchIsNotRestarted )
+{
+    LIBGIT2_SCOPE              libgit2;
+    SCOPED_PGM_BACKUP_SETTINGS backupSettings;
+    SNAPSHOT_PROJECT           project( wxS( "history_branchless" ), wxS( "branchless.kicad_pro" ) );
+
+    const wxString projectPath = project.Project().GetProjectPath();
+    LOCAL_HISTORY  history;
+
+    BOOST_REQUIRE( history.CommitFullProjectSnapshot( projectPath, wxS( "Initial" ) ) );
+    BOOST_REQUIRE( history.TagSave( projectPath, wxS( "project" ) ) );
+
+    git_repository* repo = nullptr;
+    git_reference*  head = nullptr;
+    const wxString  gitDir = projectPath + wxS( ".history/.git/" );
+
+    BOOST_REQUIRE_EQUAL( git_repository_open( &repo, gitDir.utf8_str() ), 0 );
+    BOOST_REQUIRE_EQUAL( git_reference_lookup( &head, repo, "HEAD" ), 0 );
+
+    const wxString branch = gitDir + wxString::FromUTF8( git_reference_symbolic_target( head ) );
+    git_reference_free( head );
+    git_repository_free( repo );
+
+    BOOST_REQUIRE( wxRemoveFile( branch ) );
+
+    BOOST_CHECK( !history.CommitFullProjectSnapshot( projectPath, wxS( "Close" ) ) );
+    BOOST_CHECK( !history.CommitDuplicateOfLastSave( projectPath, wxS( "project" ), wxS( "Discard" ) ) );
+    BOOST_REQUIRE( wxRemoveFile( gitDir + wxS( "refs/tags/Save_project_1" ) ) );
+    BOOST_REQUIRE( wxRemoveFile( gitDir + wxS( "refs/tags/Last_Save_project" ) ) );
+    BOOST_CHECK( !history.CommitFullProjectSnapshot( projectPath, wxS( "Close" ) ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( ReusedAddressReplacesExpiredSaver )
+{
+    LIBGIT2_SCOPE              libgit2;
+    SCOPED_PGM_BACKUP_SETTINGS backupSettings;
+    SNAPSHOT_PROJECT           project( wxS( "history_reuse" ), wxS( "reuse.kicad_pro" ) );
+    LOCAL_HISTORY              history;
+    int                        document = 0;
+    bool                       ran = false;
+
+    std::shared_ptr<int> first = std::make_shared<int>( 0 );
+    history.RegisterSaver( &document, []( const wxString&, std::vector<HISTORY_FILE_DATA>& ) {}, first );
+    first.reset();
+
+    std::shared_ptr<int> second = std::make_shared<int>( 0 );
+    history.RegisterSaver(
+            &document,
+            [&]( const wxString&, std::vector<HISTORY_FILE_DATA>& )
+            {
+                ran = true;
+            },
+            second );
+
+    history.RunRegisteredSaversAndCommit( project.Project().GetProjectPath(), wxS( "Autosave" ) );
+    history.WaitForPendingSave();
+
+    BOOST_CHECK( ran );
 }
 
 

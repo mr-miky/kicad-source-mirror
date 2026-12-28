@@ -29,7 +29,7 @@
 
 #include <kinng.h>
 
-#include <api/mdw/backend_base.pb.h>
+#include <kicad/mdw/backend_base.pb.h>
 
 #include <wx/filename.h>
 #include <wx/intl.h>
@@ -84,7 +84,8 @@ std::optional<MDW_CONNECTION> phaseOf( const MDW_RESULT& aResult, bool aChecked 
         return aChecked ? std::optional( MDW_CONNECTION::BACKEND_RESTARTING ) : std::nullopt;
     case MDW_ERROR_CODE::CANCELLED: return std::nullopt;
 
-    // A backend too old to check its server never recovers by asking again
+    // A backend too old to check its server, or one that garbles the answer, never recovers by asking again
+    case MDW_ERROR_CODE::BACKEND_TOO_OLD:
     case MDW_ERROR_CODE::PROTOCOL: return aChecked ? std::optional( MDW_CONNECTION::BACKEND_STOPPED ) : std::nullopt;
     case MDW_ERROR_CODE::SUCCESS: return aChecked ? std::optional( MDW_CONNECTION::ONLINE ) : std::nullopt;
 
@@ -177,6 +178,25 @@ MDW_CONNECTION_STATUS MDW_SESSION::Status() const
 }
 
 
+MDW_AUTH_CHALLENGE MDW_SESSION::SignInForm() const
+{
+    std::shared_ptr<MDW_BACKEND> backend = Backend();
+    MDW_AUTH_CHALLENGE form = backend && backend->AuthChallenge() ? *backend->AuthChallenge() : MDW_AUTH_CHALLENGE();
+
+    // The sign-in prompt asks a form that names no secret for a username and password
+    if( std::ranges::find( form.fields, MDW_AUTH_FIELD_KIND::SECRET, &MDW_AUTH_FIELD::kind ) == form.fields.end() )
+    {
+        for( const MDW_AUTH_FIELD& field : MDW_CREDENTIALS::PasswordForm().fields )
+        {
+            if( std::ranges::find( form.fields, field.field_id, &MDW_AUTH_FIELD::field_id ) == form.fields.end() )
+                form.fields.push_back( field );
+        }
+    }
+
+    return form;
+}
+
+
 wxString MDW_SESSION::challengeRealm() const
 {
     std::shared_ptr<MDW_BACKEND> backend = Backend();
@@ -189,6 +209,7 @@ void MDW_SESSION::apply( MDW_CONNECTION aPhase, const MDW_RESULT& aReason, MDW_S
                          bool aChecked, const std::optional<MDW_ACCOUNT>& aAccount )
 {
     bool tell = false;
+    bool reached = false;
 
     {
         std::lock_guard<std::mutex> lock( m_statusMutex );
@@ -244,18 +265,22 @@ void MDW_SESSION::apply( MDW_CONNECTION aPhase, const MDW_RESULT& aReason, MDW_S
                 m_status.account = *aAccount;
         }
 
-        m_status.phase = aPhase;
-        m_status.reason = aPhase == MDW_CONNECTION::ONLINE ? MDW_RESULT::Ok() : aReason;
+        const MDW_RESULT shown = aPhase == MDW_CONNECTION::ONLINE ? MDW_RESULT::Ok() : aReason;
 
-        // A due probe waits for the next poll, so only a new phase wakes the listener and the UI it refreshes
-        tell = aPhase != was;
+        // A due probe waits for the next poll, so only a new phase or reason wakes the listener and its UI
+        tell = aPhase != was || shown.error != m_status.reason.error || shown.message != m_status.reason.message
+               || shown.detail != m_status.reason.detail;
+        reached = aPhase == MDW_CONNECTION::ONLINE && was != MDW_CONNECTION::ONLINE;
+
+        m_status.phase = aPhase;
+        m_status.reason = shown;
     }
 
     if( tell && m_onStatus )
         m_onStatus();
 
     // Events missed while away leave the tracker stale
-    if( tell && aPhase == MDW_CONNECTION::ONLINE && m_ingressRunning )
+    if( reached && m_ingressRunning )
         seedLocks();
 }
 
@@ -433,7 +458,7 @@ bool MDW_SESSION::StoredLoginRefused() const
         username = m_status.username;
     }
 
-    return m_refusals->LoginRefused( challengeRealm(), username );
+    return m_refusals->LoginRefused( challengeRealm(), username, SignInForm() );
 }
 
 
@@ -534,20 +559,18 @@ MDW_RESULT MDW_SESSION::authenticate( const MDW_TYPED_CREDENTIALS& aCredentials,
         return MDW_RESULT::Fail( MDW_ERROR_CODE::BACKEND_LOST );
 
     MDW_TYPED_CREDENTIALS sent = aCredentials;
-    const wxString        keyField = wxS( "ssh_key_path" );
 
     {
         std::lock_guard<std::mutex> lock( m_statusMutex );
 
         // Rides along with every login rather than living in the store, so a refusal never marks it
-        if( !m_keyFile.IsEmpty() && backend->AuthChallenge() && !sent.fields.contains( keyField )
-            && std::ranges::any_of( backend->AuthChallenge()->fields,
-                                    [&]( const MDW_AUTH_FIELD& aField )
-                                    {
-                                        return aField.field_id == keyField;
-                                    } ) )
+        if( !m_keyFile.IsEmpty() && backend->AuthChallenge() )
         {
-            sent.fields[keyField] = m_keyFile;
+            const std::vector<MDW_AUTH_FIELD>& fields = backend->AuthChallenge()->fields;
+            auto key = std::ranges::find( fields, MDW_AUTH_FIELD_KIND::KEY_FILE, &MDW_AUTH_FIELD::kind );
+
+            if( key != fields.end() )
+                sent.fields.try_emplace( key->field_id, m_keyFile );
         }
     }
 
@@ -555,7 +578,7 @@ MDW_RESULT MDW_SESSION::authenticate( const MDW_TYPED_CREDENTIALS& aCredentials,
     if( !backend->AuthChallenge() || sent.fields.empty() )
         return backend->CheckConnection( aTimeoutMs, &aAccount, &aSent );
 
-    kiapi::mdw::AuthenticateRequest request;
+    kicad::mdw::AuthenticateRequest request;
 
     for( const auto& [field, value] : sent.fields )
     {
@@ -563,7 +586,7 @@ MDW_RESULT MDW_SESSION::authenticate( const MDW_TYPED_CREDENTIALS& aCredentials,
             ( *request.mutable_credentials()->mutable_fields() )[field.utf8_string()] = value.utf8_string();
     }
 
-    kiapi::mdw::AuthenticateReply reply;
+    kicad::mdw::AuthenticateReply reply;
     MDW_RESULT                    called = backend->CallSync( request, reply, aTimeoutMs, &aSent );
 
     if( !called.IsOk() )

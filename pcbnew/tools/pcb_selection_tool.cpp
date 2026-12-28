@@ -24,6 +24,8 @@
 #include <cmath>
 #include <functional>
 #include <stack>
+#include <unordered_map>
+#include <utility>
 using namespace std::placeholders;
 
 #include <advanced_config.h>
@@ -177,13 +179,13 @@ protected:
         if( aEvent.GetId() == ID_REPLACE_TERMINAL_PAD_A )
         {
             TOOL_EVENT te = PCB_ACTIONS::setTerminalPad.MakeEvent();
-            te.SetParameter( std::make_pair( m_oldA.AsString(), m_new.AsString() ) );
+            te.SetParameter( std::make_pair( m_oldA, m_new ) );
             return te;
         }
         else if( aEvent.GetId() == ID_REPLACE_TERMINAL_PAD_B )
         {
             TOOL_EVENT te = PCB_ACTIONS::setTerminalPad.MakeEvent();
-            te.SetParameter( std::make_pair( m_oldB.AsString(), m_new.AsString() ) );
+            te.SetParameter( std::make_pair( m_oldB, m_new ) );
             return te;
         }
 
@@ -230,8 +232,8 @@ PCB_SELECTION_TOOL::PCB_SELECTION_TOOL() :
         m_frame( nullptr ),
         m_isFootprintEditor( false ),
         m_enteredGroup( nullptr ),
-        m_selectionMode( SELECTION_MODE::INSIDE_RECTANGLE ),
         m_lockedItemsFiltered( false ),
+        m_suppressLockFilter( false ),
         m_previousFirstCell( nullptr ),
         m_priv( std::make_unique<PRIV>() )
 {
@@ -589,15 +591,7 @@ int PCB_SELECTION_TOOL::Main( const TOOL_EVENT& aEvent )
             // Double click? Display the properties window
             m_frame->ClearFocus();
 
-            if( m_selection.Empty() )
-                selectPoint( evt->Position() );
-
-            if( m_selection.GetSize() == 1 && m_selection[0]->Type() == PCB_GROUP_T )
-            {
-                EnterGroup();
-                selectPoint( evt->Position() );
-            }
-            else if( !selectGeneratedTableRow( evt->Position() ) )
+            if( !selectOnDoubleClick( *evt ) )
                 m_toolMgr->RunAction( PCB_ACTIONS::properties );
         }
         else if( evt->IsDblClick( BUT_MIDDLE ) )
@@ -643,18 +637,17 @@ int PCB_SELECTION_TOOL::Main( const TOOL_EVENT& aEvent )
             m_toolMgr->ProcessEvent( EVENTS::InhibitSelectionEditing );
 
             GENERAL_COLLECTOR hoverCells;
-            collectTableCellsAt( evt->DragOrigin(), hoverCells );
+
+            // Keep this guard. The collector tolerates any visible layer, so without it a table
+            // under the drag origin hijacks the drag of whatever else is selected.
+            if( m_selection.Empty() || SELECTION_CONDITIONS::OnlyTypes( { PCB_TABLECELL_T } )( m_selection ) )
+            {
+                collectTableCellsAt( evt->DragOrigin(), hoverCells );
+            }
 
             if( hoverCells.GetCount() )
             {
-                if( m_selection.Empty() || SELECTION_CONDITIONS::OnlyTypes( { PCB_TABLECELL_T } )( m_selection ) )
-                {
-                    selectTableCells( static_cast<PCB_TABLE*>( hoverCells[0]->GetParent() ) );
-                }
-                else
-                {
-                    m_toolMgr->RunAction( PCB_ACTIONS::move );
-                }
+                selectTableCells( static_cast<PCB_TABLE*>( hoverCells[0]->GetParent() ) );
             }
             else if( ( hasModifier() || dragAction == MOUSE_DRAG_ACTION::SELECT )
                      || ( m_selection.Empty() && dragAction != MOUSE_DRAG_ACTION::DRAG_ANY ) )
@@ -817,6 +810,20 @@ int PCB_SELECTION_TOOL::Main( const TOOL_EVENT& aEvent )
         else
         {
             evt->SetPassEvent();
+        }
+
+        if( m_frame->ToolStackIsEmpty() )
+        {
+            // With no tool running, capture or auto-pan here leaked from a tool that skipped cleanup
+            // Point editor drags arm auto-pan without pushing a tool, so leave theirs alone
+            PCB_POINT_EDITOR* ptEditor = m_toolMgr->GetTool<PCB_POINT_EDITOR>();
+
+            if( getViewControls()->GetSettings().m_cursorCaptured )
+                getViewControls()->CaptureCursor( false );
+
+            if( ( !ptEditor || ( !ptEditor->HasPoint() && !ptEditor->HasBlockHandle() ) )
+                    && getViewControls()->GetSettings().m_autoPanEnabled )
+                getViewControls()->SetAutoPan( false );
         }
     }
 
@@ -1551,7 +1558,7 @@ bool PCB_SELECTION_TOOL::DragSelectionArea( TOOL_INTERACTIVE& aTool, AREA_PREVIE
 
 int PCB_SELECTION_TOOL::SetSelectPoly( const TOOL_EVENT& aEvent )
 {
-    m_selectionMode = SELECTION_MODE::INSIDE_LASSO;
+    SetSelectionMode( SELECTION_MODE::INSIDE_LASSO );
     m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::SELECT_LASSO );
 
     // This activation just cancels the tool on the stack. With an empty stack it would
@@ -1566,7 +1573,7 @@ int PCB_SELECTION_TOOL::SetSelectPoly( const TOOL_EVENT& aEvent )
 
 int PCB_SELECTION_TOOL::SetSelectRect( const TOOL_EVENT& aEvent )
 {
-    m_selectionMode = SELECTION_MODE::INSIDE_RECTANGLE;
+    SetSelectionMode( SELECTION_MODE::INSIDE_RECTANGLE );
     m_frame->GetCanvas()->SetCurrentCursor( KICURSOR::ARROW );
 
     if( !keepsBlockHandles() )
@@ -1867,6 +1874,24 @@ std::vector<BOARD_ITEM*> PCB_SELECTION_TOOL::CollectMultiple( KIGFX::PREVIEW::SE
 }
 
 
+std::optional<SHAPE_LINE_CHAIN> PCB_SELECTION_TOOL::TakeLastAreaOutline()
+{
+    return std::exchange( m_lastAreaOutline, std::nullopt );
+}
+
+
+static SHAPE_LINE_CHAIN areaOutline( KIGFX::PREVIEW::SELECTION_AREA& aArea )
+{
+    if( aArea.GetMode() == SELECTION_MODE::INSIDE_LASSO || aArea.GetMode() == SELECTION_MODE::TOUCHING_LASSO )
+        return aArea.GetPoly();
+
+    VECTOR2I origin = aArea.GetOrigin();
+    VECTOR2I end = aArea.GetEnd();
+
+    return SHAPE_LINE_CHAIN( { origin, VECTOR2I( end.x, origin.y ), end, VECTOR2I( origin.x, end.y ) }, true );
+}
+
+
 void PCB_SELECTION_TOOL::SelectMultiple( KIGFX::PREVIEW::SELECTION_AREA& aArea, bool aSubtractive,
                                          bool aExclusiveOr )
 {
@@ -1888,6 +1913,11 @@ void PCB_SELECTION_TOOL::SelectMultiple( KIGFX::PREVIEW::SELECTION_AREA& aArea, 
     }
 
     m_selection.SetIsHover( false );
+
+    if( anyAdded && !aSubtractive && !aExclusiveOr )
+        m_lastAreaOutline = areaOutline( aArea );
+    else
+        m_lastAreaOutline.reset();
 
     // Inform other potentially interested tools
     if( anyAdded )
@@ -2361,7 +2391,7 @@ int PCB_SELECTION_TOOL::expandConnection( const TOOL_EVENT& aEvent )
             selectCursor( true, connectedItemFilter );
     }
 
-    m_frame->SetStatusText( _( "Select/Expand Connection..." ) );
+    m_frame->PushStatusText( _( "Select/Expand Connection..." ) );
 
     for( STOP_CONDITION stopCondition : { STOP_AT_JUNCTION, STOP_AT_PAD, STOP_NEVER } )
     {
@@ -2401,7 +2431,7 @@ int PCB_SELECTION_TOOL::expandConnection( const TOOL_EVENT& aEvent )
             break;
     }
 
-    m_frame->SetStatusText( wxEmptyString );
+    m_frame->PopStatusText();
 
     // Inform other potentially interested tools
     m_toolMgr->ProcessEvent( EVENTS::SelectedEvent );
@@ -2986,19 +3016,8 @@ int PCB_SELECTION_TOOL::grabUnconnected( const TOOL_EVENT& aEvent )
         if( !net || net->GetEdges().empty() || !connAlgo->ItemExists( sourceItem ) )
             continue;
 
-        std::vector<std::shared_ptr<CN_CLUSTER>> sourceClusters;
-
-        for( CN_ITEM* cnItem : connAlgo->ItemEntry( sourceItem ).GetItems() )
-        {
-            for( const std::shared_ptr<CN_ANCHOR>& anchor : cnItem->Anchors() )
-            {
-                if( anchor->GetCluster() )
-                    sourceClusters.push_back( anchor->GetCluster() );
-            }
-        }
-
-        if( sourceClusters.empty() )
-            continue;
+        // A zone island has no anchor of its own to carry its cluster, so ask each cluster once
+        std::unordered_map<const CN_CLUSTER*, bool> holdsSource;
 
         auto isSourceAnchor =
                 [&]( const std::shared_ptr<const CN_ANCHOR>& aAnchor )
@@ -3006,8 +3025,17 @@ int PCB_SELECTION_TOOL::grabUnconnected( const TOOL_EVENT& aEvent )
                     if( aAnchor->Parent() == sourceItem )
                         return true;
 
-                    return std::find( sourceClusters.begin(), sourceClusters.end(),
-                                      aAnchor->GetCluster() ) != sourceClusters.end();
+                    CN_CLUSTER* cluster = aAnchor->GetCluster().get();
+
+                    if( !cluster )
+                        return false;
+
+                    auto [it, inserted] = holdsSource.try_emplace( cluster, false );
+
+                    if( inserted )
+                        it->second = cluster->Contains( sourceItem );
+
+                    return it->second;
                 };
 
         double     currentDistance = DBL_MAX;
@@ -3997,6 +4025,26 @@ void PCB_SELECTION_TOOL::ClearSelection( bool aQuietMode )
 }
 
 
+bool PCB_SELECTION_TOOL::selectOnDoubleClick( const TOOL_EVENT& aEvent )
+{
+    // The selection menu's Wait() called indirectly be selectPoint below will replace aEvent
+    // with a positionless menu-close event. Save our position for later.
+    const VECTOR2I position = aEvent.Position();
+
+    if( m_selection.Empty() )
+        selectPoint( position );
+
+    if( m_selection.GetSize() == 1 && m_selection[0]->Type() == PCB_GROUP_T )
+    {
+        EnterGroup();
+        selectPoint( position );
+        return true;
+    }
+
+    return selectGeneratedTableRow( position );
+}
+
+
 bool PCB_SELECTION_TOOL::selectGeneratedTableRow( const VECTOR2I& aPosition )
 {
     // The whole row goes in, because formatting one cell of a generated row and not its
@@ -4041,6 +4089,8 @@ void PCB_SELECTION_TOOL::RebuildSelection()
     // pointer is no longer guaranteed to be valid.
     m_previousFirstCell = nullptr;
 
+    const std::deque<EDA_ITEM*> previous = m_selection.GetItems();
+
     m_selection.Clear();
 
     bool enteredGroupFound = false;
@@ -4084,6 +4134,15 @@ void PCB_SELECTION_TOOL::RebuildSelection()
         m_enteredGroup = nullptr;
 
         SetGroupEditModeActive( false );
+    }
+
+    for( EDA_ITEM* item : previous )
+    {
+        if( !m_selection.Contains( item ) )
+        {
+            m_toolMgr->PostEvent( EVENTS::UnselectedEvent );
+            break;
+        }
     }
 }
 
@@ -5227,6 +5286,9 @@ void PCB_SELECTION_TOOL::FilterCollectorForLockedItems( GENERAL_COLLECTOR& aColl
 {
     m_lockedItemsFiltered = false;
 
+    if( m_suppressLockFilter )
+        return;
+
     if( m_frame && m_frame->IsType( FRAME_PCB_EDITOR ) && !m_frame->GetOverrideLocks() )
     {
         // Iterate from the back so we don't have to worry about removals.
@@ -5293,8 +5355,7 @@ void PCB_SELECTION_TOOL::FilterCollectorForHierarchy( GENERAL_COLLECTOR& aCollec
 
         // If any element is a member of a group, replace those elements with the top containing
         // group.  Exception: generators that mark their children as individually selectable
-        // (e.g. via stitching) — keep the child and drop the parent generator from the
-        // collector so the child wins over the surrounding generator shape.
+        // (e.g. via stitching) — a point selection keeps the child instead.
         PCB_GENERATOR* selectableParent = nullptr;
 
         if( EDA_GROUP* parent = item->GetParentGroup() )
@@ -5324,17 +5385,31 @@ void PCB_SELECTION_TOOL::FilterCollectorForHierarchy( GENERAL_COLLECTOR& aCollec
         }
         else
         {
+            int parentIdx = -1;
+
             for( int k = aCollector.GetCount() - 1; k >= 0; --k )
             {
                 if( aCollector[k] == selectableParent )
                 {
-                    aCollector.Remove( k );
-
-                    if( k < j )
-                        --j;
-
+                    parentIdx = k;
                     break;
                 }
+            }
+
+            // An area selection takes the generator, so its shape is not left behind while
+            // its children move.
+            if( aMultiselect && parentIdx >= 0 )
+            {
+                aCollector.Remove( item );
+                continue;
+            }
+
+            if( parentIdx >= 0 )
+            {
+                aCollector.Remove( parentIdx );
+
+                if( parentIdx < j )
+                    --j;
             }
         }
 

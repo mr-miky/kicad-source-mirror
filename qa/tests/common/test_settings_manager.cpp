@@ -24,11 +24,16 @@
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
 
+#include <settings/app_settings.h>
 #include <settings/color_settings.h>
 #include <settings/common_settings.h>
 #include <settings/json_settings.h>
 #include <settings/parameters.h>
 #include <settings/settings_manager.h>
+
+#include <env_vars.h>
+#include <pgm_base.h>
+#include <qa_utils/env_var_utils.h>
 
 #include <git/kicad_git_common.h>
 #include <json_common.h>
@@ -189,6 +194,44 @@ BOOST_AUTO_TEST_CASE( ColorThemeNotRewrittenWhenUnchanged )
 
     BOOST_CHECK( !cfg.SaveToFile( wxEmptyString ) );
     BOOST_CHECK_EQUAL( before, readFile( themePath ) );
+}
+
+
+// https://gitlab.com/kicad/code/kicad/-/issues/22772
+// The third-party path is a user-entered value, so it may reference another variable. It has to
+// be resolved before the colors directory under it is scanned.
+BOOST_AUTO_TEST_CASE( ThirdPartyColorsFoundThroughNestedEnvVar )
+{
+    fs::path colorsDir = m_tempDir / "3rdparty" / "colors";
+    fs::create_directories( colorsDir );
+
+    {
+        COLOR_SETTINGS seed( wxString( ( colorsDir / "qa_nested_theme" ).string() ), true );
+        seed.SetName( wxS( "QA Nested Theme" ) );
+        seed.SaveToFile( wxEmptyString, true );
+    }
+
+    SETTINGS_MANAGER& manager = Pgm().GetSettingsManager();
+    bool              found = false;
+
+    {
+        KI_TEST::SCOPED_PROCESS_ENV_VAR root( wxS( "KICAD_QA_3RD_PARTY_ROOT" ), wxString( m_tempDir.string() ) );
+        KI_TEST::SCOPED_PGM_ENV_VAR     thirdParty( ENV_VAR::GetVersionedEnvVarName( wxS( "3RD_PARTY" ) ),
+                                                    wxS( "${KICAD_QA_3RD_PARTY_ROOT}/3rdparty" ) );
+
+        manager.ReloadColorSettings();
+
+        for( COLOR_SETTINGS* settings : manager.GetColorSettingsList() )
+        {
+            if( settings->GetName() == wxS( "QA Nested Theme" ) )
+                found = true;
+        }
+    }
+
+    // Leave the shared manager holding the themes the rest of the tests expect
+    manager.ReloadColorSettings();
+
+    BOOST_CHECK_MESSAGE( found, "no theme was loaded from the resolved third-party path" );
 }
 
 
@@ -422,6 +465,33 @@ BOOST_AUTO_TEST_CASE( ProjectOwnsItsLockBeforeTheChangeIsAnnounced )
 
     BOOST_CHECK( project->GetProjectLock() != nullptr );
     BOOST_CHECK( wxFileName::FileExists( LOCKFILE::LockPathFor( projectPath ) ) );
+}
+
+
+BOOST_AUTO_TEST_SUITE_END()
+
+
+BOOST_AUTO_TEST_SUITE( AppSettings )
+
+
+// The JSON path is a compatibility contract: renaming it silently drops every toolbar group
+// selection already remembered in a user's config.  Both halves are action names, never the
+// group's translated display name, so the keys survive a UI language change.
+BOOST_AUTO_TEST_CASE( ToolbarGroupSelectionsRoundTrip )
+{
+    APP_SETTINGS_BASE cfg( "test_app_settings", 0 );
+
+    cfg.m_ToolbarGroupSelections[wxS( "eeschema.InteractiveDrawing.placeLabel" )] =
+            wxS( "eeschema.InteractiveDrawing.placeGlobalLabel" );
+    cfg.Store();
+
+    BOOST_CHECK( cfg.Contains( "appearance.toolbar_group_selections" ) );
+
+    cfg.m_ToolbarGroupSelections.clear();
+    cfg.Load();
+
+    BOOST_CHECK_EQUAL( cfg.m_ToolbarGroupSelections[wxS( "eeschema.InteractiveDrawing.placeLabel" )],
+                       wxS( "eeschema.InteractiveDrawing.placeGlobalLabel" ) );
 }
 
 

@@ -48,8 +48,7 @@ enum class MDW_LIBRARY_TYPE
 {
     UNKNOWN   = 0,
     SYMBOL    = 1,
-    FOOTPRINT = 2,
-    MODEL_3D  = 3
+    FOOTPRINT = 2
 };
 
 struct MDW_LIBRARY_INFO
@@ -131,7 +130,7 @@ struct MDW_CONFLICT_RESOLUTION
     wxString ours_token; ///< The conflict's, so a member saved since is not overwritten
 
     /// Set when merged is the member's whole library file, upgraded to hold it. It replaces that file only while
-    /// the file still has this git blob id, the one it was built from
+    /// the file still has this file digest, the one it was built from
     wxString whole_file_of;
 };
 
@@ -174,8 +173,6 @@ class KICOMMON_API MDW_LIBRARY
 {
 public:
     explicit MDW_LIBRARY( std::shared_ptr<MDW_SOURCE> aSource );
-
-    MDW_OP List( MDW_DONE<MDW_LIBRARY_LIST> aDone );
 
     /// aPin is a snapshot token; empty means the latest
     MDW_OP Materialize( const wxString& aLocalRoot, const wxString& aPin, MDW_DONE<MDW_LIBRARY_LIST> aDone );

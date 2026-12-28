@@ -127,7 +127,8 @@ PANEL_FP_PROPERTIES_3D_MODEL::PANEL_FP_PROPERTIES_3D_MODEL( PCB_BASE_EDIT_FRAME*
                                     set3DModelRow( aRow, model );
                                 } );
                     }
-                } ) );
+                },
+                BITMAPS::small_folder ) );
 
     m_modelsGrid->SetColAttr( COL_FILENAME, attr );
 
@@ -208,10 +209,10 @@ bool PANEL_FP_PROPERTIES_3D_MODEL::TransferDataToWindow()
 
     const EXTRUDED_3D_BODY* body = m_footprint->GetBody() ? m_footprint->GetBody()->GetExtruded() : nullptr;
     m_showExtrusionCheckbox->SetValue( body ? body->m_show : true );
-    m_componentHeightCtrl->SetValue(
-            wxString::Format( wxT( "%.4f" ), body ? pcbIUScale.IUTomm( body->m_height ) : 0.0 ) );
-    m_standoffHeightCtrl->SetValue(
-            wxString::Format( wxT( "%.4f" ), body ? pcbIUScale.IUTomm( body->m_standoff ) : 0.0 ) );
+    m_componentHeightCtrl->ChangeValue( wxString::Format( wxT( "%.4f" ), body ? pcbIUScale.IUTomm( body->m_height )
+                                                                              : 0.0 ) );
+    m_standoffHeightCtrl->ChangeValue( wxString::Format( wxT( "%.4f" ), body ? pcbIUScale.IUTomm( body->m_standoff )
+                                                                             : 0.0 ) );
 
     m_extrusionLayers = { UNDEFINED_LAYER, F_CrtYd, F_Fab, F_SilkS, UNSELECTED_LAYER };
 
@@ -224,6 +225,25 @@ bool PANEL_FP_PROPERTIES_3D_MODEL::TransferDataToWindow()
 
     PCB_LAYER_ID layer = body ? body->m_layer : UNDEFINED_LAYER;
     int          selection = 0; // Auto
+
+    // A numbered user layer can hold an outline of its own, so offer the ones this board has
+    // enabled. The body's own layer is offered too, in case the board no longer has it.
+    if( BOARD* board = m_frame->GetBoard() )
+    {
+        LSET candidates = board->GetEnabledLayers();
+
+        if( IsUserDefinedLayer( layer ) )
+            candidates.set( layer );
+
+        for( PCB_LAYER_ID candidate : candidates )
+        {
+            if( !IsUserDefinedLayer( candidate ) )
+                continue;
+
+            m_extrusionLayers.push_back( candidate );
+            m_extrusionLayerChoice->Append( board->GetLayerName( candidate ) );
+        }
+    }
 
     for( size_t i = 0; i < m_extrusionLayers.size(); i++ )
     {
@@ -244,8 +264,8 @@ bool PANEL_FP_PROPERTIES_3D_MODEL::TransferDataToWindow()
 
     m_extrusionColorSwatch->SetSwatchColor( color, false );
 
-    m_extrusionMaterialChoice->SetSelection(
-            static_cast<int>( body ? body->m_material : EXTRUSION_MATERIAL::PLASTIC ) );
+    m_extrusionMaterialChoice->SetSelection( static_cast<int>( body ? body->m_material
+                                                                    : EXTRUSION_MATERIAL::PLASTIC ) );
 
     updateExtrusionControls();
     updateExtrusionPreview();
@@ -253,9 +273,7 @@ bool PANEL_FP_PROPERTIES_3D_MODEL::TransferDataToWindow()
     m_upperPanel->Layout();
 
     Layout();
-
-    if( GetSizer() )
-        GetSizer()->Fit( this );
+    GetSizer()->Fit( this );
 
     return true;
 }
@@ -521,6 +539,9 @@ void PANEL_FP_PROPERTIES_3D_MODEL::OnRemove3DModel( wxCommandEvent&  )
 
     m_modelsGrid->ClearSelection();
 
+    // The next model can take this one's row, but must not take its undo history
+    m_previewPane->SetSelectedModel( -1 );
+
     for( int ii = selectedRows.size() - 1; ii >= 0; --ii )
     {
         int row = selectedRows[ii];
@@ -705,6 +726,10 @@ void PANEL_FP_PROPERTIES_3D_MODEL::set3DModelRow( int aRow, const FP_3DMODEL& aM
 {
     wxCHECK_RET( aRow >= 0 && aRow < static_cast<int>( m_shapes3D_list.size() ),
                  wxS( "invalid 3D model row" ) );
+
+    // The preview only knows the row, so a replaced model would keep the old one's undo history
+    if( m_shapes3D_list[aRow].m_Filename != aModel.m_Filename )
+        m_previewPane->SetSelectedModel( -1 );
 
     m_shapes3D_list[aRow] = aModel;
     wxString displayName = aModel.m_Filename;
@@ -1029,13 +1054,15 @@ void PANEL_FP_PROPERTIES_3D_MODEL::onExtrusionColorChanged( wxCommandEvent& even
 void PANEL_FP_PROPERTIES_3D_MODEL::updateExtrusionControls()
 {
     bool enabled = m_enableExtrusionCheckbox->GetValue();
-    m_showExtrusionCheckbox->Enable( enabled );
-    m_componentHeightCtrl->Enable( enabled );
-    m_standoffHeightCtrl->Enable( enabled );
-    m_extrusionLayerChoice->Enable( enabled );
-    m_extrusionColorSwatch->Enable( enabled );
-    m_extrusionMaterialChoice->Enable( enabled );
-    m_buttonExportExtruded->Enable( enabled );
+
+    if( m_componentHeightCtrl->IsShown() != enabled )
+    {
+        // This will show all children, including m_componentHeightCtrl
+        m_sizerExtrusion->Show( m_enableExtrusionCheckbox->GetValue() );
+
+        m_upperPanel->Layout();
+        Layout();
+    }
 
     if( enabled )
     {

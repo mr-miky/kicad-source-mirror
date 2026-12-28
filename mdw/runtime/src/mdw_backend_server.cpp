@@ -24,8 +24,8 @@
 #include "mdw_idempotency.h"
 #include "mdw_runtime_internal.h"
 
+#include <kinng_version_shim.h>
 #include <nng/nng.h>
-#include <nng/protocol/reqrep0/rep.h>
 
 #include <google/protobuf/util/message_differencer.h>
 
@@ -90,8 +90,8 @@ static void reportTo( MDW_REQUEST_PROGRESS& aProgress, std::uint64_t aDone, std:
         aProgress.lastFinished = finished;
     }
 
-    kiapi::workspace::EventEnvelope event;
-    event.set_type( kiapi::workspace::ET_PROGRESS );
+    kicad::mdw::EventEnvelope event;
+    event.set_type( kicad::mdw::ET_PROGRESS );
     event.set_workspace_id( aProgress.workspaceId );
     event.mutable_progress()->set_done( aDone );
     event.mutable_progress()->set_total( aTotal );
@@ -149,6 +149,7 @@ MDW_REQUEST_CANCEL_SCOPE::~MDW_REQUEST_CANCEL_SCOPE()
 
 struct MDW_BACKEND_SERVER::IMPL
 {
+    KINNG_INIT_FINI_PAIR     nngInitFiniPair;
     nng_socket               socket = NNG_SOCKET_INITIALIZER;
     std::atomic<bool>        running{ false };
     std::vector<nng_ctx>     contexts; ///< One per worker, closed by Stop before the socket
@@ -186,16 +187,16 @@ namespace
 
 bool answersBeforeHello( const std::string& aTypeName )
 {
-    return aTypeName == kiapi::mdw::Hello::descriptor()->full_name()
-           || aTypeName == kiapi::mdw::PingRequest::descriptor()->full_name()
-           || aTypeName == kiapi::mdw::ByeRequest::descriptor()->full_name()
-           || aTypeName == kiapi::mdw::CancelRequestRequest::descriptor()->full_name();
+    return aTypeName == kicad::mdw::Hello::descriptor()->full_name()
+           || aTypeName == kicad::mdw::PingRequest::descriptor()->full_name()
+           || aTypeName == kicad::mdw::ByeRequest::descriptor()->full_name()
+           || aTypeName == kicad::mdw::CancelRequestRequest::descriptor()->full_name();
 }
 
 } // namespace
 
 
-kiapi::workspace::WorkspaceError MDW_BACKEND_SERVER::acceptHello( const kiapi::mdw::Hello& aHello )
+kicad::mdw::WorkspaceError MDW_BACKEND_SERVER::acceptHello( const kicad::mdw::Hello& aHello )
 {
     std::lock_guard<std::mutex> serialize( m_helloMutex );
 
@@ -204,27 +205,37 @@ kiapi::workspace::WorkspaceError MDW_BACKEND_SERVER::acceptHello( const kiapi::m
     {
         // Only a resent copy of the first Hello reaches here, since the host sends one per process
         if( !google::protobuf::util::MessageDifferencer::Equals( HelloContext().workspace(), aHello.workspace() ) )
-            return MdwFail( kiapi::workspace::WE_PROTOCOL, "This session already serves another workspace" );
+            return MdwFail( kicad::mdw::WE_PROTOCOL, "This session already serves another workspace" );
 
         return MdwOk();
     }
 
-    std::function<std::string( const kiapi::mdw::Hello& )> scope = Descriptor().idempotency_scope;
-    const std::string                                      key = scope ? scope( aHello ) : std::string();
+    MDW_BACKEND_DESCRIPTOR descriptor = Descriptor();
+
+    if( descriptor.capabilitiesFor )
+    {
+        kicad::mdw::WorkspaceError refused = descriptor.capabilitiesFor( aHello, descriptor.capabilities );
+
+        if( refused.code() != kicad::mdw::WE_OK )
+            return refused;
+    }
+
+    const std::string key = descriptor.idempotency_scope ? descriptor.idempotency_scope( aHello ) : std::string();
 
     // An empty scope would share one journal across workspaces and replay one's reply to another
     if( key.empty() )
-        return MdwFail( kiapi::workspace::WE_INTERNAL, "The workspace has no idempotency scope" );
+        return MdwFail( kicad::mdw::WE_INTERNAL, "The workspace has no idempotency scope" );
 
     auto store = std::make_shared<MDW_IDEMPOTENCY_STORE>( m_journalDir / MdwHashHex( key ) );
 
     if( !store->IsOpen() )
-        return MdwFail( kiapi::workspace::WE_INTERNAL, "The idempotency journal cannot be opened" );
+        return MdwFail( kicad::mdw::WE_INTERNAL, "The idempotency journal cannot be opened" );
 
     {
         std::lock_guard<std::mutex> lock( m_contextMutex );
         m_hello = aHello;
         m_idempotency = std::move( store );
+        m_descriptor.capabilities = descriptor.capabilities;
     }
 
     m_helloAccepted.store( true );
@@ -246,7 +257,7 @@ MDW_BACKEND_DESCRIPTOR MDW_BACKEND_SERVER::Descriptor() const
 }
 
 
-kiapi::mdw::Hello MDW_BACKEND_SERVER::HelloContext() const
+kicad::mdw::Hello MDW_BACKEND_SERVER::HelloContext() const
 {
     std::lock_guard<std::mutex> lock( m_contextMutex );
     return m_hello;
@@ -292,13 +303,16 @@ bool MDW_BACKEND_SERVER::Start( const std::string& aControlUrl, int aWorkers )
     if( m_impl->running.load() )
         return true;
 
+    if( m_impl->nngInitFiniPair.InitResult() != 0 )
+        return false;
+
     if( nng_rep0_open( &m_impl->socket ) != 0 )
         return false;
 
     if( nng_socket_set_size( m_impl->socket, NNG_OPT_RECVMAXSZ, MDW_CONTROL_MAX_BYTES ) != 0
         || nng_listen( m_impl->socket, aControlUrl.c_str(), nullptr, 0 ) != 0 )
     {
-        nng_close( m_impl->socket );
+        KINNG_CloseSocket( m_impl->socket );
         return false;
     }
 
@@ -309,7 +323,7 @@ bool MDW_BACKEND_SERVER::Start( const std::string& aControlUrl, int aWorkers )
         if( nng_ctx_open( &ctx, m_impl->socket ) != 0 )
         {
             m_impl->contexts.clear();
-            nng_close( m_impl->socket );
+            KINNG_CloseSocket( m_impl->socket );
             return false;
         }
 
@@ -351,12 +365,12 @@ void MDW_BACKEND_SERVER::Stop()
 
     m_impl->workers.clear();
     m_impl->contexts.clear();
-    nng_close( m_impl->socket );
+    KINNG_CloseSocket( m_impl->socket );
 }
 
 
-void MDW_BACKEND_SERVER::dispatchSafely( const kiapi::mdw::MdwRequest& aRequest,
-                                         kiapi::mdw::MdwResponse&      aResponse )
+void MDW_BACKEND_SERVER::dispatchSafely( const kicad::mdw::MdwRequest& aRequest,
+                                         kicad::mdw::MdwResponse&      aResponse )
 {
     auto cancelled = std::make_shared<std::atomic<bool>>( false );
 
@@ -388,7 +402,7 @@ void MDW_BACKEND_SERVER::dispatchSafely( const kiapi::mdw::MdwRequest& aRequest,
         if( aRequest.channel_token() == m_channelToken )
             aResponse.set_channel_token( m_channelToken );
 
-        aResponse.mutable_error()->set_code( kiapi::workspace::WE_INTERNAL );
+        aResponse.mutable_error()->set_code( kicad::mdw::WE_INTERNAL );
         aResponse.mutable_error()->set_message( "Handler raised an exception" );
     }
 
@@ -405,15 +419,15 @@ void MDW_BACKEND_SERVER::dispatchSafely( const kiapi::mdw::MdwRequest& aRequest,
 }
 
 
-void MDW_BACKEND_SERVER::dispatch( const kiapi::mdw::MdwRequest& aRequest,
-                                   kiapi::mdw::MdwResponse&      aResponse )
+void MDW_BACKEND_SERVER::dispatch( const kicad::mdw::MdwRequest& aRequest,
+                                   kicad::mdw::MdwResponse&      aResponse )
 {
     aResponse.set_request_id( aRequest.request_id() );
 
     // A sender that did not present the token must never learn it from the reply
     if( !m_channelToken.empty() && aRequest.channel_token() != m_channelToken )
     {
-        aResponse.mutable_error()->set_code( kiapi::workspace::WE_PROTOCOL );
+        aResponse.mutable_error()->set_code( kicad::mdw::WE_PROTOCOL );
         aResponse.mutable_error()->set_message( "Channel token mismatch" );
         return;
     }
@@ -427,7 +441,7 @@ void MDW_BACKEND_SERVER::dispatch( const kiapi::mdw::MdwRequest& aRequest,
     // Whatever its idempotency_id, nothing may run before the journal it would need exists
     if( !m_journalDir.empty() && !m_helloAccepted.load() && !answersBeforeHello( typeName ) )
     {
-        aResponse.mutable_error()->set_code( kiapi::workspace::WE_PROTOCOL );
+        aResponse.mutable_error()->set_code( kicad::mdw::WE_PROTOCOL );
         aResponse.mutable_error()->set_message( "Hello first" );
         return;
     }
@@ -438,17 +452,8 @@ void MDW_BACKEND_SERVER::dispatch( const kiapi::mdw::MdwRequest& aRequest,
     if( it == m_handlers.end() )
     {
         std::fprintf( stderr, "kicad-mdw: no handler for %s\n", typeName.c_str() );
-        aResponse.mutable_error()->set_code( kiapi::workspace::WE_NOT_SUPPORTED );
+        aResponse.mutable_error()->set_code( kicad::mdw::WE_NOT_SUPPORTED );
         return;
-    }
-
-    if( m_filter )
-    {
-        if( std::optional<kiapi::workspace::WorkspaceError> refused = m_filter( typeName, aRequest ) )
-        {
-            *aResponse.mutable_error() = *refused;
-            return;
-        }
     }
 
     std::shared_ptr<MDW_IDEMPOTENCY_STORE> journal;
@@ -485,12 +490,12 @@ void MDW_BACKEND_SERVER::dispatch( const kiapi::mdw::MdwRequest& aRequest,
 
     if( handler.token && handler.recover )
     {
-        recovery.token = [&]( std::string& aToken, kiapi::mdw::MdwResponse& aOut )
+        recovery.token = [&]( std::string& aToken, kicad::mdw::MdwResponse& aOut )
         {
             return handler.token( aRequest.payload(), aToken, aOut );
         };
 
-        recovery.recover = [&]( const std::string& aToken, kiapi::mdw::MdwResponse& aOut )
+        recovery.recover = [&]( const std::string& aToken, kicad::mdw::MdwResponse& aOut )
         {
             return handler.recover( aRequest.payload(), aToken, aOut );
         };
@@ -533,8 +538,8 @@ void MDW_BACKEND_SERVER::workerLoop( size_t aContext )
 
         nng_msg* msg = nng_aio_get_msg( aio );
 
-        kiapi::mdw::MdwRequest  requestEnvelope;
-        kiapi::mdw::MdwResponse responseEnvelope;
+        kicad::mdw::MdwRequest  requestEnvelope;
+        kicad::mdw::MdwResponse responseEnvelope;
 
         bool parsed = requestEnvelope.ParseFromArray( nng_msg_body( msg ),
                                                       static_cast<int>( nng_msg_len( msg ) ) );
@@ -548,7 +553,7 @@ void MDW_BACKEND_SERVER::workerLoop( size_t aContext )
         }
         else
         {
-            responseEnvelope.mutable_error()->set_code( kiapi::workspace::WE_PROTOCOL );
+            responseEnvelope.mutable_error()->set_code( kicad::mdw::WE_PROTOCOL );
             responseEnvelope.mutable_error()->set_message( "Malformed request envelope" );
         }
 
@@ -557,10 +562,10 @@ void MDW_BACKEND_SERVER::workerLoop( size_t aContext )
         // The receiving transport drops an oversize reply, so the caller would only see a timeout
         if( !responseEnvelope.SerializeToString( &out ) || out.size() > MDW_CONTROL_MAX_BYTES )
         {
-            kiapi::mdw::MdwResponse refused;
+            kicad::mdw::MdwResponse refused;
             refused.set_channel_token( responseEnvelope.channel_token() );
             refused.set_request_id( requestEnvelope.request_id() );
-            refused.mutable_error()->set_code( kiapi::workspace::WE_INVALID_PARAMETER );
+            refused.mutable_error()->set_code( kicad::mdw::WE_INVALID_PARAMETER );
             refused.mutable_error()->set_message( "Reply exceeds the message size limit" );
             out = refused.SerializeAsString();
         }

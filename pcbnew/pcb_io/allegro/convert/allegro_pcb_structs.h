@@ -20,17 +20,13 @@
 
 #pragma once
 
-#include "string_any_map.h"
-
-
 #include <array>
 #include <concepts>
 #include <cstdint>
+#include <cstring>
 #include <optional>
-#include <memory>
-#include <stdexcept>
 #include <string>
-#include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -294,6 +290,14 @@ struct FILE_HEADER
         uint32_t m_Head;
     };
 
+    /// Value for each kind of Allegro file
+    enum FILE_ROLE
+    {
+        BOARD = 0x01,     // .brd
+        FOOTPRINT = 0x02, // .dra
+        MODULE = 0x07,    // .mdd
+    };
+
     uint32_t                m_Magic;
 
     uint32_t                m_Unknown1a;        // 0x03
@@ -327,7 +331,7 @@ struct FILE_HEADER
     COND_GE<FMT_VER::V_180, std::array<uint32_t, 9>> m_Unknown2h_V18;
 
     // Linked lists grouping top-level elements by type
-    LINKED_LIST m_LL_0x04;              // Net assignments
+    LINKED_LIST m_LL_0x04_Unassigned;   // Net assignments
     LINKED_LIST m_LL_0x06;              // Component definitions
     LINKED_LIST m_LL_0x0C;              // Pin definitions
     LINKED_LIST m_LL_Shapes;            // Shape segments (0x0E) and shapes (0x28)
@@ -645,11 +649,33 @@ struct BLK_0x03_FIELD
  */
 enum FIELD_KEYS
 {
+    /**
+     * Value field, which is often also found as a physical text field on the board.
+     * Sub type 0x68 (string). Found on 0x06 COMPONENT. Examples:
+     * "47uF", "B3B-ZR(LF)(SN)".
+     */
+    VALUE = 0x02,
     LOGICAL_PATH = 0x37,
+    /**
+     * Library path (subtype 0x68). Exports as SYM_LIBRARY_PATH in .alg files.
+     * Found on 0x2B FOOTPRINT_DEF. Examples:
+     * PSM: Z:/005_PCB_Lib/001_Embest_pcb_lib/hdmis19_4p4.psm
+     * BSM: Z:/005_PCB_LIB/001_EMBEST_PCB_LIB/logo_silk_esd.bsm
+     */
+    LIBRARY_PATH = 0x4d,
     MIN_LINE_WIDTH = 0x55,
     NET_SCHEDULE = 0x77,          ///< Net class/schedule assignment
     CLIP_N = 0x87,                ///< Next CLIP_n value
     CLIP_DRAWING = 0x88,          ///< Items pasted from a clipboard, holds CLIP_<n> or FALSE
+    /**
+     * Device type of the component. Subtype 0x68 (string).
+     * Found on 0x06 COMPONENT. This is first segment of the exported COMP_DEVICE_TYPE
+     * (the second is the package name and third is the value).
+     * Examples from BeagleBone-AI:
+     *  * J92 "SIP3" -> "SIP3_CON3B35X60_B3B-ZR(LF)(SN)"
+     *  * C326 "C" -> "C_C1210_47UF"
+     */
+    DEVICE_TYPE = 0xc4,
     MAX_LINE_WIDTH = 0x173,
     MIN_NECK_WIDTH = 0x5c,
     MAX_NECK_LENGTH = 0x1fb,
@@ -706,7 +732,8 @@ struct BLK_0x05_TRACK
     COND_GE<FMT_VER::V_172, uint32_t> m_Unknown5b;
 
     uint32_t m_FirstSegPtr;
-    uint32_t m_UnknownPtr5;
+    /// Pointer to first 0x03 FIELD object or null
+    uint32_t m_FieldPtr;
     uint32_t m_Unknown6;
 };
 
@@ -735,7 +762,7 @@ struct BLK_0x06_COMPONENT
     uint32_t m_PtrPinNumber;
 
     // Points to 0x03, first 'field'
-    uint32_t m_Fields;
+    uint32_t m_FieldPtr;
 
     COND_GE<FMT_VER::V_172, uint32_t> m_Unknown1;
 };
@@ -764,7 +791,8 @@ struct BLK_0x07_COMPONENT_INST
 
     uint32_t m_RefDesStrPtr;
     uint32_t m_FunctionInstPtr;
-    uint32_t m_X03Ptr; // 0x03 or null
+    /// Pointer to first 0x03 FIELD object or null
+    uint32_t m_FieldPtr;
     uint32_t m_Unknown5;
     uint32_t m_FirstPadPtr; // 0x32 or null
 };
@@ -793,7 +821,8 @@ struct BLK_0x08_PIN_NUMBER
     /// Pointer to 0x11 PIN_NAME object
     uint32_t m_PinNamePtr;
 
-    COND_GE<FMT_VER::V_172, uint32_t> m_Unknown1;
+    /// Pointer to first 0x03 FIELD object or null
+    COND_GE<FMT_VER::V_172, uint32_t> m_FieldPtr;
 
     uint32_t m_Ptr4;
 
@@ -852,8 +881,33 @@ struct BLK_0x0A_DRC
 
 
 /**
- * Pin definition with shape type, drill character, coordinates, and size. Contains
- * version-dependent fields for the pad shape and drill character encoding.
+ * Decode a packed Allegro drill character field into a string.
+ *
+ * A four-byte buffer holding a NUL-terminated ASCII string of up to three
+ * characters.
+ *
+ * A zero first byte means the figure has no name.
+ */
+inline std::string UnpackDrillChars( uint32_t aPacked )
+{
+    std::string chars;
+
+    for( int ii = 0; ii < 4; ++ii )
+    {
+        const char ch = static_cast<char>( ( aPacked >> ( ii * 8 ) ) & 0xFF );
+
+        if( ch == '\0' || ch < ' ' || ch > '~' )
+            break;
+
+        chars.push_back( ch );
+    }
+
+    return chars;
+}
+
+
+/**
+ * Pin definition with marker shape, drill character string, coordinates and size.
  */
 struct BLK_0x0C_PIN_DEF
 {
@@ -884,15 +938,22 @@ struct BLK_0x0C_PIN_DEF
     uint32_t m_Unknown1;
     uint32_t m_Unknown2;
 
-    COND_LT<FMT_VER::V_172, uint8_t>  m_Shape;
-    COND_LT<FMT_VER::V_172, uint8_t>  m_DrillChar;
-    COND_LT<FMT_VER::V_172, uint16_t> m_UnknownPadding; // or drill char?
+    uint8_t m_Shape; ///< Marker shape, one of the values from MARKER_SHAPE enum
 
-    COND_GE<FMT_VER::V_172, uint32_t> m_Shape16x;
-    COND_GE<FMT_VER::V_172, uint32_t> m_DrillChars;
-    COND_GE<FMT_VER::V_172, uint32_t> m_Unknown_16x;
+    /**
+     * pre-V172: first drill character. Redundant with m_DrillChars.
+     * V172 and later: 0, or a 0x01 flag in a few figures (ABX00162 board)
+     */
+    uint8_t  m_DrillChar;
+    uint16_t m_UnknownPadding; ///< always 0
 
-    uint32_t m_Unknown4;
+    /**
+     * The drill character string, NUL terminated. Empty when the figure has no name.
+     */
+    uint32_t m_DrillChars;
+
+    COND_GE<FMT_VER::V_172, uint32_t> m_Unknown3;
+    COND_GE<FMT_VER::V_172, uint32_t> m_Unknown4;
 
     COND_GE<FMT_VER::V_180, uint32_t> m_Unknown5;
 
@@ -905,10 +966,10 @@ struct BLK_0x0C_PIN_DEF
 
     COND_GE_LT<FMT_VER::V_174, FMT_VER::V_180, uint32_t> m_Unknown8;
 
-    uint32_t GetShape() const
-    {
-        return m_Shape16x.value_or( m_Shape.value_or( 0 ) );
-    }
+    /**
+     * Return the drill characters as a string.
+     */
+    std::string GetDrillChars() const { return UnpackDrillChars( m_DrillChars ); }
 };
 
 
@@ -941,7 +1002,7 @@ struct BLK_0x0D_PAD
 
 
 /**
- * Rectangular shape.
+ * Rectangular areas. Filled by definition.
  */
 struct BLK_0x0E_RECT
 {
@@ -962,7 +1023,11 @@ struct BLK_0x0E_RECT
 
     std::array<int32_t, 4> m_Coords;
 
-    std::array<uint32_t, 3> m_UnknownArr;
+    uint32_t m_FieldPtr; ///< Pointer to 0x03 chain or 0
+
+    uint32_t m_Unknown7;
+    uint32_t m_Unknown8;
+
     /// Rotation in millidegrees
     uint32_t m_Rotation;
 };
@@ -1043,7 +1108,8 @@ struct BLK_0x10_FUNCTION_INST
 
     uint32_t m_FunctionName;
     uint32_t m_Slots; // 0x0F?
-    uint32_t m_Fields;     // Presumably a pointer to a string
+    /// Pointer to first 0x03 FIELD object or null
+    uint32_t m_FieldPtr;
 };
 
 
@@ -1062,11 +1128,14 @@ struct BLK_0x11_PIN_NAME
     uint32_t m_PinNameStrPtr;
     /// Pointer to next 0x11 PIN_NAME object or 0x0F SLOT
     uint32_t m_Next;
+
+    /// Always zero so far.
+    COND_GE<FMT_VER::V_174, uint32_t> m_Unknown1;
+
     /// Pointer to 0x08 PIN_NUMBER object
     uint32_t m_PinNumberPtr;
-    uint32_t m_Unknown1;
 
-    COND_GE<FMT_VER::V_174, uint32_t> m_Unknown2;
+    uint32_t m_Unknown2;
 };
 
 
@@ -1118,7 +1187,8 @@ struct BLK_0x14_GRAPHIC
     COND_GE<FMT_VER::V_172, uint32_t> m_Unknown2;
 
     uint32_t m_SegmentPtr;
-    uint32_t m_Ptr0x03;
+    /// Pointer to first 0x03 FIELD object or null
+    uint32_t m_FieldPtr;
     uint32_t m_Ptr0x26;
 };
 
@@ -1187,7 +1257,7 @@ struct BLK_0x1B_NET
     uint32_t m_Assignment;
     uint32_t m_Ratline;
     /// Pointer to first 0x03 FIELD object or null
-    uint32_t m_FieldsPtr;
+    uint32_t m_FieldPtr;
     uint32_t m_MatchGroupPtr; ///< Diff pair / match group pointer (0x26 or 0x2C)
     uint32_t m_ModelPtr;
     uint32_t m_UnknownPtr4;
@@ -1276,9 +1346,12 @@ struct PADSTACK_COMPONENT
 /**
  * Padstack definition containing drill dimensions and a table of per-layer pad/antipad/thermal
  * components. The component table has fixed technical layer slots (solder mask, paste mask, etc.)
- * followed by per-copper-layer groups. Drill location is version-dependent (m_Drill for pre-V172,
- * m_DrillArr for V172+). Slot dimensions for oblong drills are stored as (primary, secondary)
- * not (X, Y), requiring orientation correction based on the copper pad aspect ratio.
+ * followed by per-copper-layer groups.
+ *
+ * The header layout was reworked in V172, so HEADER_v16x and HEADER_v17x are separate wire
+ * layouts, not a common layout with optional fields. Both hold the drill size in m_DrillSize
+ * (the width of the tool that makes the hole) and, for a slotted padstack, the slot outline in
+ * m_SlotX/m_SlotY, which is (X, Y) in the padstack frame.
  */
 struct BLK_0x1C_PADSTACK
 {
@@ -1305,18 +1378,18 @@ struct BLK_0x1C_PADSTACK
         uint32_t m_DrillOffsetX;
         uint32_t m_DrillOffsetY;
 
-        // Drill char presumably somewhere in here - can cross-match with 0x0C PIN_DEF to find
+        // Drill mark shape, the same enum as the 0x0C figures' shape byte
         uint8_t m_DrillMarkShape;
         // Mask or enum of pad flags, including plating
         uint8_t m_Flags;
-        // An ASCII char, or 0x00
+        // First drill character, or 0x00. Normally repeats the low byte of m_DrillChars.
         uint8_t m_DrillChar;
         uint8_t m_D;
 
         // Probably some kind of type:
         // 0x0000 for through-hole
         // 0x0002 for SMD
-        // 0x0400 for slots
+        // 0x0400 or 0x0800 for slots
         uint16_t m_Unknown_1;
 
         uint16_t m_ArrayNX;
@@ -1329,7 +1402,14 @@ struct BLK_0x1C_PADSTACK
 
         uint32_t m_TolerancePos;
         uint32_t m_ToleranceNeg;
-        uint32_t m_Unknown_2;
+
+        /**
+         * The drill character string, NUL terminated.
+         * Normally the first character repeats m_DrillChar, but a few
+         * padstacks leave m_DrillChar at 0.
+         */
+        uint32_t m_DrillChars;
+
         uint32_t m_SlotX;
         uint32_t m_SlotY;
         uint32_t m_Unknown_3;
@@ -1390,7 +1470,7 @@ struct BLK_0x1C_PADSTACK
         uint32_t m_DrillMarkSizeX;
         uint32_t m_DrillMarkSizeY;
         uint32_t m_DrillMarkShape;
-        uint32_t m_DrillChars; // Presumably 4 drill chars
+        uint32_t m_DrillChars; ///< NUL terminated within four bytes
 
         // Probably holds secondary drill parameters and other new V17.2 features
         std::array<uint32_t, 21> m_UnknownArr3;
@@ -1422,34 +1502,43 @@ struct BLK_0x1C_PADSTACK
      * The fixed slots come before the per-layer copper entries.
      * V<172 has 10 fixed slots, V>=172 has 21.
      *
-     * All fixed slots are technical layers (solder mask, paste mask, film mask,
-     * assembly variant, etc). The exact slot-to-layer mapping is version-dependent
-     * and not fully contiguous.
+     * Fixed slots can be:
+     *  * The bounding box of the padstack (union of all components)
+     *  * Solder mask layers (top and bottom)
+     *  * Paste mask layers (top and bottom)
+     *  * Film mask layers (top)
+     *  * Antipads for the whole padstack
+     *  * Thermal relief for the whole padstack
+     *  * A single component representing the padstack itself (simple pads?)
      *
-     * V<172 (10 fixed before 16.5, 11 after), the same layout in every 16.x file seen:
-     *   Slot 0  = ??? (present on every pad, NOSM_* pads included)
-     *   Slot 1  = ~TSM (top solder mask)
-     *   Slot 5  = ~BSM (bottom solder mask)
-     *   Slot 6  = ~TPM (top paste mask)
-     *   Slot 8  = ~TFM (top film mask)
-     *
-     * V>=172 (21 fixed):
-     *   Slot 14 = ~TSM (top solder mask)
-     *   Slot 15 = ~BSM (bottom solder mask)
+     * After the fixed slots, the remaining components correspond to per-layer
+     * sets of copper, antipad, thermal relief.
      */
     enum SLOTS
     {
+        /// Bounding box of the padstack (union of all components)
+        /// usually(?) a rectangle or circle
+        BOUNDING_BOX = 0,
+
         // V<172 verified slots
         SOLDERMASK_TOP_V16X = 1,
+        PADSTACK_ANTIPAD_V16X = 2,
+        PADSTACK_THERMAL_RELIEF_V16X = 3,
+        PADSTACK_PAD_V16X = 4,
         SOLDERMASK_BOT_V16X = 5,
-        PASTEMASK_TOP_V16X  = 6,
-        FILMMASK_TOP_V16X   = 8,
+        PASTEMASK_TOP_V16X = 6,
+        PASTEMASK_BOT_V16X = 7,
+        FILMMASK_TOP_V16X = 8,
 
         // V>=172 verified slots
+        PADSTACK_ANTIPAD_V17X = 1,
+        PADSTACK_THERMAL_RELIEF_V17X = 2,
+        PADSTACK_PAD_V17X = 3,
+        PADSTACK_ROUTE_KEEPOUT_V17X = 4,
         SOLDERMASK_TOP_V17X = 14,
         SOLDERMASK_BOT_V17X = 15,
         PASTEMASK_TOP_V17X  = 16,
-        PASTEMASK_BOT_V17X  = 17
+        PASTEMASK_BOT_V17X = 17,
     };
 
     /**
@@ -1511,6 +1600,39 @@ struct BLK_0x1C_PADSTACK
         return std::visit( Visitor{}, m_Header );
     }
 
+    /**
+     * The full hole dimensions in internal coordinate units.
+     *
+     * A slotted padstack stores the slot in m_SlotX and m_SlotY, where m_DrillSize is then the
+     * width of the tool (i.e. the minor dimension of the slot).
+     * For a round hole, m_SlotY is zero.
+     *
+     * The pair is (X, Y) in the padstack frame, corresponding to W/H of the component.
+     */
+    std::pair<uint32_t, uint32_t> GetHoleSize() const
+    {
+        struct Visitor
+        {
+            std::pair<uint32_t, uint32_t> operator()( const HEADER_v16x& h ) const
+            {
+                if( h.m_SlotY > 0 )
+                    return { h.m_SlotX, h.m_SlotY };
+
+                return { h.m_DrillSize, h.m_DrillSize };
+            }
+
+            std::pair<uint32_t, uint32_t> operator()( const HEADER_v17x& h ) const
+            {
+                if( h.m_SlotY > 0 )
+                    return { h.m_SlotX, h.m_SlotY };
+
+                return { h.m_DrillSize, h.m_DrillSize };
+            }
+        };
+
+        return std::visit( Visitor{}, m_Header );
+    }
+
     uint32_t GetLayerCount() const
     {
         struct Visitor
@@ -1535,6 +1657,48 @@ struct BLK_0x1C_PADSTACK
             }
         };
         return std::visit( Visitor{}, m_Header );
+    }
+
+    /**
+     * Return the drill characters as a string.
+     */
+    std::string GetDrillChars() const
+    {
+        struct Visitor
+        {
+            std::string operator()( const HEADER_v16x& h ) const
+            {
+                return UnpackDrillChars( h.m_DrillChars );
+            }
+            std::string operator()( const HEADER_v17x& h ) const
+            {
+                return UnpackDrillChars( h.m_DrillChars );
+            }
+        };
+        return std::visit( Visitor{}, m_Header );
+    }
+
+    /**
+     * Fetch a component of the padstack's component table.
+     *
+     * If an invalid layer or slot is specified, a null component is returned.
+     *
+     * @param aLayer is the copper layer index within the stack (not a PCB_LAYER_ID)
+     * @param aSlot is the component's role within the layer's group.
+     */
+    const PADSTACK_COMPONENT& GetLayerComponent( size_t aLayer, LAYER_COMP_SLOT aSlot ) const
+    {
+        static const PADSTACK_COMPONENT nullComponent{};
+
+        if( static_cast<size_t>( aSlot ) >= m_NumCompsPerLayer )
+            return nullComponent;
+
+        const size_t index = m_NumFixedCompEntries + aLayer * m_NumCompsPerLayer + static_cast<size_t>( aSlot );
+
+        if( index >= m_Components.size() )
+            return nullComponent;
+
+        return m_Components[index];
     }
 };
 
@@ -1586,12 +1750,13 @@ struct BLK_0x1E_SI_MODEL
     COND_GE<FMT_VER::V_161, uint16_t> m_Unknown2;
     COND_GE<FMT_VER::V_161, uint16_t> m_Unknown3;
 
-    uint32_t m_StrPtr;
+    /// Pointer to first 0x03 FIELD object or null.
+    uint32_t m_FieldPtr;
     uint32_t m_Size;
 
-    std::string m_String;
-
     COND_GE<FMT_VER::V_172, uint32_t> m_Unknown4;
+
+    std::string m_String;
 };
 
 
@@ -1606,7 +1771,8 @@ struct BLK_0x1F_PADSTACK_DIM
     uint32_t m_Next;         ///< Linked list next pointer (used by LL_WALKER)
     uint32_t m_Unknown2;
     uint32_t m_Unknown3;
-    uint32_t m_Unknown4;
+    /// Pointer to first 0x03 FIELD object or null
+    uint32_t m_FieldPtr;
     uint16_t m_Unknown5;
     uint16_t m_Size;
 
@@ -1618,24 +1784,34 @@ struct BLK_0x1F_PADSTACK_DIM
 
 
 /**
- * Unknown purpose.
+ * One hatch direction of the fill (e.g. of a 0x28 SHAPE)
  *
- * Seems to contain one or two fixed-size arrays of uint32 values
- * (but they could be some set of fields).
+ * A hatched shape points at one of these through BLK_0x28_SHAPE::m_HatchPtr. The block owns the
+ * hatch lines Allegro drew for its direction, so the geometry can be reproduced exactly rather
+ * than re-hatched from the outline.
  *
- * This block is sometimes used at the parent of, e.g. line segments.
+ * m_Next leads to the next direction and the last one leads back to the shape, so a hatched
+ * shape and its hatch blocks form a ring.
  *
- * Only seen so far in Project Olympus 15061-1b.brd
+ * Only seen so far in Project Olympus 15061-1b.brd, on MANUFACTURING:SMD_TO_THRU_PIN, as two
+ * directions at 45 and 135 degrees.
  */
-struct BLK_0x20_UNKNOWN
+struct BLK_0x20_HATCH
 {
     static constexpr uint8_t BLOCK_TYPE_CODE = 0x20;
 
-    uint8_t                 m_Type;
-    uint16_t                m_R;
-    uint32_t                m_Key;
-    uint32_t                m_Next;
-    std::array<uint32_t, 7> m_UnknownArray1;
+    uint8_t  m_Type;
+    uint16_t m_R; ///< 1287 in every sample seen
+    uint32_t m_Key;
+    uint32_t m_Next; ///< next hatch direction, or the owning shape to close the ring
+
+    uint32_t m_FirstSegmentPtr; ///< key of the first hatch line segment
+    uint32_t m_LineWidth;       ///< width of the hatch lines
+    uint32_t m_Spacing;         ///< distance between hatch lines
+    uint32_t m_Unknown1;        ///< 0 in every sample
+    uint32_t m_Unknown2;        ///< 0 in every sample
+    uint32_t m_Unknown3;        ///< 1 on the first direction, 3 on the second; undecoded
+    uint32_t m_Angle;           ///< hatch angle in millidegrees: 45000 is 45 degrees
 
     COND_GE<FMT_VER::V_174, std::array<uint32_t, 10>> m_UnknownArray2;
 };
@@ -1712,7 +1888,7 @@ struct BLK_0x23_RATLINE
  * Rectangle defined by four coordinates. Appears on the m_LL_0x24_0x28 header linked
  * list for keepout areas and other rectangular regions. Has a layer and parent pointer.
  *
- * Not entirely clear how this differs from 0x0E yet.
+ * This appears to always be an unfilled rectangle.
  */
 struct BLK_0x24_RECT
 {
@@ -1729,10 +1905,13 @@ struct BLK_0x24_RECT
 
     std::array<int32_t, 4> m_Coords;
 
-    uint32_t m_Ptr2;
+    uint32_t m_FieldPtr; ///< Pointer to 0x03 chain or 0
 
-    uint32_t m_Unknown3;
+    /// Pointer to a 0x26 match group object
+    uint32_t m_MatchGroupPtr;
+
     uint32_t m_Unknown4;
+
     /// Rotation in millidegrees
     uint32_t m_Rotation;
 };
@@ -1761,7 +1940,9 @@ struct BLK_0x26_MATCH_GROUP
     COND_GE<FMT_VER::V_172, uint32_t> m_Unknown1;
 
     uint32_t m_GroupPtr;
-    uint32_t m_ConstPtr;  ///< Points to timing/delay constraints (field type 0x63), not physical constraints
+    /// Pointer to first 0x03 FIELD object or null.
+    //  These are timing/delay constraints (field type 0x63), not physical constraints.
+    uint32_t m_FieldPtr;
 
     COND_GE<FMT_VER::V_174, uint32_t> m_Unknown2;
 };
@@ -1806,36 +1987,94 @@ struct BLK_0x27_CSTRMGR_XREF
  */
 struct BLK_0x28_SHAPE
 {
+    enum FLAGS
+    {
+        FILLED = 0x1,
+        DYNAMIC_SHAPE = 0x1000,
+    };
+
     static constexpr uint8_t BLOCK_TYPE_CODE = 0x28;
 
     uint8_t    m_Type;
     LAYER_INFO m_Layer;
     uint32_t   m_Key;
     uint32_t   m_Next;
-    uint32_t   m_Ptr1;
-    uint32_t   m_Unknown1;
 
-    COND_GE<FMT_VER::V_172, uint32_t> m_Unknown2;
+    /**
+     * Parent of the shape. Can be a 0x2B footprint definition, 0x2D placed instance,
+     * 0x04 net assignment, or the a list terminator of the list that contains this shape.
+     */
+    uint32_t m_ParentPtr;
+    uint32_t m_Unknown1; ///< 0 on most board. Sometimes holds values that are not block keys
+
+    /**
+     * Flags for the shape.
+     *
+     * In earlier versions, these flags come later (m_Flags16x).
+     *
+     * Measured values include 0, 1, 2, 0x101, 0x1001, 0x3001 and 0x8001.
+     *
+     * See FLAGS for the meaning of the bits.
+     */
+    COND_GE<FMT_VER::V_172, uint32_t> m_Flags;
+
     COND_GE<FMT_VER::V_172, uint32_t> m_Unknown3;
 
-    uint32_t m_Ptr2;
+    uint32_t m_Ptr2; ///< 0x28 or 0x2D or 0 (usually 0)
+
+    /**
+     * Net-assignment chain entry (0x09) or track (0x05) for this shape, or 0.
+     */
     uint32_t m_Ptr3;
+
+    /**
+     * First 0x34 KEEPOUT block, or 0 when there is none.
+     *
+     * This defines holes in the shape.
+     */
     uint32_t m_FirstKeepoutPtr;
+
+    /**
+     * 0x01 or 0x15/0x16/0x17 segment or arc block, which forms the
+     * outline of the shape.
+     */
     uint32_t m_FirstSegmentPtr;
-    uint32_t m_Unknown4;
-    uint32_t m_Unknown5;
 
-    COND_GE<FMT_VER::V_172, uint32_t> m_TablePtr;
+    /**
+     * First 0x20 HATCH block, or 0 when there is no hatching
+     */
+    uint32_t m_HatchPtr;
 
-    uint32_t m_Ptr6;
+    /**
+     * Flags for the shape, stored here before V172 (see m_Flags).
+     */
+    COND_LT<FMT_VER::V_172, uint32_t> m_Flags16x;
 
-    COND_LT<FMT_VER::V_172, uint32_t> m_TablePtr_16x;
+    /**
+     * A 0x03 FIELD block holding a property of this shape, or 0.
+     *
+     * Roles seen include CLIP_DRAWING (0x88), 0x0110 and several file-local ones.
+     */
+    uint32_t m_FieldPtr;
+
+    /**
+     * A 0x2C TABLE, or a 0x26 MATCH_GROUP that resolves to one.
+     */
+    uint32_t m_TablePtr;
+
+    /**
+     * Always 0.
+     */
+    COND_GE<FMT_VER::V_172, uint32_t> m_UnusedZero;
 
     std::array<int32_t, 4> m_Coords;
 
-    uint32_t GetTablePtr() const
+    uint32_t GetFlags() const
     {
-        return m_TablePtr.value_or( m_TablePtr_16x.value_or( 0 ) );
+        if( m_Flags.has_value() )
+            return m_Flags.value();
+
+        return m_Flags16x.value_or( 0 );
     }
 };
 
@@ -1873,7 +2112,9 @@ struct BLK_0x29_PIN
 
     uint32_t m_Unknown2;
     uint32_t m_Unknown3;
-    uint32_t m_Unknown4;
+
+    /// Pin orientation in millidegrees.
+    uint32_t m_Rotation;
 };
 
 
@@ -1910,7 +2151,7 @@ struct BLK_0x2A_LAYER_LIST
 
 /**
  * Footprint definition (template) shared by multiple placed instances. Contains a
- * chain of 0x03 FIELD blocks (m_FieldsPtr) holding the library symbol path and the
+ * chain of 0x03 FIELD blocks (m_FieldPtr) holding the library symbol path and the
  * 3D model assignment, a bounding box, and a linked list of placed instances
  * starting at m_FirstInstPtr (0x2D blocks).
  */
@@ -1933,7 +2174,7 @@ struct BLK_0x2B_FOOTPRINT_DEF
     uint32_t m_UnknownPtr5;
 
     /// Pointer to first 0x03 FIELD object or null
-    uint32_t m_FieldsPtr;
+    uint32_t m_FieldPtr;
 
     uint32_t m_UnknownPtr6;
     uint32_t m_UnknownPtr7;
@@ -1996,7 +2237,8 @@ struct BLK_0x2C_TABLE
     COND_LT<FMT_VER::V_172, uint32_t> m_Unknown4;
 
     uint32_t m_Ptr1;
-    uint32_t m_Ptr2;
+    /// Pointer to first 0x03 FIELD object or null
+    uint32_t m_FieldPtr;
     uint32_t m_Ptr3;
 
     uint32_t m_Flags;
@@ -2022,7 +2264,8 @@ struct BLK_0x2D_FOOTPRINT_INST
 
     uint32_t m_Next;
 
-    COND_GE<FMT_VER::V_172, uint32_t> m_Unknown1;
+    /// Back-pointer to the 0x2B FOOTPRINT_DEF for this instance
+    COND_GE<FMT_VER::V_172, uint32_t> m_FpDefPtr;
 
     // Unsure what 16x means
     COND_LT<FMT_VER::V_172, uint32_t> m_InstRef16x;
@@ -2048,7 +2291,9 @@ struct BLK_0x2D_FOOTPRINT_INST
     uint32_t m_AssemblyPtr;
     uint32_t m_AreasPtr;
     uint32_t m_UnknownPtr1;
-    uint32_t m_UnknownPtr2;
+
+    /// 0x26 match group. Leads to a 0x2C TABLE, or a 0x2C TABLE directly.
+    uint32_t m_TablePtr;
 
     uint32_t GetInstRef() const
     {
@@ -2074,7 +2319,8 @@ struct BLK_0x2E_CONNECTION
     int32_t m_CoordX;
     int32_t m_CoordY;
     uint32_t m_Connection;
-    uint32_t m_Unknown2;
+    /// Pointer to a 0x05 TRACK object
+    uint32_t m_TrackPtr;
 
     COND_GE<FMT_VER::V_172, uint32_t> m_Unknown3;
 };
@@ -2248,7 +2494,9 @@ struct BLK_0x32_PLACED_PAD
     COND_GE<FMT_VER::V_172, uint32_t> m_ComponentInst;
 
     uint32_t m_NameText;
-    uint32_t m_Ptr11;
+
+    /// 0x26 match group. Leads to a 0x2C TABLE, or a 0x2C TABLE directly.
+    uint32_t m_TablePtr;
 
     std::array<int32_t, 4> m_Coords;
 };
@@ -2273,14 +2521,16 @@ struct BLK_0x33_VIA
 
     uint32_t m_UnknownPtr1;
 
-    COND_GE<FMT_VER::V_172, uint32_t> m_UnknownPtr2;
+    /// Pointer to the 0x2D FOOTPRINT_INST that placed this via, or null
+    COND_GE<FMT_VER::V_172, uint32_t> m_FpInstPtr;
 
     int32_t m_CoordsX;
     int32_t m_CoordsY;
 
     uint32_t m_Connection;
     uint32_t m_Padstack;
-    uint32_t m_UnknownPtr5;
+    /// Pointer to first 0x03 FIELD object or null
+    uint32_t m_FieldPtr;
     uint32_t m_UnknownPtr6;
 
     uint32_t m_Unknown4;
@@ -2301,13 +2551,15 @@ struct BLK_0x34_KEEPOUT
     LAYER_INFO m_Layer;
     uint32_t   m_Key;
     uint32_t   m_Next;
-    uint32_t   m_Ptr1;
+    /// Pointer to the 0x28 SHAPE that owns this keepout
+    uint32_t m_ShapePtr;
 
     COND_GE<FMT_VER::V_172, uint32_t> m_Unknown1;
 
     uint32_t m_Flags;
     uint32_t m_FirstSegmentPtr;
-    uint32_t m_Ptr3;
+    /// Pointer to first 0x03 FIELD object or null
+    uint32_t m_FieldPtr;
     uint32_t m_Unknown2;
 };
 
@@ -2547,6 +2799,21 @@ struct BLK_0x3A_FILM_LIST_NODE
 /**
  * Named property with type and value strings. Carries board-level metadata such as
  * component attributes and design parameters.
+ *
+ * Mostly seems to be internal caches, UI settings, and so on, not primary design data.
+ *
+ * Some names/types encountered:
+ *
+ *  * SISMODEL
+ *    * CDSDefaultIO_2p5v, lots more CDSDefault* values
+ *    * Per-part: CAP_0.1UF_X7R_16V_10%_0402__402_0.1uf_16V, etc
+ *  * _QUICKVIEWS -> _QuickViewText, _QuickViewGraph, m_QuickViewJson
+ *  * _MARKUP -> MARKUP_DB_JSON
+ *  * _LIVEDOC -> LIVEDOC_DB_JSON
+ *  * IDA ->IDAFlowManagerSettings
+ *
+ * The type can be empty: example names: DBAttachFile, DFACSET_DBAttachFile,
+ * THREEDCSET_DBAttachFile, DBDOCTOR_ATTACHMENT, vseAutoRouteParams, etc
  */
 struct BLK_0x3B_PROPERTY
 {

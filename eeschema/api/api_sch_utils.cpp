@@ -648,14 +648,23 @@ bool ApplySheetInstance( commands::ItemStatus* aStatus, SCH_SHEET* aSheet,
     if( !ValidateSheetInstance( aStatus, aSheet, aInput ) )
         return false;
 
-    wxString       pageNumber = wxString::FromUTF8( aInput.page_number() );
     SCH_SHEET_PATH path( aParentPath );
-
     path.push_back( aSheet );
 
-    // Creates the placement record when it is missing and keeps an existing one's variants; an
-    // empty page number in the request leaves the placement on the page it already has.
-    path.SetPageNumber( pageNumber.IsEmpty() ? path.GetPageNumber() : pageNumber );
+    if( aSheet->HasSchematicFile() )
+    {
+        wxString pageNumber = wxString::FromUTF8( aInput.page_number() );
+
+        // Creates the placement record when it is missing and keeps an existing one's variants; an
+        // empty page number in the request leaves the placement on the page it already has.
+        path.SetPageNumber( pageNumber.IsEmpty() ? path.GetPageNumber() : pageNumber );
+    }
+    else
+    {
+        // Fileless sheets are absent from the hierarchy, so create their placement record
+        // explicitly to keep the variants and attributes keyed by the parent path.
+        path.SetPageNumber( path.GetPageNumber() );
+    }
 
     // A request that carries no variant set leaves the placement's variants as they are.
     if( aInput.has_variants() )

@@ -613,8 +613,9 @@ bool EXPORTER_STEP::buildFootprint3DShapes( FOOTPRINT* aFootprint, const VECTOR2
                 for( auto& [fname, file] : map )
                 {
                     wxString stem = fname.BeforeLast( '.' );
+                    wxString lowerName = fname.Lower();
 
-                    if( fname.EndsWith( wxS( ".step.gz" ) ) || fname.EndsWith( wxS( ".stp.gz" ) ) )
+                    if( lowerName.EndsWith( wxS( ".step.gz" ) ) || lowerName.EndsWith( wxS( ".stp.gz" ) ) )
                         stem = stem.BeforeLast( '.' );
 
                     if( stem == baseName )
@@ -1391,6 +1392,8 @@ bool EXPORTER_STEP::buildBoard3DShapes()
 
                 // Clip to board outline
                 poly.BooleanIntersection( pcbOutlinesNoArcs );
+
+                poly.SimplifyOutlines( pcbIUScale.mmToIU( 0.00005 ) );
 
                 m_pcbModel->AddPolygonShapes( &poly, pcblayer, origin, netname );
             }

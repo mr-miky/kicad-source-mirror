@@ -28,6 +28,9 @@ set_property( SOURCE sim/ngspice.cpp
     NGSPICE_DLL_DIR="${NGSPICE_DLL_DIR}"
     )
 
+# The PCH is built without these per-file defines, which MSVC warns about (C4605)
+set_source_files_properties( sim/ngspice.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON )
+
 include_directories( BEFORE ${INC_BEFORE} )
 include_directories(
     ${CMAKE_SOURCE_DIR}/common
@@ -203,6 +206,8 @@ set( EESCHEMA_DLGS
     dialogs/dialog_sheet_pin_properties_base.cpp
     dialogs/dialog_sheet_properties.cpp
     dialogs/dialog_sheet_properties_base.cpp
+    dialogs/dialog_sheet_name_entry.cpp
+    dialogs/dialog_sheet_name_entry_base.cpp
     dialogs/dialog_symbol_chooser.cpp
     dialogs/dialog_symbol_fields_table.cpp
     dialogs/panel_symbol_fields_workspace.cpp

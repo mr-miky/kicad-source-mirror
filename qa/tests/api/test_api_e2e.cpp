@@ -26,6 +26,7 @@
 
 #include <magic_enum.hpp>
 
+#include <wx/ffile.h>
 #include <wx/filefn.h>
 #include <wx/filename.h>
 
@@ -34,8 +35,12 @@
 #include <api/board/board_rules.pb.h>
 #include <api/board/board_types.pb.h>
 #include <api/common/commands/annotation_commands.pb.h>
+#include <api/common/commands/editor_commands.pb.h>
+#include <api/common/commands/library_commands.pb.h>
+#include <api/common/types/library_types.pb.h>
 #include <api/internal/annotation.pb.h>
 #include <api/schematic/schematic_types.pb.h>
+#include <kiid.h>
 #include <pcb_field.h>
 
 
@@ -673,10 +678,9 @@ BOOST_FIXTURE_TEST_CASE( OpenProjectWithBoardAndSchematic, API_SERVER_E2E_FIXTUR
 
     kiapi::common::types::DocumentSpecifier otherBoardDoc;
 
-    BOOST_REQUIRE_MESSAGE(
-            !Client().OpenDocument( otherDataDir + wxS( "api_kitchen_sink.kicad_pcb" ),
-                                    kiapi::common::types::DOCTYPE_PCB, &otherBoardDoc ),
-            "OpenDocument for a different-project board should have failed" );
+    BOOST_REQUIRE_MESSAGE( !Client().OpenDocument( otherDataDir + wxS( "api_kitchen_sink.kicad_pcb" ),
+                                                   kiapi::common::types::DOCTYPE_PCB, &otherBoardDoc ),
+                           "OpenDocument for a different-project board should have failed" );
 
     BOOST_CHECK( Client().LastError().Contains( wxS( "already open" ) ) );
 }
@@ -804,83 +808,83 @@ BOOST_FIXTURE_TEST_CASE( SaveDocumentAs, API_SERVER_E2E_FIXTURE )
     BOOST_REQUIRE_MESSAGE( Start(), LastError() );
 
     auto test =
-        [&]( kiapi::common::types::DocumentType aType, const wxString& aSourcePath,
-             const wxString& aSourceName, const wxString& aDocumentExt )
-        {
-            KI_TEST::SCOPED_TEMP_DIR tempDir( "kicad_api_e2e_saveas" );
+            [&]( kiapi::common::types::DocumentType aType, const wxString& aSourcePath,
+                 const wxString& aSourceName, const wxString& aDocumentExt )
+            {
+                KI_TEST::SCOPED_TEMP_DIR tempDir( "kicad_api_e2e_saveas" );
 
-            wxString sourceCopy = tempDir.ChildPathStr( aSourceName );
-            BOOST_REQUIRE( wxCopyFile( aSourcePath, sourceCopy, true ) );
+                wxString sourceCopy = tempDir.ChildPathStr( aSourceName );
+                BOOST_REQUIRE( wxCopyFile( aSourcePath, sourceCopy, true ) );
 
-            kiapi::common::types::DocumentSpecifier document;
+                kiapi::common::types::DocumentSpecifier document;
 
-            BOOST_REQUIRE_MESSAGE( Client().OpenDocument( sourceCopy, aType, &document ),
-                                   "OpenDocument failed: " + Client().LastError() );
+                BOOST_REQUIRE_MESSAGE( Client().OpenDocument( sourceCopy, aType, &document ),
+                                       "OpenDocument failed: " + Client().LastError() );
 
-            wxFileName newDocFile( tempDir.ChildPathStr( "renamed" + aDocumentExt ) );
-            wxFileName newProjectFile( tempDir.ChildPathStr( "renamed.kicad_pro" ) );
+                wxFileName newDocFile( tempDir.ChildPathStr( "renamed" + aDocumentExt ) );
+                wxFileName newProjectFile( tempDir.ChildPathStr( "renamed.kicad_pro" ) );
 
-            kiapi::common::commands::SaveDocumentAs saveAs;
-            saveAs.mutable_document()->CopyFrom( document );
-            saveAs.set_path( tempDir.ChildPathStr( "renamed" ).ToStdString() );
+                kiapi::common::commands::SaveDocumentAs saveAs;
+                saveAs.mutable_document()->CopyFrom( document );
+                saveAs.set_path( tempDir.ChildPathStr( "renamed" ).ToStdString() );
 
-            kiapi::common::ApiResponse response;
-            BOOST_REQUIRE_MESSAGE( Client().SendCommand( saveAs, &response ),
-                                   "SaveDocumentAs failed to send: " + Client().LastError() );
-            BOOST_REQUIRE( response.status().status() == kiapi::common::AS_OK );
+                kiapi::common::ApiResponse response;
+                BOOST_REQUIRE_MESSAGE( Client().SendCommand( saveAs, &response ),
+                                       "SaveDocumentAs failed to send: " + Client().LastError() );
+                BOOST_REQUIRE( response.status().status() == kiapi::common::AS_OK );
 
-            BOOST_CHECK( newDocFile.FileExists() );
-            BOOST_CHECK( newProjectFile.FileExists() );
+                BOOST_CHECK( newDocFile.FileExists() );
+                BOOST_CHECK( newProjectFile.FileExists() );
 
-            kiapi::common::commands::GetOpenDocuments openDocs;
-            openDocs.set_type( aType );
-            BOOST_REQUIRE( Client().SendCommand( openDocs, &response ) );
+                kiapi::common::commands::GetOpenDocuments openDocs;
+                openDocs.set_type( aType );
+                BOOST_REQUIRE( Client().SendCommand( openDocs, &response ) );
 
-            kiapi::common::commands::GetOpenDocumentsResponse docsResponse;
-            BOOST_REQUIRE( response.message().UnpackTo( &docsResponse ) );
-            BOOST_REQUIRE_EQUAL( docsResponse.documents_size(), 1 );
+                kiapi::common::commands::GetOpenDocumentsResponse docsResponse;
+                BOOST_REQUIRE( response.message().UnpackTo( &docsResponse ) );
+                BOOST_REQUIRE_EQUAL( docsResponse.documents_size(), 1 );
 
-            kiapi::common::types::DocumentSpecifier renamedDoc = docsResponse.documents( 0 );
+                kiapi::common::types::DocumentSpecifier renamedDoc = docsResponse.documents( 0 );
 
-            // TODO(JE) clean up
-            // pcb reports the project directory without a trailing separator, schematic via
-            // PackProject which uses GetProjectPath() including the separator
-            wxString expectedProjectPath = ( aType == kiapi::common::types::DOCTYPE_PCB )
+                // TODO(JE) clean up
+                // pcb reports the project directory without a trailing separator, schematic via
+                // PackProject which uses GetProjectPath() including the separator
+                wxString expectedProjectPath = ( aType == kiapi::common::types::DOCTYPE_PCB )
                                                    ? newProjectFile.GetPath()
                                                    : newProjectFile.GetPath( wxPATH_GET_SEPARATOR | wxPATH_GET_VOLUME );
 
-            BOOST_CHECK_EQUAL( renamedDoc.project().path(), expectedProjectPath.ToStdString() );
-            BOOST_CHECK_EQUAL( renamedDoc.project().name(), newProjectFile.GetName().ToStdString() );
+                BOOST_CHECK_EQUAL( renamedDoc.project().path(), expectedProjectPath.ToStdString() );
+                BOOST_CHECK_EQUAL( renamedDoc.project().name(), newProjectFile.GetName().ToStdString() );
 
-            if( aType == kiapi::common::types::DOCTYPE_PCB )
-                BOOST_CHECK_EQUAL( renamedDoc.board_filename(), newDocFile.GetFullName().ToStdString() );
+                if( aType == kiapi::common::types::DOCTYPE_PCB )
+                    BOOST_CHECK_EQUAL( renamedDoc.board_filename(), newDocFile.GetFullName().ToStdString() );
 
-            // The old specifier must now be rejected: the document identity has changed
-            kiapi::common::commands::GetDocumentModifiedState stateQuery;
-            stateQuery.mutable_document()->CopyFrom( document );
-            BOOST_CHECK( Client().SendCommand( stateQuery, &response ) );
-            BOOST_CHECK( response.status().status() != kiapi::common::AS_OK );
+                // The old specifier must now be rejected: the document identity has changed
+                kiapi::common::commands::GetDocumentModifiedState stateQuery;
+                stateQuery.mutable_document()->CopyFrom( document );
+                BOOST_CHECK( Client().SendCommand( stateQuery, &response ) );
+                BOOST_CHECK( response.status().status() != kiapi::common::AS_OK );
 
-            // The new specifier works, and saving to the new location succeeds
-            stateQuery.mutable_document()->CopyFrom( renamedDoc );
-            BOOST_CHECK( Client().SendCommand( stateQuery, &response ) );
-            BOOST_REQUIRE( response.status().status() == kiapi::common::AS_OK );
+                // The new specifier works, and saving to the new location succeeds
+                stateQuery.mutable_document()->CopyFrom( renamedDoc );
+                BOOST_CHECK( Client().SendCommand( stateQuery, &response ) );
+                BOOST_REQUIRE( response.status().status() == kiapi::common::AS_OK );
 
-            kiapi::common::commands::GetDocumentModifiedStateResponse state;
-            BOOST_REQUIRE( response.message().UnpackTo( &state ) );
-            BOOST_CHECK( state.state() == kiapi::common::commands::DocumentModifiedState::DMS_UNMODIFIED );
+                kiapi::common::commands::GetDocumentModifiedStateResponse state;
+                BOOST_REQUIRE( response.message().UnpackTo( &state ) );
+                BOOST_CHECK( state.state() == kiapi::common::commands::DocumentModifiedState::DMS_UNMODIFIED );
 
-            kiapi::common::commands::SaveDocument save;
-            save.mutable_document()->CopyFrom( renamedDoc );
-            BOOST_CHECK( Client().SendCommand( save, &response ) );
-            BOOST_CHECK( response.status().status() == kiapi::common::AS_OK );
+                kiapi::common::commands::SaveDocument save;
+                save.mutable_document()->CopyFrom( renamedDoc );
+                BOOST_CHECK( Client().SendCommand( save, &response ) );
+                BOOST_CHECK( response.status().status() == kiapi::common::AS_OK );
 
-            // Closing with the new specifier must succeed; the server's bookkeeping follows the rename
-            kiapi::common::ApiStatusCode closeStatus = kiapi::common::AS_UNKNOWN;
-            BOOST_REQUIRE_MESSAGE( Client().CloseDocument( &renamedDoc, &closeStatus ),
-                                   "CloseDocument after SaveAs failed: " + Client().LastError() );
-            BOOST_CHECK_EQUAL( closeStatus, kiapi::common::AS_OK );
-        };
+                // Closing with the new specifier must succeed; the server's bookkeeping follows the rename
+                kiapi::common::ApiStatusCode closeStatus = kiapi::common::AS_UNKNOWN;
+                BOOST_REQUIRE_MESSAGE( Client().CloseDocument( &renamedDoc, &closeStatus ),
+                                       "CloseDocument after SaveAs failed: " + Client().LastError() );
+                BOOST_CHECK_EQUAL( closeStatus, kiapi::common::AS_OK );
+            };
 
     struct SaveAsCase
     {
@@ -905,6 +909,95 @@ BOOST_FIXTURE_TEST_CASE( SaveDocumentAs, API_SERVER_E2E_FIXTURE )
             test( docType, source.sourcePath, source.sourceName, source.documentExt );
         }
     }
+}
+
+
+BOOST_FIXTURE_TEST_CASE( SaveCopyOfDocumentProjectAndRules, API_SERVER_E2E_FIXTURE )
+{
+    BOOST_REQUIRE_MESSAGE( Start(), LastError() );
+
+    TEMP_KITCHEN_SINK_COPY copy;
+    wxString               error;
+    BOOST_REQUIRE_MESSAGE( copy.Create( &error ), error );
+
+    kiapi::common::types::DocumentSpecifier document;
+    BOOST_REQUIRE_MESSAGE( Client().OpenDocument( copy.BoardPath(), &document ),
+                           "OpenDocument failed: " + Client().LastError() );
+
+    wxFileName boardFile( copy.BoardPath() );
+    wxString   dir = boardFile.GetPath();
+
+    auto sendCopy = [&]( const wxString& aBoardPath, bool aIncludeProject, bool aOverwrite )
+    {
+        kiapi::common::commands::SaveCopyOfDocument request;
+        request.mutable_document()->CopyFrom( document );
+        request.set_path( aBoardPath.ToStdString() );
+        request.mutable_options()->set_overwrite( aOverwrite );
+        request.mutable_options()->set_include_project( aIncludeProject );
+
+        kiapi::common::ApiResponse response;
+        BOOST_REQUIRE( Client().SendCommand( request, &response ) );
+        return response.status();
+    };
+
+    auto readFile = []( const wxString& aPath )
+    {
+        wxFFile  file( aPath, "rb" );
+        wxString contents;
+        BOOST_REQUIRE( file.IsOpened() );
+        BOOST_REQUIRE( file.ReadAll( &contents ) );
+        return contents;
+    };
+
+    wxFileName copyPcb( dir, "copy.kicad_pcb" );
+    wxFileName copyPro( dir, "copy.kicad_pro" );
+    wxFileName copyRules( dir, "copy.kicad_dru" );
+
+    BOOST_CHECK_EQUAL( sendCopy( copyPcb.GetFullPath(), true, true ).status(), kiapi::common::AS_OK );
+    BOOST_CHECK( copyPcb.FileExists() );
+    BOOST_CHECK( copyPro.FileExists() );
+    BOOST_CHECK( copyRules.FileExists() );
+
+    // Repeating the copy with overwrite replaces existing project/rules as well as the board
+    wxFFile proFile( copyPro.GetFullPath(), "wb" );
+    BOOST_REQUIRE( proFile.Write( "sentinel project" ) );
+    proFile.Close();
+
+    wxFFile rulesFile( copyRules.GetFullPath(), "wb" );
+    BOOST_REQUIRE( rulesFile.Write( "sentinel rules" ) );
+    rulesFile.Close();
+
+    BOOST_CHECK_EQUAL( sendCopy( copyPcb.GetFullPath(), true, true ).status(), kiapi::common::AS_OK );
+    BOOST_CHECK_NE( readFile( copyPro.GetFullPath() ), wxS( "sentinel project" ) );
+    BOOST_CHECK_NE( readFile( copyRules.GetFullPath() ), wxS( "sentinel rules" ) );
+
+    // Without overwrite, existing project/rules beside a new board target are left alone
+    wxFileName keepPcb( dir, "keep_existing.kicad_pcb" );
+    wxFileName keepPro( dir, "keep_existing.kicad_pro" );
+    wxFileName keepRules( dir, "keep_existing.kicad_dru" );
+
+    wxFFile keepProFile( keepPro.GetFullPath(), "wb" );
+    BOOST_REQUIRE( keepProFile.Write( "keep sentinel project" ) );
+    keepProFile.Close();
+
+    wxFFile keepRulesFile( keepRules.GetFullPath(), "wb" );
+    BOOST_REQUIRE( keepRulesFile.Write( "keep sentinel rules" ) );
+    keepRulesFile.Close();
+
+    BOOST_CHECK_EQUAL( sendCopy( keepPcb.GetFullPath(), true, false ).status(), kiapi::common::AS_OK );
+    BOOST_CHECK( keepPcb.FileExists() );
+    BOOST_CHECK_EQUAL( readFile( keepPro.GetFullPath() ), wxS( "keep sentinel project" ) );
+    BOOST_CHECK_EQUAL( readFile( keepRules.GetFullPath() ), wxS( "keep sentinel rules" ) );
+
+    // Without include_project, neither project nor rules may be written beside the copied board
+    wxFileName noProjectPcb( dir, "no_project.kicad_pcb" );
+    wxFileName noProjectPro( dir, "no_project.kicad_pro" );
+    wxFileName noProjectRules( dir, "no_project.kicad_dru" );
+
+    BOOST_CHECK_EQUAL( sendCopy( noProjectPcb.GetFullPath(), false, true ).status(), kiapi::common::AS_OK );
+    BOOST_CHECK( noProjectPcb.FileExists() );
+    BOOST_CHECK( !noProjectPro.FileExists() );
+    BOOST_CHECK( !noProjectRules.FileExists() );
 }
 
 
@@ -990,7 +1083,8 @@ BOOST_FIXTURE_TEST_CASE( AnnotationRoundTrip, API_SERVER_E2E_FIXTURE )
 
     const wxString sourceDir = wxString::FromUTF8( KI_TEST::GetTestDataRootDir() ) + wxS( "cli/basic_test/" );
 
-    const wxString fixtureFiles[] = { wxS( "basic_test.kicad_pro" ), wxS( "basic_test.kicad_sch" ),
+    const wxString fixtureFiles[] = { wxS( "basic_test.kicad_pro" ),
+                                      wxS( "basic_test.kicad_sch" ),
                                       wxS( "basic_test.kicad_pcb" ) };
 
     for( const wxString& name : fixtureFiles )
@@ -1052,7 +1146,7 @@ BOOST_FIXTURE_TEST_CASE( AnnotationRoundTrip, API_SERVER_E2E_FIXTURE )
 
     kiapi::common::commands::UpdateItems updateFootprint;
     *updateFootprint.mutable_header()->mutable_document() = board;
-    updateFootprint.add_items()->PackFrom( footprint );
+    BOOST_REQUIRE( updateFootprint.add_items()->PackFrom( footprint ) );
     BOOST_REQUIRE( Client().SendCommand( updateFootprint, &response ) );
     BOOST_REQUIRE_EQUAL( response.status().status(), kiapi::common::AS_OK );
 
@@ -1152,6 +1246,521 @@ BOOST_FIXTURE_TEST_CASE( AnnotationRoundTrip, API_SERVER_E2E_FIXTURE )
     BOOST_REQUIRE( Client().SendCommand( internalRequest, &response ) );
     BOOST_CHECK_EQUAL( response.status().status(), kiapi::common::AS_UNHANDLED );
 }
+
+BOOST_FIXTURE_TEST_CASE( LibraryTableEntries, API_SERVER_E2E_FIXTURE )
+{
+    BOOST_REQUIRE_MESSAGE( Start(), LastError() );
+
+    TEMP_KITCHEN_SINK_COPY copy;
+    wxString                error;
+    BOOST_REQUIRE_MESSAGE( copy.Create( &error ), error );
+    BOOST_REQUIRE_MESSAGE( Client().OpenDocument( copy.BoardPath() ), Client().LastError() );
+
+    using namespace kiapi::common::commands;
+    using namespace kiapi::common::types;
+
+    auto sendCommand = [&]( const auto& aRequest ) -> kiapi::common::ApiResponse
+    {
+        kiapi::common::ApiResponse reply;
+        BOOST_REQUIRE_MESSAGE( Client().SendCommand( aRequest, &reply ), Client().LastError() );
+        return reply;
+    };
+
+    auto sendTableCommand = [&]( const auto& aRequest ) -> LibraryCommandStatus
+    {
+        kiapi::common::ApiResponse reply = sendCommand( aRequest );
+        BOOST_REQUIRE_EQUAL( reply.status().status(), kiapi::common::AS_OK );
+
+        LibraryCommandStatus status;
+        BOOST_REQUIRE( reply.message().UnpackTo( &status ) );
+        return status;
+    };
+
+    auto getTable = [&]( LibraryType aType, LibraryTableScope aScope ) -> LibraryTableResponse
+    {
+        GetLibraryTable request;
+        request.set_type( aType );
+        request.set_scope( aScope );
+
+        kiapi::common::ApiResponse reply = sendCommand( request );
+        BOOST_REQUIRE_EQUAL( reply.status().status(), kiapi::common::AS_OK );
+
+        LibraryTableResponse response;
+        BOOST_REQUIRE( reply.message().UnpackTo( &response ) );
+        return response;
+    };
+
+    LibraryTableResponse table = getTable( LT_FOOTPRINT, LTS_PROJECT );
+    BOOST_CHECK( table.table().valid() );
+    BOOST_CHECK( table.table().path().ends_with( "fp-lib-table" ) );
+    BOOST_CHECK_EQUAL( table.rows_size(), 0 );
+
+    LibraryTableEntry entry;
+    entry.set_nickname( "ApiTestLib" );
+    entry.set_uri( "${KIPRJMOD}/ApiTestLib.pretty" );
+    entry.set_type( LT_FOOTPRINT );
+    entry.set_scope( LTS_PROJECT );
+    entry.set_description( "Created by API test" );
+
+    AddLibraryTableEntry add;
+    *add.mutable_entry() = entry;
+    add.set_scope( LTS_PROJECT );
+    BOOST_CHECK_EQUAL( sendTableCommand( add ).code(), LibraryCommandStatus::LCS_OK );
+
+    table = getTable( LT_FOOTPRINT, LTS_PROJECT );
+    BOOST_REQUIRE_EQUAL( table.rows_size(), 1 );
+    BOOST_CHECK_EQUAL( table.rows( 0 ).nickname(), "ApiTestLib" );
+    BOOST_CHECK_EQUAL( table.rows( 0 ).uri(), "${KIPRJMOD}/ApiTestLib.pretty" );
+    BOOST_CHECK_EQUAL( table.rows( 0 ).description(), "Created by API test" );
+    BOOST_CHECK_EQUAL( table.rows( 0 ).plugin_type(), "KiCad" );
+    BOOST_CHECK_EQUAL( table.rows( 0 ).scope(), LTS_PROJECT );
+
+    BOOST_CHECK_EQUAL( sendTableCommand( add ).code(), LibraryCommandStatus::LCS_ALREADY_EXISTS );
+
+    LibraryTableEntry updated = entry;
+    updated.set_description( "Updated description" );
+    updated.set_disabled( true );
+    updated.set_hidden( true );
+    ( *updated.mutable_options() )["key"] = "value";
+
+    UpdateLibraryTableEntry update;
+    *update.mutable_entry() = updated;
+    update.set_scope( LTS_PROJECT );
+    BOOST_CHECK_EQUAL( sendTableCommand( update ).code(), LibraryCommandStatus::LCS_OK );
+
+    table = getTable( LT_FOOTPRINT, LTS_PROJECT );
+    BOOST_REQUIRE_EQUAL( table.rows_size(), 1 );
+    BOOST_CHECK_EQUAL( table.rows( 0 ).description(), "Updated description" );
+    BOOST_CHECK( table.rows( 0 ).disabled() );
+    BOOST_CHECK( table.rows( 0 ).hidden() );
+    BOOST_CHECK_EQUAL( table.rows( 0 ).options().at( "key" ), "value" );
+    BOOST_CHECK_EQUAL( table.rows( 0 ).plugin_type(), "KiCad" );
+
+    wxFileName tableFile( wxString::FromUTF8( table.table().path() ) );
+    BOOST_CHECK( tableFile.FileExists() );
+
+    LibraryTableEntry unknown = entry;
+    unknown.set_nickname( "MissingLib" );
+
+    UpdateLibraryTableEntry updateUnknown;
+    *updateUnknown.mutable_entry() = unknown;
+    updateUnknown.set_scope( LTS_PROJECT );
+    BOOST_CHECK_EQUAL( sendTableCommand( updateUnknown ).code(), LibraryCommandStatus::LCS_NOT_FOUND );
+
+    AddLibraryTableEntry addBoth = add;
+    addBoth.set_scope( LTS_BOTH );
+    BOOST_CHECK_EQUAL( sendCommand( addBoth ).status().status(), kiapi::common::AS_BAD_REQUEST );
+
+    DeleteLibraryTableEntry del;
+    del.set_type( LT_FOOTPRINT );
+    del.set_nickname( "ApiTestLib" );
+    del.set_scope( LTS_PROJECT );
+    BOOST_CHECK_EQUAL( sendTableCommand( del ).code(), LibraryCommandStatus::LCS_OK );
+
+    table = getTable( LT_FOOTPRINT, LTS_PROJECT );
+    BOOST_CHECK_EQUAL( table.rows_size(), 0 );
+    BOOST_CHECK_EQUAL( sendTableCommand( del ).code(), LibraryCommandStatus::LCS_NOT_FOUND );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( CreateLibraryCreatesDirectory, API_SERVER_E2E_FIXTURE )
+{
+    BOOST_REQUIRE_MESSAGE( Start(), LastError() );
+
+    TEMP_KITCHEN_SINK_COPY copy;
+    wxString                error;
+    BOOST_REQUIRE_MESSAGE( copy.Create( &error ), error );
+    BOOST_REQUIRE_MESSAGE( Client().OpenDocument( copy.BoardPath() ), Client().LastError() );
+
+    using namespace kiapi::common::commands;
+    using namespace kiapi::common::types;
+
+    auto sendCommand = [&]( const auto& aRequest ) -> kiapi::common::ApiResponse
+    {
+        kiapi::common::ApiResponse reply;
+        BOOST_REQUIRE_MESSAGE( Client().SendCommand( aRequest, &reply ), Client().LastError() );
+        return reply;
+    };
+
+    auto commandStatus = [&]( const auto& aRequest ) -> LibraryCommandStatus
+    {
+        kiapi::common::ApiResponse reply = sendCommand( aRequest );
+        BOOST_REQUIRE_EQUAL( reply.status().status(), kiapi::common::AS_OK );
+
+        LibraryCommandStatus status;
+        BOOST_REQUIRE( reply.message().UnpackTo( &status ) );
+        return status;
+    };
+
+    // Loading libraries registers the footprint adapter that CreateLibrary needs
+    LoadAllLibraries loadAll;
+    loadAll.add_type( LT_FOOTPRINT );
+    BOOST_REQUIRE_EQUAL( commandStatus( loadAll ).code(), LibraryCommandStatus::LCS_OK );
+
+    LibraryTableEntry entry;
+    entry.set_nickname( "ApiCreateLib" );
+    entry.set_uri( "${KIPRJMOD}/ApiCreateLib.pretty" );
+    entry.set_type( LT_FOOTPRINT );
+    entry.set_scope( LTS_PROJECT );
+
+    AddLibraryTableEntry add;
+    *add.mutable_entry() = entry;
+    add.set_scope( LTS_PROJECT );
+    BOOST_REQUIRE_EQUAL( commandStatus( add ).code(), LibraryCommandStatus::LCS_OK );
+
+    wxFileName boardFile( copy.BoardPath() );
+    wxFileName libDir( boardFile.GetPath() + wxFileName::GetPathSeparator() + "ApiCreateLib.pretty", wxEmptyString );
+    BOOST_REQUIRE( !libDir.DirExists() );
+
+    CreateLibrary create;
+    create.set_type( LT_FOOTPRINT );
+    create.set_scope( LTS_PROJECT );
+    create.set_nickname( "ApiCreateLib" );
+    BOOST_CHECK_EQUAL( commandStatus( create ).code(), LibraryCommandStatus::LCS_OK );
+    BOOST_CHECK( libDir.DirExists() );
+
+    // Cannot create an existing library
+    BOOST_CHECK_EQUAL( commandStatus( create ).code(), LibraryCommandStatus::LCS_ERROR );
+
+    CreateLibrary createUnknown = create;
+    createUnknown.set_nickname( "NoSuchLib" );
+    BOOST_CHECK_EQUAL( commandStatus( createUnknown ).code(), LibraryCommandStatus::LCS_NOT_FOUND );
+
+    CreateLibrary createOther = create;
+    createOther.set_nickname( "ApiCreateLib2" );
+    BOOST_CHECK_EQUAL( commandStatus( createOther ).code(), LibraryCommandStatus::LCS_NOT_FOUND );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( CreateLibraryDocuments, API_SERVER_E2E_FIXTURE )
+{
+    BOOST_REQUIRE_MESSAGE( Start(), LastError() );
+
+    TEMP_KITCHEN_SINK_COPY copy;
+    wxString                error;
+    BOOST_REQUIRE_MESSAGE( copy.Create( &error ), error );
+    BOOST_REQUIRE_MESSAGE( Client().OpenDocument( copy.BoardPath() ), Client().LastError() );
+
+    using kiapi::common::commands::AddLibraryTableEntry;
+    using kiapi::common::commands::CreateLibrary;
+    using kiapi::common::commands::GetOpenDocuments;
+    using kiapi::common::commands::GetOpenDocumentsResponse;
+    using kiapi::common::commands::LoadAllLibraries;
+    using kiapi::common::types::DocumentType;
+    using kiapi::common::types::LibraryCommandStatus;
+    using kiapi::common::types::LibraryTableEntry;
+    using kiapi::common::types::LT_FOOTPRINT;
+    using kiapi::common::types::LT_SYMBOL;
+    using kiapi::common::types::LTS_PROJECT;
+
+    auto commandStatus = [&]( const auto& aRequest ) -> LibraryCommandStatus
+    {
+        kiapi::common::ApiResponse reply;
+        BOOST_REQUIRE_MESSAGE( Client().SendCommand( aRequest, &reply ), Client().LastError() );
+        BOOST_REQUIRE_EQUAL( reply.status().status(), kiapi::common::AS_OK );
+
+        LibraryCommandStatus status;
+        BOOST_REQUIRE( reply.message().UnpackTo( &status ) );
+        return status;
+    };
+
+    auto addAndCreateLibrary = [&]( kiapi::common::types::LibraryType aType,
+                                    const wxString& aNickname, const wxString& aUri )
+    {
+        LibraryTableEntry entry;
+        entry.set_nickname( aNickname.ToStdString() );
+        entry.set_uri( aUri.ToStdString() );
+        entry.set_type( aType );
+        entry.set_scope( LTS_PROJECT );
+
+        AddLibraryTableEntry add;
+        *add.mutable_entry() = entry;
+        add.set_scope( LTS_PROJECT );
+        BOOST_REQUIRE_EQUAL( commandStatus( add ).code(), LibraryCommandStatus::LCS_OK );
+
+        CreateLibrary create;
+        create.set_type( aType );
+        create.set_scope( LTS_PROJECT );
+        create.set_nickname( aNickname.ToStdString() );
+        BOOST_REQUIRE_EQUAL( commandStatus( create ).code(), LibraryCommandStatus::LCS_OK );
+    };
+
+    LoadAllLibraries loadAll;
+    loadAll.add_type( LT_FOOTPRINT );
+    loadAll.add_type( LT_SYMBOL );
+    BOOST_REQUIRE_EQUAL( commandStatus( loadAll ).code(), LibraryCommandStatus::LCS_OK );
+
+    addAndCreateLibrary( LT_FOOTPRINT, "ApiFpDocLib", "${KIPRJMOD}/ApiFpDocLib.pretty" );
+    addAndCreateLibrary( LT_SYMBOL, "ApiSymDocLib", "${KIPRJMOD}/ApiSymDocLib.kicad_sym" );
+
+    kiapi::common::types::DocumentSpecifier document;
+
+    kiapi::common::types::LibraryIdentifier fpId;
+    fpId.set_library_nickname( "ApiFpDocLib" );
+    fpId.set_entry_name( "NewFp" );
+
+    BOOST_REQUIRE_MESSAGE( Client().CreateLibraryDocument( fpId, kiapi::common::types::DOCTYPE_FOOTPRINT,
+                                                          &document ),
+                           "CreateDocument footprint failed: " + Client().LastError() );
+    BOOST_CHECK_EQUAL( document.type(), kiapi::common::types::DOCTYPE_FOOTPRINT );
+    BOOST_CHECK_EQUAL( document.lib_id().library_nickname(), "ApiFpDocLib" );
+    BOOST_CHECK_EQUAL( document.lib_id().entry_name(), "NewFp" );
+
+    kiapi::common::ApiResponse response;
+    GetOpenDocuments getOpen;
+    getOpen.set_type( kiapi::common::types::DOCTYPE_FOOTPRINT );
+    BOOST_REQUIRE( Client().SendCommand( getOpen, &response ) );
+    GetOpenDocumentsResponse openDocs;
+    BOOST_REQUIRE( response.message().UnpackTo( &openDocs ) );
+    BOOST_REQUIRE_EQUAL( openDocs.documents_size(), 1 );
+    BOOST_CHECK_EQUAL( openDocs.documents( 0 ).lib_id().library_nickname(), "ApiFpDocLib" );
+    BOOST_CHECK_EQUAL( openDocs.documents( 0 ).lib_id().entry_name(), "NewFp" );
+
+    kiapi::common::types::DocumentSpecifier symbolDoc;
+    kiapi::common::types::LibraryIdentifier symId;
+    symId.set_library_nickname( "ApiSymDocLib" );
+    symId.set_entry_name( "NewSym" );
+    BOOST_REQUIRE_MESSAGE( Client().CreateLibraryDocument( symId, kiapi::common::types::DOCTYPE_SYMBOL,
+                                                          &symbolDoc ),
+                           "CreateDocument symbol failed: " + Client().LastError() );
+    BOOST_CHECK_EQUAL( symbolDoc.type(), kiapi::common::types::DOCTYPE_SYMBOL );
+    BOOST_CHECK_EQUAL( symbolDoc.lib_id().library_nickname(), "ApiSymDocLib" );
+    BOOST_CHECK_EQUAL( symbolDoc.lib_id().entry_name(), "NewSym" );
+
+    // Unknown library
+    kiapi::common::types::DocumentSpecifier badDoc;
+    kiapi::common::types::LibraryIdentifier noSuch;
+    noSuch.set_library_nickname( "NoSuchLib" );
+    noSuch.set_entry_name( "Thing" );
+    BOOST_CHECK( !Client().CreateLibraryDocument( noSuch, kiapi::common::types::DOCTYPE_FOOTPRINT, &badDoc ) );
+    BOOST_CHECK( Client().LastError().Contains( wxS( "Library not found" ) ) );
+
+    // Library items cannot be created through the file path field
+    kiapi::common::commands::CreateDocument pathRequest;
+    pathRequest.set_type( kiapi::common::types::DOCTYPE_FOOTPRINT );
+    pathRequest.set_path( "ApiFpDocLib:Another" );
+    kiapi::common::ApiResponse pathReply;
+    BOOST_REQUIRE( Client().SendCommand( pathRequest, &pathReply ) );
+    BOOST_CHECK_EQUAL( pathReply.status().status(), kiapi::common::AS_BAD_REQUEST );
+    BOOST_CHECK( pathReply.status().error_message().find( "library_id" ) != std::string::npos );
+
+    kiapi::common::commands::OpenDocument openPath;
+    openPath.set_type( kiapi::common::types::DOCTYPE_FOOTPRINT );
+    openPath.set_path( "ApiFpDocLib:NewFp" );
+    kiapi::common::ApiResponse openReply;
+    BOOST_REQUIRE( Client().SendCommand( openPath, &openReply ) );
+    BOOST_CHECK_EQUAL( openReply.status().status(), kiapi::common::AS_BAD_REQUEST );
+    BOOST_CHECK( openReply.status().error_message().find( "library_id" ) != std::string::npos );
+
+    // Incomplete library_id
+    kiapi::common::types::LibraryIdentifier emptyEntry;
+    emptyEntry.set_library_nickname( "ApiFpDocLib" );
+    BOOST_CHECK( !Client().CreateLibraryDocument( emptyEntry, kiapi::common::types::DOCTYPE_FOOTPRINT, &badDoc ) );
+    BOOST_CHECK_MESSAGE( Client().LastError().Contains( wxS( "library_id" ) ),
+                         Client().LastError() );
+
+    // Library row exists but its on-disk library was never created
+    LibraryTableEntry missing;
+    missing.set_nickname( "ApiMissingLib" );
+    missing.set_uri( "${KIPRJMOD}/ApiMissingLib.pretty" );
+    missing.set_type( LT_FOOTPRINT );
+    missing.set_scope( LTS_PROJECT );
+    AddLibraryTableEntry addMissing;
+    *addMissing.mutable_entry() = missing;
+    addMissing.set_scope( LTS_PROJECT );
+    BOOST_REQUIRE_EQUAL( commandStatus( addMissing ).code(), LibraryCommandStatus::LCS_OK );
+
+    kiapi::common::types::LibraryIdentifier missingId;
+    missingId.set_library_nickname( "ApiMissingLib" );
+    missingId.set_entry_name( "Thing" );
+    BOOST_CHECK( !Client().CreateLibraryDocument( missingId, kiapi::common::types::DOCTYPE_FOOTPRINT, &badDoc ) );
+    BOOST_CHECK( Client().LastError().Contains( wxS( "not writable" ) ) );
+
+    // With no project open, creation is still attempted (global libraries only):
+    // the project-scoped library added above must no longer resolve.
+    BOOST_REQUIRE( Client().CloseAllDocuments() );
+    kiapi::common::types::LibraryIdentifier projectOnly;
+    projectOnly.set_library_nickname( "ApiFpDocLib" );
+    projectOnly.set_entry_name( "Another" );
+    BOOST_CHECK( !Client().CreateLibraryDocument( projectOnly, kiapi::common::types::DOCTYPE_FOOTPRINT, &badDoc ) );
+    BOOST_CHECK( Client().LastError().Contains( wxS( "Library not found" ) ) );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( SaveNewLibraryItems, API_SERVER_E2E_FIXTURE )
+{
+    BOOST_REQUIRE_MESSAGE( Start(), LastError() );
+
+    TEMP_KITCHEN_SINK_COPY copy;
+    wxString               error;
+    BOOST_REQUIRE_MESSAGE( copy.Create( &error ), error );
+    BOOST_REQUIRE_MESSAGE( Client().OpenDocument( copy.BoardPath() ), Client().LastError() );
+
+    wxFileName boardFile( copy.BoardPath() );
+
+    using kiapi::common::commands::AddLibraryTableEntry;
+    using kiapi::common::commands::CreateItems;
+    using kiapi::common::commands::CreateItemsResponse;
+    using kiapi::common::commands::CreateLibrary;
+    using kiapi::common::commands::GetItems;
+    using kiapi::common::commands::GetItemsResponse;
+    using kiapi::common::commands::LoadAllLibraries;
+    using kiapi::common::types::LibraryCommandStatus;
+    using kiapi::common::types::LibraryTableEntry;
+    using kiapi::common::types::LT_FOOTPRINT;
+    using kiapi::common::types::LT_SYMBOL;
+    using kiapi::common::types::LTS_PROJECT;
+
+    auto send = [&]( const auto& aRequest ) -> kiapi::common::ApiResponse
+    {
+        kiapi::common::ApiResponse reply;
+        BOOST_REQUIRE_MESSAGE( Client().SendCommand( aRequest, &reply ), Client().LastError() );
+        BOOST_REQUIRE_EQUAL( reply.status().status(), kiapi::common::AS_OK );
+        return reply;
+    };
+
+    auto commandStatus = [&]( const auto& aRequest ) -> LibraryCommandStatus
+    {
+        kiapi::common::ApiResponse reply = send( aRequest );
+        LibraryCommandStatus       status;
+        BOOST_REQUIRE( reply.message().UnpackTo( &status ) );
+        return status;
+    };
+
+    auto addAndCreateLibrary =
+            [&]( kiapi::common::types::LibraryType aType, const wxString& aNickname, const wxString& aUri )
+    {
+        LibraryTableEntry entry;
+        entry.set_nickname( aNickname.ToStdString() );
+        entry.set_uri( aUri.ToStdString() );
+        entry.set_type( aType );
+        entry.set_scope( LTS_PROJECT );
+
+        AddLibraryTableEntry add;
+        *add.mutable_entry() = entry;
+        add.set_scope( LTS_PROJECT );
+        BOOST_REQUIRE_EQUAL( commandStatus( add ).code(), LibraryCommandStatus::LCS_OK );
+
+        CreateLibrary create;
+        create.set_type( aType );
+        create.set_scope( LTS_PROJECT );
+        create.set_nickname( aNickname.ToStdString() );
+        BOOST_REQUIRE_EQUAL( commandStatus( create ).code(), LibraryCommandStatus::LCS_OK );
+    };
+
+    LoadAllLibraries loadAll;
+    loadAll.add_type( LT_FOOTPRINT );
+    loadAll.add_type( LT_SYMBOL );
+    BOOST_REQUIRE_EQUAL( commandStatus( loadAll ).code(), LibraryCommandStatus::LCS_OK );
+
+    addAndCreateLibrary( LT_FOOTPRINT, "ApiSaveFpLib", "${KIPRJMOD}/ApiSaveFpLib.pretty" );
+    addAndCreateLibrary( LT_SYMBOL, "ApiSaveSymLib", "${KIPRJMOD}/ApiSaveSymLib.kicad_sym" );
+
+    // Footprint: create document, add a text item, save, reopen, read back
+    {
+        kiapi::common::types::LibraryIdentifier fpId;
+        fpId.set_library_nickname( "ApiSaveFpLib" );
+        fpId.set_entry_name( "SavedFp" );
+
+        kiapi::common::types::DocumentSpecifier fpDoc;
+        BOOST_REQUIRE_MESSAGE( Client().CreateLibraryDocument( fpId, kiapi::common::types::DOCTYPE_FOOTPRINT, &fpDoc ),
+                               Client().LastError() );
+
+        kiapi::board::types::BoardText text;
+        const KIID                     textId;
+        text.mutable_id()->set_value( textId.AsStdString() );
+        text.mutable_text()->set_text( "ApiFootprintText" );
+        text.mutable_text()->mutable_position()->set_x_nm( 1000000 );
+        text.mutable_text()->mutable_position()->set_y_nm( 2000000 );
+        text.set_layer( kiapi::board::types::BL_F_SilkS );
+
+        CreateItems create;
+        *create.mutable_header()->mutable_document() = fpDoc;
+        BOOST_REQUIRE( create.add_items()->PackFrom( text ) );
+
+        kiapi::common::ApiResponse reply = send( create );
+        CreateItemsResponse        createResponse;
+        BOOST_REQUIRE( reply.message().UnpackTo( &createResponse ) );
+        BOOST_REQUIRE_EQUAL( createResponse.created_items_size(), 1 );
+        BOOST_REQUIRE_EQUAL( createResponse.created_items( 0 ).status().code(), kiapi::common::commands::ISC_OK );
+
+        BOOST_REQUIRE_MESSAGE( Client().SaveDocument( fpDoc ), "footprint save failed: " + Client().LastError() );
+
+        wxFileName fpFile( boardFile.GetPath() + wxFileName::GetPathSeparator() + "ApiSaveFpLib.pretty"
+                           + wxFileName::GetPathSeparator() + "SavedFp.kicad_mod" );
+        BOOST_CHECK( fpFile.FileExists() );
+
+        kiapi::common::types::DocumentSpecifier reopened;
+        BOOST_REQUIRE_MESSAGE( Client().OpenLibraryDocument( fpId, kiapi::common::types::DOCTYPE_FOOTPRINT, &reopened ),
+                               "footprint reopen failed: " + Client().LastError() );
+
+        GetItems get;
+        *get.mutable_header()->mutable_document() = reopened;
+        get.add_types( kiapi::common::types::KOT_PCB_TEXT );
+        reply = send( get );
+        GetItemsResponse items;
+        BOOST_REQUIRE( reply.message().UnpackTo( &items ) );
+        BOOST_REQUIRE_EQUAL( items.status(), kiapi::common::types::IRS_OK );
+        BOOST_REQUIRE_EQUAL( items.items_size(), 1 );
+
+        kiapi::board::types::BoardText saved;
+        BOOST_REQUIRE( items.items( 0 ).UnpackTo( &saved ) );
+        BOOST_CHECK_EQUAL( saved.text().text(), "ApiFootprintText" );
+        BOOST_CHECK_EQUAL( saved.id().value(), textId.AsStdString() );
+    }
+
+    // Symbol: create document, add a text item, save, reopen, read back
+    {
+        kiapi::common::types::LibraryIdentifier symId;
+        symId.set_library_nickname( "ApiSaveSymLib" );
+        symId.set_entry_name( "SavedSym" );
+
+        kiapi::common::types::DocumentSpecifier symDoc;
+        BOOST_REQUIRE_MESSAGE( Client().CreateLibraryDocument( symId, kiapi::common::types::DOCTYPE_SYMBOL, &symDoc ),
+                               Client().LastError() );
+
+        kiapi::schematic::types::SchematicText text;
+        const KIID                             textId;
+        text.mutable_id()->set_value( textId.AsStdString() );
+        text.mutable_text()->set_text( "ApiSymbolText" );
+        text.mutable_text()->mutable_position()->set_x_nm( 1000000 );
+        text.mutable_text()->mutable_position()->set_y_nm( 2000000 );
+
+        CreateItems create;
+        *create.mutable_header()->mutable_document() = symDoc;
+        BOOST_REQUIRE( create.add_items()->PackFrom( text ) );
+
+        kiapi::common::ApiResponse reply = send( create );
+        CreateItemsResponse        createResponse;
+        BOOST_REQUIRE( reply.message().UnpackTo( &createResponse ) );
+        BOOST_REQUIRE_EQUAL( createResponse.created_items_size(), 1 );
+        BOOST_REQUIRE_EQUAL( createResponse.created_items( 0 ).status().code(), kiapi::common::commands::ISC_OK );
+
+        BOOST_REQUIRE_MESSAGE( Client().SaveDocument( symDoc ), "symbol save failed: " + Client().LastError() );
+
+        wxFileName symFile( boardFile.GetPath() + wxFileName::GetPathSeparator() + "ApiSaveSymLib.kicad_sym" );
+        BOOST_CHECK( symFile.FileExists() );
+
+        kiapi::common::types::DocumentSpecifier reopened;
+        BOOST_REQUIRE_MESSAGE( Client().OpenLibraryDocument( symId, kiapi::common::types::DOCTYPE_SYMBOL, &reopened ),
+                               "symbol reopen failed: " + Client().LastError() );
+
+        GetItems get;
+        *get.mutable_header()->mutable_document() = reopened;
+        get.add_types( kiapi::common::types::KOT_SCH_TEXT );
+        reply = send( get );
+        GetItemsResponse items;
+        BOOST_REQUIRE( reply.message().UnpackTo( &items ) );
+        BOOST_REQUIRE_EQUAL( items.status(), kiapi::common::types::IRS_OK );
+        BOOST_REQUIRE_EQUAL( items.items_size(), 1 );
+
+        kiapi::schematic::types::SchematicText saved;
+        BOOST_REQUIRE( items.items( 0 ).UnpackTo( &saved ) );
+        BOOST_CHECK_EQUAL( saved.text().text(), "ApiSymbolText" );
+        BOOST_CHECK_EQUAL( saved.id().value(), textId.AsStdString() );
+    }
+}
+
 
 BOOST_AUTO_TEST_SUITE_END()
 

@@ -37,6 +37,7 @@
 #include <widgets/grid_text_button_helpers.h>
 #include <widgets/std_bitmap_button.h>
 #include <widgets/wx_grid.h>
+#include <widgets/wx_filepickerctrl.h>
 #include <wx/debug.h>
 #include <wx/grid.h>
 #include <wx/textdlg.h>
@@ -116,7 +117,7 @@ protected:
 
         if( aEvent.GetId() == MYID_SHOW_DATASHEET )
         {
-            wxString datasheetUri = m_grid->GetCellValue( row, col );
+            wxString datasheetUri = m_dlg->resolveCellUri( row, col, m_grid->GetCellValue( row, col ) );
             GetAssociatedDocument( m_dlg, datasheetUri, &m_dlg->Prj(), nullptr, { m_files } );
         }
         else if( aEvent.GetId() >= GRIDTRICKS_FIRST_SHOWHIDE )
@@ -237,16 +238,7 @@ DIALOG_FOOTPRINT_FIELDS_TABLE::DIALOG_FOOTPRINT_FIELDS_TABLE( PCB_EDIT_FRAME* aP
     finishDialogSettings();
 
     SetSize( GetDefaultDialogSize() );
-
     RestorePanelLayout();
-
-    OptOut( m_outputFileName );
-
-    if( m_job )
-        m_outputFileName->SetValue( m_job->GetConfiguredOutputPath() );
-    else
-        m_outputFileName->SetValue( m_cfgBomSettings.m_BomExportFileName );
-
     Center();
 
     // Connect Events
@@ -301,7 +293,7 @@ DIALOG_FOOTPRINT_FIELDS_TABLE::~DIALOG_FOOTPRINT_FIELDS_TABLE()
 }
 
 
-wxGridCellEditor* DIALOG_FOOTPRINT_FIELDS_TABLE::createDatasheetEditor()
+GRID_CELL_URL_EDITOR* DIALOG_FOOTPRINT_FIELDS_TABLE::createDatasheetEditor()
 {
     return new GRID_CELL_URL_EDITOR( this, nullptr, { m_parent->GetBoard() } );
 }
@@ -335,8 +327,10 @@ bool DIALOG_FOOTPRINT_FIELDS_TABLE::TransferDataToWindow()
     ApplyBomFmtPreset( fmtPreset );
     syncBomFmtPresetSelection();
 
-    if( !m_job )
-        m_outputFileName->SetValue( m_cfgBomSettings.m_BomExportFileName );
+    if( m_job )
+        m_outputFileName->SetPath( m_job->GetConfiguredOutputPath() );
+    else
+        m_outputFileName->SetPath( m_cfgBomSettings.m_BomExportFileName );
 
     TOOL_MANAGER*       toolManager = m_parent->GetToolManager();
     PCB_SELECTION_TOOL* selectionTool = toolManager->GetTool<PCB_SELECTION_TOOL>();
@@ -653,7 +647,7 @@ void DIALOG_FOOTPRINT_FIELDS_TABLE::OnSaveAndContinue( wxCommandEvent& aEvent )
 {
     if( TransferDataFromWindow() )
     {
-        m_cfgBomSettings.m_BomExportFileName = m_outputFileName->GetValue();
+        m_cfgBomSettings.m_BomExportFileName = m_outputFileName->GetPath();
         m_parent->SaveBoard();
         ClearModify();
     }
@@ -669,7 +663,7 @@ void DIALOG_FOOTPRINT_FIELDS_TABLE::OnCancel( wxCommandEvent& aEvent )
     else
     {
         // Discard any unsaved edit in the output filename field
-        m_outputFileName->SetValue( m_cfgBomSettings.m_BomExportFileName );
+        m_outputFileName->SetPath( m_cfgBomSettings.m_BomExportFileName );
         Close();
     }
 }
@@ -687,9 +681,9 @@ void DIALOG_FOOTPRINT_FIELDS_TABLE::OnOk( wxCommandEvent& aEvent )
     }
     else
     {
-        if( m_cfgBomSettings.m_BomExportFileName != m_outputFileName->GetValue() )
+        if( m_cfgBomSettings.m_BomExportFileName != m_outputFileName->GetPath() )
         {
-            m_cfgBomSettings.m_BomExportFileName = m_outputFileName->GetValue();
+            m_cfgBomSettings.m_BomExportFileName = m_outputFileName->GetPath();
             m_parent->OnModify();
         }
 
@@ -780,7 +774,7 @@ void DIALOG_FOOTPRINT_FIELDS_TABLE::OnBoardCompositeUpdate( BOARD& aPcb, std::ve
     if( added.empty() && removed.empty() && changed.empty() && m_dataModel->GetScope() != SCOPE::SCOPE_SELECTION )
         return;
 
-    std::set<KIID_PATH> savedSelection = SaveGridSelection();
+    GRID_STATE gridState = SaveGridState();
 
     // An exchanged footprint retains its UUID. Drop the old pointer before adding its replacement.
     m_dataModel->RemoveReferences( removed );
@@ -799,7 +793,7 @@ void DIALOG_FOOTPRINT_FIELDS_TABLE::OnBoardCompositeUpdate( BOARD& aPcb, std::ve
 
     m_dataModel->AddReferences( added );
     m_dataModel->UpdateReferences( changed );
-    rebuildRowsPreservingSelection( savedSelection );
+    rebuildRowsPreservingGridState( gridState );
 }
 
 
@@ -810,24 +804,24 @@ void DIALOG_FOOTPRINT_FIELDS_TABLE::OnCurrentSchematicSheetChanged( wxCommandEve
     m_dataModel->SetPath( m_parent->GetLastSchematicSheetPath() );
 
     if( m_dataModel->GetScope() != SCOPE::SCOPE_ALL )
-        rebuildRowsPreservingSelection();
+        rebuildRowsPreservingGridState();
 }
 
 
 void DIALOG_FOOTPRINT_FIELDS_TABLE::OnBoardSelectionChanged( BOARD& aPcb )
 {
     if( m_dataModel->GetScope() == SCOPE::SCOPE_SELECTION )
-        rebuildRowsPreservingSelection();
+        rebuildRowsPreservingGridState();
 }
 
 
-void DIALOG_FOOTPRINT_FIELDS_TABLE::rebuildRowsPreservingSelection()
+void DIALOG_FOOTPRINT_FIELDS_TABLE::rebuildRowsPreservingGridState()
 {
-    rebuildRowsPreservingSelection( SaveGridSelection() );
+    rebuildRowsPreservingGridState( SaveGridState() );
 }
 
 
-void DIALOG_FOOTPRINT_FIELDS_TABLE::rebuildRowsPreservingSelection( const std::set<KIID_PATH>& aSavedSelection )
+void DIALOG_FOOTPRINT_FIELDS_TABLE::rebuildRowsPreservingGridState( const GRID_STATE& aGridState )
 {
     DisableSelectionEvents();
 
@@ -835,7 +829,7 @@ void DIALOG_FOOTPRINT_FIELDS_TABLE::rebuildRowsPreservingSelection( const std::s
         updateSelectionItems();
 
     m_dataModel->RebuildRows();
-    RestoreGridSelection( aSavedSelection );
+    RestoreGridState( aGridState );
 
     EnableSelectionEvents();
 }
@@ -881,7 +875,8 @@ void DIALOG_FOOTPRINT_FIELDS_TABLE::onVariantSelectionChange( wxCommandEvent& aE
     // Activating a variant only selects its staged values. Apply writes all edited variants.
     m_dataModel->SetCurrentVariant( selectedVariant );
 
-    if( m_parent )
+    // A job being edited must not switch the variant shown in the editor
+    if( m_parent && !m_job )
         m_parent->SetCurrentVariant( selectedVariant );
 
     m_dataModel->RebuildRows();

@@ -29,12 +29,12 @@
 #include <mdw/client/mdw_source.h>
 #include <mdw/mdw_proto_convert.h>
 
-#include <api/mdw/backend_shared_libs.pb.h>
+#include <kicad/mdw/backend_shared_libs.pb.h>
 
 #include <utility>
 
 
-namespace mdw = kiapi::mdw;
+namespace mdw = kicad::mdw;
 
 
 namespace
@@ -104,18 +104,6 @@ std::vector<MDW_LIBRARY_MEMBER> toMembers( const google::protobuf::RepeatedPtrFi
 MDW_LIBRARY::MDW_LIBRARY( std::shared_ptr<MDW_SOURCE> aSource ) :
         m_source( std::move( aSource ) )
 {
-}
-
-
-MDW_OP MDW_LIBRARY::List( MDW_DONE<MDW_LIBRARY_LIST> aDone )
-{
-    return MdwCall<mdw::ListSharedLibrariesRequest, mdw::ListSharedLibrariesReply, MDW_LIBRARY_LIST>(
-            m_source, MDW_CAPABILITY_GROUP::SHARED_LIBRARIES, mdw::ListSharedLibrariesRequest(),
-            []( const mdw::ListSharedLibrariesReply& aReply )
-            {
-                return MDW_LIBRARY_LIST{ toLibraries( aReply.libraries() ), toSnapshot( aReply.latest() ), {} };
-            },
-            std::move( aDone ) );
 }
 
 
@@ -279,7 +267,7 @@ MDW_OP MDW_LIBRARY::CheckIn( const wxString& aLocalRoot, const std::vector<wxStr
                 for( const mdw::WholeFileSkip& skipped : aReply.skipped_files() )
                 {
                     aCheckIn.skipped_files.push_back(
-                            { MdwFromUtf8( skipped.path() ), MdwFromUtf8( skipped.reason() ) } );
+                            { MdwFromUtf8( skipped.path() ), MdwScrubBackendText( MdwFromUtf8( skipped.reason() ) ) } );
                 }
 
                 for( const mdw::MemberResult& proto : aReply.results() )
@@ -289,7 +277,7 @@ MDW_OP MDW_LIBRARY::CheckIn( const wxString& aLocalRoot, const std::vector<wxStr
                     result.name = MdwFromUtf8( proto.name() );
                     result.item_id = MdwFromUtf8( proto.item_id() );
 
-                    if( proto.has_error() && proto.error().code() != kiapi::workspace::WE_OK )
+                    if( proto.has_error() && proto.error().code() != kicad::mdw::WE_OK )
                     {
                         result.status = MdwToResult( proto.error() );
                         continue;

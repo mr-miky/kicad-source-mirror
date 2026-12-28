@@ -96,19 +96,16 @@ struct KICOMMON_API MDW_PART_STATE
     wxString                          digest;               ///< The content as edited now
     wxString                          memberDigest;         ///< All of it, when the editor tells it apart
     MDW_LOCK_INFO                     lock;
-    std::vector<kiapi::workspace::Permission> permissions;
-    std::vector<kiapi::workspace::Permission> sourcePermissions; ///< The source's, which stand where the item has none
+    std::vector<kicad::mdw::Permission> permissions;
+    std::vector<kicad::mdw::Permission> sourcePermissions; ///< The source's, which stand where the item has none
     std::optional<MDW_PENDING_CHANGE> pending;              ///< A release awaiting approval
-    std::vector<kiapi::workspace::LifecycleTransition> transitions; ///< What the source offers for the latest revision
+    std::vector<kicad::mdw::LifecycleTransition> transitions; ///< What the source offers for the latest revision
     bool                              listed = true;        ///< False for a part its library does not list yet
 
     bool IsRevising() const { return lock.is_locked && lock.locked_by_me; }
 
     /// Someone else's claim, which this user cannot write past
     bool IsHeldByOther() const { return lock.is_locked && !lock.locked_by_me && !lock.advisory; }
-
-    /// Someone else's claim of either kind, which blocks taking one of our own
-    bool IsClaimedByOther() const { return lock.is_locked && !lock.locked_by_me; }
 
     /// The content is what the latest release stored; false when either digest is unknown
     bool MatchesRelease() const;
@@ -117,7 +114,7 @@ struct KICOMMON_API MDW_PART_STATE
 
     /// The item's permission, else the source's, else UNKNOWN, which allows until the call itself refuses. An answer
     /// the item gives wins even when UNKNOWN.
-    kiapi::workspace::Permission Permission( const std::string& aName ) const;
+    kicad::mdw::Permission Permission( const std::string& aName ) const;
 
     /**
      * What the part offers now, in menu order. An action the part's state rules out is left out, and one the source
@@ -144,6 +141,10 @@ struct KICOMMON_API MDW_PART_STATE
     /// A library tree's Lifecycle cell for the listed state aState, the claim aLock and whether the part has
     /// unsaved edits
     static wxString TreeCell( const wxString& aState, const MDW_LOCK_INFO& aLock, bool aModified );
+
+private:
+    /// Someone else's claim of either kind, which blocks taking one of our own
+    bool IsClaimedByOther() const { return lock.is_locked && !lock.locked_by_me; }
 };
 
 #endif // MDW_PART_STATE_H

@@ -71,8 +71,8 @@ protected:
             const std::string& aClientName,
             const types::ItemHeader &aHeader,
             const google::protobuf::RepeatedPtrField<google::protobuf::Any>& aItems,
-            std::function<void(commands::ItemStatus, google::protobuf::Any)> aItemHandler )
-            override;
+            std::function<void(commands::ItemStatus, google::protobuf::Any)> aItemHandler,
+            const API_CAPABILITY_SET& aActiveCapabilities ) override;
 
     BOARD_CONTEXT* context() const { return m_context.get(); }
 
@@ -140,6 +140,9 @@ private:
 
     HANDLER_RESULT<PadShapeAsPolygonResponse> handleGetPadShapeAsPolygon(
             const HANDLER_CONTEXT<GetPadShapeAsPolygon>& aCtx );
+
+    HANDLER_RESULT<ItemCollisionsResponse> handleCheckItemCollisions(
+            const HANDLER_CONTEXT<CheckItemCollisions>& aCtx );
 
     HANDLER_RESULT<PadstackPresenceResponse> handleCheckPadstackPresenceOnLayers(
             const HANDLER_CONTEXT<CheckPadstackPresenceOnLayers>& aCtx );

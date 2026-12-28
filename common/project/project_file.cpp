@@ -25,6 +25,7 @@
 #include <project/tuning_profiles.h>
 #include <settings/json_settings_internals.h>
 #include <project/project_file.h>
+#include <mdw/client/mdw_file_lock.h>
 #include <mdw/client/mdw_library_sources.h>
 #include <remote_provider_utils.h>
 #include <jobs/job_export_pcb_idf.h>
@@ -75,23 +76,27 @@ PROJECT_FILE::PROJECT_FILE( const wxString& aFullPath ) :
 
                 for( const MDW_LIBRARY_REQUIREMENT& source : m_WorkspaceLibrarySources )
                 {
-                    nlohmann::json entry = { { "id", source.id },
-                                             { "backend_id", source.backend_id },
-                                             { "locator", MDW_LIBRARY_SOURCES::StripCredentials( source.locator ) },
-                                             { "name", source.name },
-                                             { "prefix", source.prefix } };
+                    nlohmann::json& entry = ret.emplace_back( source.extra );
+
+                    entry.update( { { "id", source.id },
+                                    { "backend_id", source.backend_id },
+                                    { "locator", MDW_LIBRARY_SOURCES::StripCredentials( source.locator ) },
+                                    { "name", source.name },
+                                    { "prefix", source.prefix } } );
 
                     if( !source.pin.token.IsEmpty() )
-                        entry["pin"] = { { "token", source.pin.token }, { "label", source.pin.label } };
-
-                    ret.push_back( entry );
+                        entry["pin"].update( { { "token", source.pin.token }, { "label", source.pin.label } } );
                 }
+
+                for( const nlohmann::json& entry : m_WorkspaceLibrarySourcesKept )
+                    ret.push_back( entry );
 
                 return ret;
             },
             [&]( const nlohmann::json& aJson )
             {
                 m_WorkspaceLibrarySources.clear();
+                m_WorkspaceLibrarySourcesKept = nlohmann::json::array();
 
                 if( !aJson.is_array() )
                     return;
@@ -100,9 +105,6 @@ PROJECT_FILE::PROJECT_FILE( const wxString& aFullPath ) :
 
                 for( const nlohmann::json& entry : aJson )
                 {
-                    if( !entry.is_object() )
-                        continue;
-
                     MDW_LIBRARY_REQUIREMENT source;
                     source.id = RemoteProviderJsonString( entry, "id" );
                     source.backend_id = RemoteProviderJsonString( entry, "backend_id" );
@@ -111,17 +113,30 @@ PROJECT_FILE::PROJECT_FILE( const wxString& aFullPath ) :
                     source.name = RemoteProviderJsonString( entry, "name" );
                     source.prefix = RemoteProviderJsonString( entry, "prefix" );
 
+                    nlohmann::json pinExtra;
+
                     if( auto pin = entry.find( "pin" ); pin != entry.end() && pin->is_object() )
                     {
                         source.pin.token = RemoteProviderJsonString( *pin, "token" );
                         source.pin.label = RemoteProviderJsonString( *pin, "label" );
+                        pinExtra = MdwUnknownKeys( *pin, { "token", "label" } );
                     }
 
-                    if( source.backend_id.IsEmpty() || source.locator.IsEmpty()
-                        || !seen.emplace( source.backend_id, source.locator ).second )
+                    // A teammate's newer build may have written it, and the file is theirs too
+                    if( source.backend_id.IsEmpty() || source.locator.IsEmpty() )
                     {
+                        m_WorkspaceLibrarySourcesKept.push_back( MDW_LIBRARY_SOURCES::WithoutCredentials( entry ) );
                         continue;
                     }
+
+                    if( !seen.emplace( source.backend_id, source.locator ).second )
+                        continue;
+
+                    source.extra = MdwUnknownKeys( entry, { "id", "backend_id", "locator", "name", "prefix", "pin" } );
+
+                    // The pin's own fields are rebuilt on save, so only a later build's keys travel in extra
+                    if( !pinExtra.is_null() )
+                        source.extra["pin"] = pinExtra;
 
                     m_WorkspaceLibrarySources.push_back( source );
                 }
@@ -890,6 +905,62 @@ bool PROJECT_FILE::MigrateFromLegacy( wxConfigBase* aCfg )
     }
 
     return ret;
+}
+
+
+std::vector<wxString> PROJECT_FILE::ExistingTopLevelSheetFiles() const
+{
+    std::vector<wxString> files;
+
+    if( !m_project )
+        return files;
+
+    for( const TOP_LEVEL_SHEET_INFO& info : m_topLevelSheets )
+    {
+        // A legacy project lists the KiCad name but keeps the file under the legacy extension
+        for( const std::string& ext : { FILEEXT::KiCadSchematicFileExtension, FILEEXT::LegacySchematicFileExtension } )
+        {
+            wxFileName sheetFile( info.filename );
+            sheetFile.MakeAbsolute( m_project->GetProjectPath() );
+            sheetFile.SetExt( ext );
+
+            if( sheetFile.IsFileReadable() )
+            {
+                files.push_back( sheetFile.GetFullPath() );
+                break;
+            }
+        }
+    }
+
+    return files;
+}
+
+
+wxString PROJECT_FILE::FirstExistingTopLevelSheetFile() const
+{
+    std::vector<wxString> files = ExistingTopLevelSheetFiles();
+
+    return files.empty() ? wxString() : files.front();
+}
+
+
+const TOP_LEVEL_SHEET_INFO* PROJECT_FILE::FindTopLevelSheet( const wxString& aFilePath ) const
+{
+    if( !m_project || aFilePath.IsEmpty() )
+        return nullptr;
+
+    wxFileName file( aFilePath );
+
+    for( const TOP_LEVEL_SHEET_INFO& info : m_topLevelSheets )
+    {
+        wxFileName sheetFile( info.filename );
+        sheetFile.MakeAbsolute( m_project->GetProjectPath() );
+
+        if( sheetFile.SameAs( file ) )
+            return &info;
+    }
+
+    return nullptr;
 }
 
 

@@ -396,7 +396,7 @@ wxString EscapeString( const wxString& aSource, ESCAPE_CONTEXT aContext )
 }
 
 
-wxString UnescapeString( const wxString& aSource )
+wxString UnescapeString( const wxString& aSource, ESCAPE_CONTEXT aContext )
 {
     size_t sourceLen = aSource.length();
 
@@ -450,6 +450,20 @@ wxString UnescapeString( const wxString& aSource )
             else if( prev == '$' || prev == '~' || prev == '^' || prev == '_' )
             {
                 newbuf << wxT( "{" ) << UnescapeString( token ) << wxT( "}" );
+            }
+            else if( aContext == CTX_QUOTED_STR )
+            {
+                if( token == wxT( "dblquote" ) )
+                    newbuf << wxT( "\"" );
+                else
+                    newbuf << wxT( "{" ) << UnescapeString( token ) << wxT( "}" );
+            }
+            else if( aContext == CTX_NO_SPACE )
+            {
+                if( token == wxT( "space" ) )
+                    newbuf << wxT( " " );
+                else
+                    newbuf << wxT( "{" ) << UnescapeString( token ) << wxT( "}" );
             }
             else if( token == wxT( "dblquote" ) )  newbuf << wxT( "\"" );
             else if( token == wxT( "quote" ) )     newbuf << wxT( "'" );
@@ -990,6 +1004,18 @@ int StrNumCmp( const wxString& aString1, const wxString& aString2, CMP_T aCaseSe
     }
 
     return 0;
+}
+
+
+int StrNumCmpStrict( const wxString& aString1, const wxString& aString2 )
+{
+    if( aString1 == aString2 )
+        return 0;
+
+    if( int cmp = StrNumCmp( aString1, aString2 ) )
+        return cmp;
+
+    return aString1.Cmp( aString2 );
 }
 
 
@@ -1570,6 +1596,25 @@ void wxStringSplit( const wxString& aText, wxArrayString& aStrings, wxChar aSpli
 }
 
 
+wxString wxStringJoin(const std::vector<wxString>& aSource, wxChar aDelim, wxChar aEscape )
+{
+    wxString tmp;
+
+    for( wxString str : aSource )
+    {
+        str.Replace( aEscape, wxString( aEscape ) + aEscape );
+        str.Replace( aDelim, wxString( aEscape ) + aDelim );
+
+        if( !tmp.IsEmpty() )
+            tmp += aDelim;
+
+        tmp += str;
+    }
+
+    return tmp;
+}
+
+
 void StripTrailingZeros( wxString& aStringValue, unsigned aTrailingZeroAllowed )
 {
     struct lconv* lc      = localeconv();
@@ -1595,6 +1640,10 @@ void StripTrailingZeros( wxString& aStringValue, unsigned aTrailingZeroAllowed )
 std::string FormatDouble2Str( double aValue )
 {
     std::string buf;
+
+    // Ten significant digits would round these past DBL_MAX and the reader rejects that
+    if( std::fabs( aValue ) >= 1.7976931345e308 )
+        return fmt::format( "{}", aValue );
 
     if( aValue != 0.0 && std::fabs( aValue ) <= 0.0001 )
     {

@@ -623,7 +623,7 @@ void TARGET3001_SCH_BUILDER::addComponent( const ELEMENT& aComponent )
         symName = reference;
 
     symName = wxString::Format( wxS( "%s_%d" ), symName, int( aComponent.base.component ) );
-    symName = LIB_ID::FixIllegalChars( symName, false ).wx_str();
+    symName = LIB_ID::FixIllegalLibItemChars( symName ).wx_str();
     symName.Replace( wxS( "/" ), wxS( "_" ) );
 
     LIB_SYMBOL* lib = new LIB_SYMBOL( symName );
@@ -711,9 +711,6 @@ void TARGET3001_SCH_BUILDER::addComponent( const ELEMENT& aComponent )
             symbol->GetField( FIELD_T::VALUE )->SetVisible( false );
 
         addToSheet( sheetOf( gate ), symbol );
-
-        if( isPower )
-            m_powerSheets[supplySignal].insert( sheetOf( gate ) );
 
         for( const ELEMENT& child : gate.symbol->children )
         {
@@ -933,25 +930,15 @@ bool TARGET3001_SCH_BUILDER::joinsGlobally( const ELEMENT& aSignal ) const
     if( aSignal.signal->name.empty() )
         return false;
 
-    // Supply symbols name their net globally, which a local label would not join
-    if( m_powerSheets.count( aSignal.base.signal ) )
-        return true;
-
-    std::set<int> sheets;
-
-    for( const ELEMENT& e : aSignal.signal->connections )
+    // Global labels would join signals sharing a name
+    for( const ELEMENT& e : m_project.signals )
     {
-        if( sheetOf( e ) )
-            sheets.insert( sheetOf( e ) );
+        if( &e != &aSignal && e.type == ELEMENT_TYPE::SIGNAL && e.signal && e.signal->name == aSignal.signal->name )
+            return false;
     }
 
-    if( auto it = m_pinEnds.find( aSignal.base.signal ); it != m_pinEnds.end() )
-    {
-        for( const PIN_END& pin : it->second )
-            sheets.insert( pin.sheet );
-    }
-
-    return sheets.size() > 1;
+    // A local label nets as "/name" while the board net is "name"
+    return true;
 }
 
 
@@ -1023,7 +1010,6 @@ void TARGET3001_SCH_BUILDER::joinPieces( int aSignal, const std::map<int, std::v
 {
     const std::vector<PIN_END>& pins = m_pinEnds.at( aSignal );
     bool                        global = m_globalSignals.count( aSignal ) > 0;
-    bool                        anyNamed = false;
     std::set<int>               sheets;
 
     // An unnamed piece takes its label on a free wire end, else on its pin
@@ -1214,10 +1200,7 @@ void TARGET3001_SCH_BUILDER::joinPieces( int aSignal, const std::map<int, std::v
             int root = find( index.at( pin.pos ) );
 
             if( named.count( root ) )
-            {
-                anyNamed = true;
                 continue;
-            }
 
             if( !seen.insert( root ).second )
                 continue;
@@ -1236,7 +1219,8 @@ void TARGET3001_SCH_BUILDER::joinPieces( int aSignal, const std::map<int, std::v
 
     const ELEMENT* sig = m_project.FindSignal( aSignal );
 
-    if( unnamed.size() + ( anyNamed ? 1 : 0 ) < 2 || !sig || sig->signal->name.empty() )
+    // Every named piece gets a label so the netlist keeps the names the board uses
+    if( unnamed.empty() || !sig || sig->signal->name.empty() )
         return;
 
     // A name another signal shares would join the two
@@ -1696,7 +1680,7 @@ void TARGET3001_SCH_BUILDER::addFreeSymbol( const ELEMENT& aSymbol )
 {
     // A symbol without a component draws its placeholder texts as stored and is not a part
     wxString reference = wxString::Format( wxS( "#SYM%d" ), ++m_freeSymbolCount );
-    wxString symName = LIB_ID::FixIllegalChars( reference.Mid( 1 ), false ).wx_str();
+    wxString symName = LIB_ID::FixIllegalLibItemChars( reference.Mid( 1 ) ).wx_str();
 
     LIB_SYMBOL lib( symName );
     lib.SetLibId( LIB_ID( LIB_NAME, symName ) );

@@ -2002,6 +2002,9 @@ void PCB_EDIT_FRAME::RefreshProjectSettings()
 
                 BOARD_ITEM* item = static_cast<BOARD_ITEM*>( aItem );
 
+                if( KIGFX::PCB_VIEW::DependsOnEnabledLayers( item ) )
+                    flags |= KIGFX::LAYERS;
+
                 if( item->Type() == PCB_VIA_T || item->Type() == PCB_PAD_T )
                 {
                     // Note: KIGFX::REPAINT isn't enough for things that go from invisible
@@ -2742,6 +2745,11 @@ int PCB_EDIT_FRAME::TestStandalone()
         wxEventBlocker blocker( this );
         wxFileName fn( Prj().GetProjectPath(), Prj().GetProjectName(), FILEEXT::KiCadSchematicFileExtension );
 
+        wxString firstSheet = Prj().GetProjectFile().FirstExistingTopLevelSheetFile();
+
+        if( !firstSheet.IsEmpty() )
+            fn = firstSheet;
+
         // Maybe the file hasn't been converted to the new s-expression file format so
         // see if the legacy schematic file is still in play.
         if( !fn.FileExists() )
@@ -2972,6 +2980,9 @@ void PCB_EDIT_FRAME::recompileDesignRules()
 void PCB_EDIT_FRAME::ThemeChanged()
 {
     PCB_BASE_EDIT_FRAME::ThemeChanged();
+
+    // Toolbars reset their bitmaps after this, so restore the layer pair indicator afterwards
+    CallAfter( [this]() { PrepareLayerIndicator( true ); } );
 }
 
 

@@ -49,6 +49,7 @@
 #include <git/kigit_symbol_split.h>
 #include <gestfich.h>
 #include <kiplatform/io.h>
+#include <mdw_runtime/mdw_file_io.h>
 #include <mdw_runtime/mdw_paths.h>
 #include <mdw_runtime/mdw_staged_folder.h>
 
@@ -57,7 +58,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -72,8 +72,6 @@
 namespace
 {
 
-constexpr int CONNECT_TIMEOUT_MS = 8000;
-
 // Spans the login and a retry after trusting a host, so a test never outlasts what a person will wait
 constexpr int TEST_DEADLINE_MS = 20000;
 
@@ -83,8 +81,8 @@ constexpr int TEST_STOP_GRACE_MS = 6000;
 // A library's changes are listed in full, so only a backend that never ends its pages reaches this
 constexpr int CHANGE_PAGES = 1000;
 
-// The launch and the login each give up within CONNECT_TIMEOUT_MS, so only a hung open reaches this
-constexpr int OPEN_DEADLINE_MS = 3 * CONNECT_TIMEOUT_MS;
+// The launch and the login each give up within MDW_CONNECT_TIMEOUT_MS, so only a hung open reaches this
+constexpr int OPEN_DEADLINE_MS = 3 * MDW_CONNECT_TIMEOUT_MS;
 
 // Spans the longest respawn backoff and the new backend's handshake and login
 constexpr int RESPAWN_WAIT_MS = 30000;
@@ -103,15 +101,6 @@ MDW_FRAMEWORK_LEASE framework()
 }
 
 
-/// The framework already running, for calls on a session it holds, which none started now would
-MDW_FRAMEWORK_LEASE runningFramework()
-{
-    PGM_BASE* pgm = PgmOrNull();
-
-    return pgm ? pgm->LeaseMdwFramework( false ) : MDW_FRAMEWORK_LEASE();
-}
-
-
 /// Where a library sits inside its copy, or empty when the backend named a place outside it
 wxString libraryPath( const wxString& aLocalRoot, const wxString& aRelativePath )
 {
@@ -125,6 +114,12 @@ wxString libraryPath( const wxString& aLocalRoot, const wxString& aRelativePath 
     }
 
     return path.GetFullPath();
+}
+
+
+std::optional<std::string> readText( const wxString& aFile )
+{
+    return MDW_ReadFile( ToFsPath( aFile ) );
 }
 
 
@@ -332,7 +327,14 @@ MDW_LIBRARY_SYNC_RESULT syncLibraryCopy( MDW_LIBRARY_SOURCES& aSources, const st
     }
 
     // A set-up rolled back while this one waited may have removed the source, and its copy must not come back
-    std::optional<MDW_LIBRARY_SOURCE_CONFIG> current = aSources.Find( aConfig.id );
+    MDW_RESULT                               read = MDW_RESULT::Ok();
+    std::optional<MDW_LIBRARY_SOURCE_CONFIG> current = aSources.Find( aConfig.id, &read );
+
+    if( !read.IsOk() )
+    {
+        sync.result = read;
+        return sync;
+    }
 
     if( !current || current->backend_id != aConfig.backend_id || current->locator != aConfig.locator
         || current->name != aConfig.name || current->prefix != aConfig.prefix )
@@ -343,10 +345,18 @@ MDW_LIBRARY_SYNC_RESULT syncLibraryCopy( MDW_LIBRARY_SOURCES& aSources, const st
         return sync;
     }
 
-    std::optional<MDW_LIBRARY_COPY> existing = aSources.Copy( MDW_LIBRARY_SOURCES::Marker( aConfig, aPin ) );
-    MDW_LIBRARY                     library = aSource->Libraries();
-    MDW_LIBRARY_LIST                list;
-    std::set<wxString>              changedIds;
+    std::optional<MDW_LIBRARY_COPY> existing = aSources.Copy( MDW_LIBRARY_SOURCES::Marker( aConfig, aPin ), &read );
+
+    // An index that cannot be read would be written over, and its folder taken for one no index vouches for
+    if( !read.IsOk() )
+    {
+        sync.result = read;
+        return sync;
+    }
+
+    MDW_LIBRARY        library = aSource->Libraries();
+    MDW_LIBRARY_LIST   list;
+    std::set<wxString> changedIds;
 
     if( existing )
     {
@@ -511,7 +521,7 @@ bool online( const MDW_SOURCE& aSource )
     std::shared_ptr<MDW_SESSION> session = aSource.Session();
 
     if( session && session->Status().phase == MDW_CONNECTION::OFFLINE )
-        session->Probe( CONNECT_TIMEOUT_MS );
+        session->Probe( MDW_CONNECT_TIMEOUT_MS );
 
     return aSource.Info().connection.phase == MDW_CONNECTION::ONLINE;
 }
@@ -579,7 +589,7 @@ std::vector<std::optional<size_t>> matchResults( const std::vector<MDW_LOCAL_CHA
 struct KNOWN_CHECKIN
 {
     std::mutex                                       mutex;
-    std::map<wxString, kiapi::workspace::Permission> permissions;
+    std::map<wxString, kicad::mdw::Permission> permissions;
 };
 
 
@@ -591,20 +601,20 @@ KNOWN_CHECKIN& knownCheckIn()
 
 
 /// Whether aSource lets this user check in at all, as far as it knows
-kiapi::workspace::Permission checkInPermission( MDW_SOURCE& aSource )
+kicad::mdw::Permission checkInPermission( MDW_SOURCE& aSource )
 {
-    kiapi::workspace::Permission written;
+    kicad::mdw::Permission written;
 
     if( !aSource.Has( MDW_CAPABILITY_GROUP::PERMISSIONS ) )
         return written;
 
-    auto [result, permissions] = MdwSync<std::vector<kiapi::workspace::Permission>>(
-            [&]( MDW_DONE<std::vector<kiapi::workspace::Permission>> aDone )
+    auto [result, permissions] = MdwSync<std::vector<kicad::mdw::Permission>>(
+            [&]( MDW_DONE<std::vector<kicad::mdw::Permission>> aDone )
             {
                 return aSource.Permissions( MDW_ITEM_REF(), wxEmptyString, std::move( aDone ) );
             } );
 
-    for( const kiapi::workspace::Permission& permission : permissions )
+    for( const kicad::mdw::Permission& permission : permissions )
     {
         if( result.IsOk() && permission.name() == "checkin" )
             written = permission;
@@ -631,12 +641,9 @@ struct SYMBOL_FILES
     {
         if( !split.contains( aLocal ) )
         {
-            std::ifstream in( ToFsPath( aLocal ), std::ios::binary );
-
-            if( in.is_open() )
+            if( std::optional<std::string> text = readText( aLocal ) )
             {
-                texts[aLocal] =
-                        std::string( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+                texts[aLocal] = std::move( *text );
                 split[aLocal] = KIGIT::SplitSymbols( texts[aLocal] );
             }
             else
@@ -664,16 +671,6 @@ MDW_RESULT rewriteOnly( MDW_SOURCE& aSource, const MDW_LIBRARY_COPY& aCopy, cons
     {
         return MDW_RESULT::Ok();
     }
-
-    auto readText = []( const wxString& aPath ) -> std::optional<std::string>
-    {
-        std::ifstream in( ToFsPath( aPath ), std::ios::binary );
-
-        if( !in.is_open() )
-            return std::nullopt;
-
-        return std::string( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
-    };
 
     const std::optional<KIGIT::SYMBOL_FILE>& file = aFiles.Split( local );
 
@@ -731,7 +728,7 @@ MDW_LIBRARY_CHANGES_RESULT libraryChanges( const std::shared_ptr<MDW_SOURCE>& aS
     }
 
     // Asked each time, since a push since the last list may have taught the source more
-    const kiapi::workspace::Permission written = checkInPermission( *aSource );
+    const kicad::mdw::Permission written = checkInPermission( *aSource );
 
     MDW_LIBRARY library = aSource->Libraries();
 
@@ -818,7 +815,7 @@ MDW_LIBRARY_CHANGES_RESULT libraryChanges( const std::shared_ptr<MDW_SOURCE>& aS
                 continue;
 
             const wxString digest =
-                    wxString::FromUTF8( KIGIT::BlobDigest( files.texts[libraryPath( aCopy.local_root, file )] ) );
+                    wxString::FromUTF8( MdwFileDigest( files.texts[libraryPath( aCopy.local_root, file )] ) );
 
             // A file with a real edit goes whole with its edits, or its re-save would stay behind after them
             if( edited.contains( file ) )
@@ -861,7 +858,7 @@ MDW_LIBRARY_CHANGES_RESULT libraryChanges( const std::shared_ptr<MDW_SOURCE>& aS
             row.moved = false;
 
             // A released member's denial would hold back a file whose members only changed format
-            row.checkin = kiapi::workspace::Permission();
+            row.checkin = kicad::mdw::Permission();
             kept.push_back( std::move( row ) );
         }
 
@@ -872,9 +869,9 @@ MDW_LIBRARY_CHANGES_RESULT libraryChanges( const std::shared_ptr<MDW_SOURCE>& aS
     // refusal only warns
     for( MDW_LOCAL_CHANGE& change : listed.changes )
     {
-        if( written.state() == kiapi::workspace::PS_DENIED )
+        if( written.state() == kicad::mdw::PS_DENIED )
             change.checkin = written;
-        else if( change.checkin.state() != kiapi::workspace::PS_DENIED )
+        else if( change.checkin.state() != kicad::mdw::PS_DENIED )
             change.checkin.set_reason( written.reason() );
     }
 
@@ -909,9 +906,17 @@ MDW_LIBRARY_CHECKIN_RESULT commitLocked( MDW_LIBRARY_SOURCES& aSources, const st
     MDW_LIBRARY_CHECKIN_RESULT checkIn;
     checkIn.copy = aCopy;
 
-    // A sync since aCopy was read may have rewritten the copy, and its changes would no longer apply
-    std::optional<MDW_LIBRARY_COPY> current = aSources.Copy( markerOf( aCopy ) );
+    MDW_RESULT                      read = MDW_RESULT::Ok();
+    std::optional<MDW_LIBRARY_COPY> current = aSources.Copy( markerOf( aCopy ), &read );
 
+    // The copy read may be another source's while the sources cannot all be read
+    if( !read.IsOk() )
+    {
+        checkIn.result = read;
+        return checkIn;
+    }
+
+    // A sync since aCopy was read may have rewritten the copy, and its changes would no longer apply
     if( !current || current->snapshot.token != aCopy.snapshot.token )
     {
         checkIn.result = MDW_RESULT::Fail( MDW_ERROR_CODE::VERSION_CONFLICT,
@@ -1026,7 +1031,7 @@ MDW_LIBRARY_CHECKIN_RESULT checkInLibraryCopy( MDW_LIBRARY_SOURCES&             
     auto denied = std::find_if( aChanges.begin(), aChanges.end(),
                                 []( const MDW_LOCAL_CHANGE& aChange )
                                 {
-                                    return aChange.checkin.state() == kiapi::workspace::PS_DENIED;
+                                    return aChange.checkin.state() == kicad::mdw::PS_DENIED;
                                 } );
 
     if( denied != aChanges.end() )
@@ -1217,16 +1222,19 @@ bool syncRows( LIBRARY_TABLE& aTable, MDW_LIBRARY_TYPE aType,
 
 /// OpenSession on a thread of its own, since its launch and login cannot see a cancel and a cancel must not wait
 /// them out. An open that outlives the cancel still publishes its session, unless aKey was closed meanwhile
-std::shared_ptr<MDW_SESSION> openSession( const wxString& aKey, const MDW_PROJECT_BINDING& aBinding,
-                                          const wxString& aAccount )
+std::pair<MDW_RESULT, std::shared_ptr<MDW_SESSION>>
+openSession( const wxString& aKey, const MDW_PROJECT_BINDING& aBinding, const wxString& aAccount )
 {
-    auto opened = std::make_shared<std::shared_ptr<MDW_SESSION>>();
+    using OPENED = std::pair<MDW_RESULT, std::shared_ptr<MDW_SESSION>>;
+
+    auto opened = std::make_shared<OPENED>( MDW_RESULT::Fail( MDW_ERROR_CODE::NOT_SUPPORTED ), nullptr );
 
     MDW_RESULT waited = MdwRunUntilStopped(
             [opened, aKey, aBinding, aAccount]()
             {
-                if( MDW_FRAMEWORK_LEASE fw = runningFramework() )
-                    *opened = fw->OpenSession( aKey, aBinding, CONNECT_TIMEOUT_MS, aAccount );
+                if( MDW_FRAMEWORK_LEASE fw = MdwFramework( false ) )
+                    opened->second = fw->OpenSession( aKey, aBinding, MDW_CONNECT_TIMEOUT_MS, aAccount, &opened->first,
+                                                      kicad::mdw::BR_LIBRARY_SOURCE );
 
                 return MDW_RESULT::Ok();
             },
@@ -1237,7 +1245,7 @@ std::shared_ptr<MDW_SESSION> openSession( const wxString& aKey, const MDW_PROJEC
             },
             nullptr );
 
-    return waited.IsOk() ? *opened : nullptr;
+    return waited.IsOk() ? *opened : OPENED( waited, nullptr );
 }
 
 
@@ -1271,45 +1279,27 @@ std::pair<MDW_RESULT, std::shared_ptr<MDW_SOURCE>> librarySource( const MDW_LIBR
         session->SetUsername( aSource.account );
 
         if( fw->HasUnrefusedStoredLogin( *session ) )
-            session->Reconnect( CONNECT_TIMEOUT_MS );
+            session->Reconnect( MDW_CONNECT_TIMEOUT_MS );
 
         if( session->Status().phase == MDW_CONNECTION::SIGN_IN_NEEDED )
             return { session->Status().reason, nullptr };
     }
 
+    MDW_RESULT opened = MDW_RESULT::Ok();
+
     // A dead backend never comes back for a library session, and a rebound one serves another workspace
     if( replace )
-        session = openSession( key, binding, aSource.account );
+        std::tie( opened, session ) = openSession( key, binding, aSource.account );
 
     // The open cannot see a cancel, so one pressed while it ran is told from a failed connection only here
     if( MDW_CANCEL_SCOPE::Requested() )
         return { MDW_RESULT::Fail( MDW_ERROR_CODE::CANCELLED ), nullptr };
 
-    // Opening reaches only the backend, never the location, so a failure is the backend not starting
+    // Opening reaches only the backend, never the location, so its failure is the backend's start or refusal
     if( !session )
-    {
-        const MDW_BACKEND_MANIFEST* manifest = fw->Registry().Find( aSource.backend_id );
-
-        if( !manifest )
-            return { MDW_RESULT::Fail( MDW_ERROR_CODE::NOT_SUPPORTED ), nullptr };
-
-        return { MDW_RESULT::Fail( MDW_ERROR_CODE::NETWORK,
-                                   wxString::Format( _( "%s could not be started." ), manifest->display_name ) ),
-                 nullptr };
-    }
+        return { opened, nullptr };
 
     return { MDW_RESULT::Ok(), std::make_shared<MDW_SOURCE>( session ) };
-}
-
-
-std::optional<std::string> readText( const wxString& aFile )
-{
-    std::ifstream in( ToFsPath( aFile ), std::ios::binary );
-
-    if( !in.is_open() )
-        return std::nullopt;
-
-    return std::string( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
 }
 
 
@@ -1503,6 +1493,27 @@ wxString replaceIfUnchanged( const wxString& aPath, const std::string& aExpected
     return wxString::Format( _( "Could not write '%s': %s" ), aPath, error );
 }
 
+
+MDW_BACKEND_CHOICE backendChoice( const MDW_BACKEND_MANIFEST& aManifest )
+{
+    MDW_BACKEND_CHOICE choice;
+
+    choice.backend_id = aManifest.backend_id;
+    choice.display_name = aManifest.display_name.IsEmpty() ? aManifest.backend_id : aManifest.display_name;
+    choice.binding_fields = aManifest.binding_fields;
+    choice.binding_search = aManifest.binding_search;
+    choice.binds_project_repository = aManifest.binds_project_repository;
+    choice.per_project_login = aManifest.per_project_login;
+
+    // The project's git settings keep only its repository's key
+    choice.asks_key_file =
+            aManifest.binds_project_repository
+            && std::ranges::find( aManifest.auth_fields, MDW_AUTH_FIELD_KIND::KEY_FILE, &MDW_AUTH_FIELD::kind )
+                       != aManifest.auth_fields.end();
+
+    return choice;
+}
+
 } // namespace
 
 
@@ -1517,9 +1528,7 @@ std::vector<MDW_BACKEND_CHOICE> MDW_SETUP::Backends( std::optional<MDW_CAPABILIT
             if( aGroup && !manifest.capability_hints.contains( *aGroup ) )
                 continue;
 
-            choices.push_back( { manifest.backend_id,
-                                 manifest.display_name.IsEmpty() ? manifest.backend_id : manifest.display_name,
-                                 manifest.binding_fields, manifest.binding_source, manifest.binding_search } );
+            choices.push_back( backendChoice( manifest ) );
         }
     }
 
@@ -1527,12 +1536,47 @@ std::vector<MDW_BACKEND_CHOICE> MDW_SETUP::Backends( std::optional<MDW_CAPABILIT
 }
 
 
-wxString MDW_SETUP::Realm( const wxString& aProjectPath, const wxString& aLocator )
+std::optional<MDW_BACKEND_CHOICE> MDW_SETUP::Backend( const wxString& aBackendId )
+{
+    MDW_FRAMEWORK_LEASE         fw = framework();
+    const MDW_BACKEND_MANIFEST* manifest = fw ? fw->Registry().Find( aBackendId ) : nullptr;
+
+    if( !manifest )
+        return std::nullopt;
+
+    return backendChoice( *manifest );
+}
+
+
+wxString MDW_SETUP::ProjectAccount( const PROJECT& aProject, const wxString& aBackendId )
+{
+    const std::optional<MDW_BACKEND_CHOICE> backend = Backend( aBackendId );
+
+    if( !backend || !backend->per_project_login )
+        return wxString();
+
+    const PROJECT_LOCAL_SETTINGS& local = aProject.GetLocalSettings();
+
+    if( backend->binds_project_repository )
+        return local.m_GitRepoUsername;
+
+    auto it = local.m_WorkspaceAccounts.find( aBackendId );
+    return it == local.m_WorkspaceAccounts.end() ? wxString() : it->second;
+}
+
+
+wxString MDW_SETUP::Realm( const wxString& aProjectPath, const wxString& aBackendId, const wxString& aLocator )
 {
     MDW_FRAMEWORK_LEASE          fw = framework();
     std::shared_ptr<MDW_SESSION> session = fw && aLocator.IsEmpty() ? fw->Session( aProjectPath ) : nullptr;
 
-    return session ? session->Status().realm : MDW_CREDENTIALS::Realm( aLocator );
+    // A project moving to another backend still has the old one's session open
+    if( session && session->Binding().backend_id == aBackendId )
+        return session->Status().realm;
+
+    const MDW_BACKEND_MANIFEST* manifest = fw ? fw->Registry().Find( aBackendId ) : nullptr;
+
+    return MDW_CREDENTIALS::Realm( aLocator, manifest ? manifest->server_scheme : wxString() );
 }
 
 
@@ -1540,7 +1584,7 @@ bool MDW_SETUP::HasCredential( const wxString& aRealm, const wxString& aUsername
 {
     MDW_FRAMEWORK_LEASE fw = framework();
 
-    return fw && fw->Credentials().Find( aRealm, aUsername ).has_value();
+    return fw && fw->Credentials().Find( aRealm, aUsername, MDW_CREDENTIALS::PasswordForm() ).has_value();
 }
 
 
@@ -1557,7 +1601,7 @@ std::pair<MDW_RESULT, MDW_SOURCE_INFO>
 MDW_SETUP::TestConnection( const wxString& aBackendId, const wxString& aWorkspaceId, const wxString& aLocator,
                            const wxString& aProjectPath, const MDW_TYPED_CREDENTIALS& aTyped,
                            const std::optional<MDW_HOST_KEY>& aTrust, std::shared_ptr<MDW_SESSION>* aKeep,
-                           const wxString& aKeyFile )
+                           const wxString& aKeyFile, const wxString& aLoginEndpoint )
 {
     MDW_FRAMEWORK_LEASE         fw = framework();
     const MDW_BACKEND_MANIFEST* manifest = fw ? fw->Registry().Find( aBackendId ) : nullptr;
@@ -1569,17 +1613,18 @@ MDW_SETUP::TestConnection( const wxString& aBackendId, const wxString& aWorkspac
     context.projectPath = aProjectPath;
     context.workspaceId = aWorkspaceId;
     context.locator = aLocator;
+    context.role = aProjectPath.IsEmpty() ? kicad::mdw::BR_CONNECTION_TEST : kicad::mdw::BR_PROJECT;
+    context.loginEndpoint = aLoginEndpoint;
 
-    auto supervisor = std::make_unique<MDW_BACKEND_SUPERVISOR>( *manifest, context );
+    auto       supervisor = std::make_unique<MDW_BACKEND_SUPERVISOR>( *manifest, context );
+    MDW_RESULT launched = supervisor->Launch( MDW_CONNECT_TIMEOUT_MS );
 
-    if( !supervisor->Launch( CONNECT_TIMEOUT_MS ) )
+    if( !launched.IsOk() )
     {
         if( MDW_CANCEL_SCOPE::Requested() )
             return { MDW_RESULT::Fail( MDW_ERROR_CODE::CANCELLED ), MDW_SOURCE_INFO() };
 
-        return { MDW_RESULT::Fail( MDW_ERROR_CODE::NETWORK,
-                                   wxString::Format( _( "%s could not be started." ), manifest->display_name ) ),
-                 MDW_SOURCE_INFO() };
+        return { launched, MDW_SOURCE_INFO() };
     }
 
     MDW_PROJECT_BINDING binding{ aBackendId, aWorkspaceId, aLocator };
@@ -1594,8 +1639,7 @@ MDW_SETUP::TestConnection( const wxString& aBackendId, const wxString& aWorkspac
     session->SetCredentialSource(
             [held = session.get()]()
             {
-                PGM_BASE*           pgm = PgmOrNull();
-                MDW_FRAMEWORK_LEASE lease = pgm ? pgm->LeaseMdwFramework( false ) : MDW_FRAMEWORK_LEASE();
+                MDW_FRAMEWORK_LEASE lease = MdwFramework( false );
 
                 return lease ? lease->StoredCredentials( *held ) : MDW_TYPED_CREDENTIALS();
             } );
@@ -1613,8 +1657,8 @@ MDW_SETUP::TestConnection( const wxString& aBackendId, const wxString& aWorkspac
     {
         auto connect = [&]()
         {
-            return typed ? session->Authenticate( aTyped, CONNECT_TIMEOUT_MS )
-                         : session->Reconnect( CONNECT_TIMEOUT_MS );
+            return typed ? session->Authenticate( aTyped, MDW_CONNECT_TIMEOUT_MS )
+                         : session->Reconnect( MDW_CONNECT_TIMEOUT_MS );
         };
 
         MDW_RESULT tested = connect();
@@ -1622,12 +1666,12 @@ MDW_SETUP::TestConnection( const wxString& aBackendId, const wxString& aWorkspac
         // A fresh backend can only trust the key this connection met, so it must still be the one the user saw
         if( aTrust && tested.error == MDW_ERROR_CODE::UNTRUSTED_HOST && tested.host_key == aTrust )
         {
-            kiapi::mdw::TrustHostKeyRequest request;
-            kiapi::mdw::TrustHostKeyReply   reply;
+            kicad::mdw::TrustHostKeyRequest request;
+            kicad::mdw::TrustHostKeyReply   reply;
             MdwToProto( request.mutable_host_key(), *aTrust );
 
             std::shared_ptr<MDW_BACKEND> backend = session->Backend();
-            tested = backend ? backend->CallSync( request, reply, CONNECT_TIMEOUT_MS )
+            tested = backend ? backend->CallSync( request, reply, MDW_CONNECT_TIMEOUT_MS )
                              : MDW_RESULT::Fail( MDW_ERROR_CODE::BACKEND_LOST );
 
             if( tested.IsOk() )
@@ -1652,7 +1696,7 @@ MDW_SETUP::TestConnection( const wxString& aBackendId, const wxString& aWorkspac
     // Only an answer the wait saw is kept, never one that came after it gave up
     if( typed && tested.IsOk() )
     {
-        fw->Credentials().Save( session->Status().realm, aTyped );
+        fw->Credentials().Save( session->Status().realm, aTyped, session->SignInForm() );
 
         if( fw->Credentials().Refused( session->Status().realm, aTyped ) )
             fw->Credentials().JudgeStored( session->Status().realm, aTyped, false );
@@ -1677,15 +1721,15 @@ MDW_SETUP::FindBindingTargets( const std::shared_ptr<MDW_SESSION>& aSession, con
     if( !backend )
         return { MDW_RESULT::Fail( MDW_ERROR_CODE::BACKEND_LOST ), {} };
 
-    kiapi::mdw::FindBindingTargetsRequest request;
-    kiapi::mdw::FindBindingTargetsReply   reply;
+    kicad::mdw::FindBindingTargetsRequest request;
+    kicad::mdw::FindBindingTargetsReply   reply;
     request.set_text( MdwToUtf8( aText ) );
 
-    MDW_RESULT result = backend->CallSync( request, reply, CONNECT_TIMEOUT_MS );
+    MDW_RESULT result = backend->CallSync( request, reply, MDW_CONNECT_TIMEOUT_MS );
 
     std::vector<MDW_BINDING_TARGET> targets;
 
-    for( const kiapi::mdw::BindingTarget& target : reply.targets() )
+    for( const kicad::mdw::BindingTarget& target : reply.targets() )
     {
         targets.push_back( { MdwFromUtf8( target.display_name() ), MdwFromUtf8( target.code() ),
                              MdwFromUtf8( target.locator() ) } );
@@ -1755,20 +1799,18 @@ wxString MDW_SETUP::LocatorWithoutItem( const wxString& aLocator, const wxString
 MDW_RESULT MDW_SETUP::ReconnectLibrarySource( const MDW_LIBRARY_SOURCE_CONFIG& aSource,
                                               const MDW_CONNECTION_ANSWER&     aAnswer )
 {
-    MDW_FRAMEWORK_LEASE fw = runningFramework();
+    MDW_FRAMEWORK_LEASE fw = MdwFramework( false );
 
     if( !fw )
         return MDW_RESULT::Fail( MDW_ERROR_CODE::NOT_SUPPORTED );
 
-    // Keyed as librarySource() keys the session
-    return fw->Reconnect( MDW_LIBRARY_SOURCES::Get().LocalRoot( aSource ) + wxFILE_SEP_PATH, aAnswer,
-                          CONNECT_TIMEOUT_MS );
+    return fw->Reconnect( MDW_LIBRARY_SOURCES::Get().SessionKey( aSource ), aAnswer, MDW_CONNECT_TIMEOUT_MS );
 }
 
 
 void MDW_SETUP::CloseProjectSession( const wxString& aProjectPath, bool aWaitForExit )
 {
-    if( MDW_FRAMEWORK_LEASE fw = runningFramework() )
+    if( MDW_FRAMEWORK_LEASE fw = MdwFramework( false ) )
         fw->CloseSession( aProjectPath, aWaitForExit );
 }
 
@@ -1779,13 +1821,21 @@ void MDW_SETUP::RememberProjectAccount( PROJECT& aProject, const MDW_PROJECT_BIN
     if( aUsername.IsEmpty() )
         return;
 
-    if( MDW_CLIENT::BindsGitRemote( aBinding ) )
+    const std::optional<MDW_BACKEND_CHOICE> backend = Backend( aBinding.backend_id );
+
+    if( backend && backend->per_project_login )
     {
-        aProject.GetLocalSettings().m_GitRepoUsername = aUsername;
+        if( backend->binds_project_repository )
+            aProject.GetLocalSettings().m_GitRepoUsername = aUsername;
+        else
+            aProject.GetLocalSettings().m_WorkspaceAccounts[aBinding.backend_id] = aUsername;
+
         return;
     }
 
-    if( const wxString realm = Realm( aProject.GetProjectFullName(), aBinding.binding ); !realm.IsEmpty() )
+    const wxString realm = Realm( aProject.GetProjectFullName(), aBinding.backend_id, aBinding.binding );
+
+    if( !realm.IsEmpty() )
         KIGIT::PlatformServices().setAccount( realm, aUsername );
 }
 
@@ -1796,7 +1846,7 @@ MDW_RESULT MDW_SETUP::RememberSourceAccount( MDW_LIBRARY_SOURCE_CONFIG& aSource,
 
     if( aSource.site )
     {
-        if( const wxString realm = Realm( wxEmptyString, aSource.locator ); !realm.IsEmpty() )
+        if( const wxString realm = Realm( wxEmptyString, aSource.backend_id, aSource.locator ); !realm.IsEmpty() )
             KIGIT::PlatformServices().setAccount( realm, aUsername );
     }
     else if( MDW_RESULT recorded = sources.SetAccount( aSource.id, aUsername ); recorded.IsOk() )
@@ -1895,12 +1945,16 @@ MDW_RESULT MDW_SETUP::DiscardLibrarySource( const MDW_LIBRARY_SOURCE_CONFIG&    
                                      wxString::Format( _( "Could not lock '%s'." ), lockPath ) );
         }
 
+        MDW_RESULT                      read = MDW_RESULT::Ok();
+        std::optional<MDW_LIBRARY_COPY> current = sources.Copy( marker, &read );
+
+        // A copy whose index cannot be read may be another process's, so nothing is removed
+        if( !read.IsOk() )
+            return read;
+
         // Another process may have taken the copy up between the set-up's sync and now, even at the same snapshot
-        if( std::optional<MDW_LIBRARY_COPY> current = sources.Copy( marker );
-            current && current->generation != created.indexed )
-        {
+        if( current && current->generation != created.indexed )
             continue;
-        }
 
         drop.push_back( ii );
     }
@@ -1936,9 +1990,14 @@ MDW_RESULT MDW_SETUP::DiscardLibrarySource( const MDW_LIBRARY_SOURCE_CONFIG&    
             return MDW_RESULT::Fail( MDW_ERROR_CODE::INTERNAL, why );
     }
 
+    MDW_RESULT read = MDW_RESULT::Ok();
+
     // A copy left in place still needs its source
-    if( taken || sources.HasCopy( aSource ) )
+    if( taken || sources.HasCopy( aSource, &read ) )
         return MDW_RESULT::Ok();
+
+    if( !read.IsOk() )
+        return read;
 
     return sources.Remove( aSource.id );
 }
@@ -1987,8 +2046,17 @@ MDW_CONFLICT_SIDES_RESULT MDW_SETUP::ConflictSides( const MDW_LIBRARY_SOURCE_CON
 
     std::tie( sides.result, source ) = librarySource( aSource );
 
-    if( !source )
-        return sides;
+    return source ? ConflictSides( source, aLocalRoot, aConflicts, aFolder ) : sides;
+}
+
+
+MDW_CONFLICT_SIDES_RESULT MDW_SETUP::ConflictSides( const std::shared_ptr<MDW_SOURCE>&      aSource,
+                                                    const wxString&                         aLocalRoot,
+                                                    const std::vector<MDW_UPDATE_CONFLICT>& aConflicts,
+                                                    const wxString&                         aFolder )
+{
+    MDW_CONFLICT_SIDES_RESULT sides;
+    sides.result = MDW_RESULT::Ok();
 
     for( size_t ii = 0; ii < aConflicts.size(); ++ii )
     {
@@ -2009,7 +2077,7 @@ MDW_CONFLICT_SIDES_RESULT MDW_SETUP::ConflictSides( const MDW_LIBRARY_SOURCE_CON
             auto [downloaded, revision] = MdwSync<MDW_REVISION>(
                     [&]( MDW_DONE<MDW_REVISION> aDone )
                     {
-                        return source->Download( conflict.item, aRevision, file, std::move( aDone ) );
+                        return aSource->Download( conflict.item, aRevision, file, std::move( aDone ) );
                     } );
 
             // A side the backend cannot write, such as a derived symbol, is only left out of the merge
@@ -2035,19 +2103,24 @@ MDW_CONFLICT_SIDES_RESULT MDW_SETUP::ConflictSides( const MDW_LIBRARY_SOURCE_CON
             return sides;
         }
 
-        if( !wxFileExists( local ) )
+        // wxFileExists says no when the folder cannot be searched, so only a missing entry is a deletion
+        if( MDW_FileHolds( ToFsPath( local ), std::nullopt ) )
             continue;
 
-        std::ifstream in( ToFsPath( local ), std::ios::binary );
+        std::error_code ec;
+
+        // Only a regular file is opened, since opening a FIFO would wait for a writer
+        std::optional<std::string> ours =
+                std::filesystem::is_regular_file( ToFsPath( local ), ec ) ? readText( local ) : std::nullopt;
 
         // Reporting an unreadable local copy as deleted would let the update overwrite it unsaved
-        if( !in.is_open() )
+        if( !ours )
         {
             sides.result = MDW_RESULT::Fail( MDW_ERROR_CODE::PERMISSION_DENIED, local );
             return sides;
         }
 
-        std::string text( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+        std::string text = std::move( *ours );
 
         if( ext == wxS( "." ) + wxString( FILEEXT::KiCadSymbolLibFileExtension ) )
         {
@@ -2206,8 +2279,13 @@ MDW_SETUP::PlacedAnswers( const wxString& aLocalRoot, const std::vector<MDW_UPDA
 
         const wxString             local = libraryPath( aLocalRoot, conflict->relative_path );
         std::optional<std::string> text = local.IsEmpty() ? std::nullopt : readText( local );
-        const KIGIT::SYMBOL_FILE   answer = KIGIT::SplitSymbols( *resolution.merged );
-        auto                       span = answer.spans.find( conflict->name.utf8_string() );
+
+        // A file here that cannot be read must not pass for one not written yet
+        if( !text && !local.IsEmpty() && !MDW_FileHolds( ToFsPath( local ), std::nullopt ) )
+            return std::nullopt;
+
+        const KIGIT::SYMBOL_FILE answer = KIGIT::SplitSymbols( *resolution.merged );
+        auto                     span = answer.spans.find( conflict->name.utf8_string() );
 
         // A derived symbol does not read without its parent, so the backend takes it only inside its whole file
         const bool derived = span != answer.spans.end() && span->second.derived;
@@ -2221,7 +2299,7 @@ MDW_SETUP::PlacedAnswers( const wxString& aLocalRoot, const std::vector<MDW_UPDA
                 return std::nullopt;
 
             whole[conflict->relative_path] = { *text, KIGIT::FormatVersion( *text ),
-                                               wxString::FromUTF8( KIGIT::BlobDigest( *text ) ), *folder };
+                                               wxString::FromUTF8( MdwFileDigest( *text ) ), *folder };
         }
     }
 
@@ -2326,7 +2404,7 @@ bool MDW_SETUP::CheckInKnownDenied( const wxString& aLocator )
     std::lock_guard<std::mutex> lock( knownCheckIn().mutex );
     auto                        known = knownCheckIn().permissions.find( aLocator );
 
-    return known != knownCheckIn().permissions.end() && known->second.state() == kiapi::workspace::PS_DENIED;
+    return known != knownCheckIn().permissions.end() && known->second.state() == kicad::mdw::PS_DENIED;
 }
 
 
@@ -2504,8 +2582,8 @@ MDW_LIBRARY_CHECKIN_RESULT MDW_SETUP::CheckInFormatUpgrade( MDW_LIBRARY_SOURCES&
     }
 
     // Refused up front, or the upgraded files would stay behind as an edit no one can check in
-    if( kiapi::workspace::Permission written = checkInPermission( *aSource );
-        written.state() == kiapi::workspace::PS_DENIED )
+    if( kicad::mdw::Permission written = checkInPermission( *aSource );
+        written.state() == kicad::mdw::PS_DENIED )
     {
         return fail( MDW_ERROR_CODE::PERMISSION_DENIED, wxString::FromUTF8( written.reason() ) );
     }
@@ -2594,7 +2672,7 @@ MDW_LIBRARY_CHECKIN_RESULT MDW_SETUP::CheckInFormatUpgrade( MDW_LIBRARY_SOURCES&
         row.relative_path = relativePath( aCopy.local_root, file );
         row.name = row.relative_path;
         row.change = MDW_CHANGE_TYPE::MODIFIED;
-        row.format_digest = wxString::FromUTF8( KIGIT::BlobDigest( text ) );
+        row.format_digest = wxString::FromUTF8( MdwFileDigest( text ) );
         installed[row.relative_path] = file;
     }
 
@@ -2660,9 +2738,10 @@ void MDW_SETUP::AdvanceLibraryCopy( const wxString& aMarker, const wxString& aBa
     if( !lockCopy( indexed->local_root, guard ) )
         return;
 
-    std::optional<MDW_LIBRARY_COPY> copy = sources.Copy( aMarker );
+    MDW_RESULT                      read = MDW_RESULT::Ok();
+    std::optional<MDW_LIBRARY_COPY> copy = sources.Copy( aMarker, &read );
 
-    if( !copy )
+    if( !copy || !read.IsOk() )
         return;
 
     const wxString& at = copy->snapshot.token;
@@ -2721,21 +2800,41 @@ MDW_LIBRARY_CHANGES_RESULT MDW_SETUP::LibraryChangesFor( const std::shared_ptr<M
 bool MDW_SETUP::SyncLibraryRows( LIBRARY_TABLE& aTable, MDW_LIBRARY_TYPE aType,
                                  const std::vector<MDW_LIBRARY_SOURCE_CONFIG>& aSources,
                                  std::vector<wxString>& aConflicts, const std::set<wxString>& aTaken,
-                                 const MDW_LIBRARY_SOURCES& aStore )
+                                 const MDW_LIBRARY_SOURCES& aStore, MDW_RESULT* aRead )
 {
     const MDW_LIBRARY_SOURCES&                           sources = aStore;
     std::vector<std::shared_ptr<const MDW_LIBRARY_COPY>> copies;
     std::set<wxString>                                   markers;
     std::set<wxString>                                   ids;
+    std::set<wxString>                                   configured;
+    MDW_RESULT                                           sourcesRead = MDW_RESULT::Ok();
+
+    for( const MDW_LIBRARY_SOURCE_CONFIG& source : sources.Sources( &sourcesRead ) )
+        configured.insert( source.id );
+
+    if( aRead )
+        *aRead = sourcesRead;
 
     for( const MDW_LIBRARY_SOURCE_CONFIG& source : aSources )
     {
-        const wxString marker = MDW_LIBRARY_SOURCES::Marker( source );
+        const wxString                          marker = MDW_LIBRARY_SOURCES::Marker( source );
+        MDW_RESULT                              read = MDW_RESULT::Ok();
+        std::shared_ptr<const MDW_LIBRARY_COPY> copy = sources.SharedCopy( marker, &read );
 
-        markers.insert( marker );
         ids.insert( source.id );
 
-        if( std::shared_ptr<const MDW_LIBRARY_COPY> copy = sources.SharedCopy( marker ) )
+        // A copy whose index cannot be read keeps the rows it has
+        if( !read.IsOk() )
+        {
+            if( aRead )
+                *aRead = read;
+
+            continue;
+        }
+
+        markers.insert( marker );
+
+        if( copy )
             copies.push_back( std::move( copy ) );
     }
 
@@ -2744,8 +2843,10 @@ bool MDW_SETUP::SyncLibraryRows( LIBRARY_TABLE& aTable, MDW_LIBRARY_TYPE aType,
             aTable, aType, copies, aConflicts, aTaken,
             [&]( const wxString& aMarker )
             {
+                // A source missing only because its file cannot be read is still set up, and so is one asked for
                 return markers.contains( aMarker )
-                       || ( !MDW_LIBRARY_SOURCES::IsPinned( aMarker ) && !sources.Find( aMarker ) );
+                       || ( sourcesRead.IsOk() && !MDW_LIBRARY_SOURCES::IsPinned( aMarker )
+                            && !configured.contains( aMarker ) && !ids.contains( aMarker ) );
             },
             ids, sources );
 }
@@ -2754,25 +2855,37 @@ bool MDW_SETUP::SyncLibraryRows( LIBRARY_TABLE& aTable, MDW_LIBRARY_TYPE aType,
 bool MDW_SETUP::SyncPinnedRows( LIBRARY_TABLE& aTable, MDW_LIBRARY_TYPE aType,
                                 const std::vector<MDW_LIBRARY_REQUIREMENT>& aNeeds,
                                 const std::set<wxString>& aReportSources, std::vector<wxString>& aConflicts,
-                                const std::set<wxString>& aTaken, const MDW_LIBRARY_SOURCES& aStore )
+                                const std::set<wxString>& aTaken, const MDW_LIBRARY_SOURCES& aStore, MDW_RESULT* aRead )
 {
     const MDW_LIBRARY_SOURCES&                           sources = aStore;
     std::vector<std::shared_ptr<const MDW_LIBRARY_COPY>> copies;
+    MDW_RESULT                                           read = MDW_RESULT::Ok();
+    std::vector<MDW_REQUIREMENT_STATE>                   states = sources.Match( aNeeds, &read );
 
-    for( const MDW_REQUIREMENT_STATE& state : sources.Match( aNeeds ) )
+    for( const MDW_REQUIREMENT_STATE& state : states )
     {
+        if( !read.IsOk() )
+            break;
+
         if( state.status != MDW_REQUIREMENT_STATUS::SATISFIED || state.requirement.pin.token.IsEmpty() )
             continue;
 
-        std::optional<MDW_LIBRARY_SOURCE_CONFIG> source = sources.Find( state.source_id );
+        std::optional<MDW_LIBRARY_SOURCE_CONFIG> source = sources.Find( state.source_id, &read );
         std::shared_ptr<const MDW_LIBRARY_COPY>  copy;
 
-        if( source )
-            copy = sources.SharedCopy( MDW_LIBRARY_SOURCES::Marker( *source, state.requirement.pin ) );
+        if( source && read.IsOk() )
+            copy = sources.SharedCopy( MDW_LIBRARY_SOURCES::Marker( *source, state.requirement.pin ), &read );
 
         if( copy )
             copies.push_back( std::move( copy ) );
     }
+
+    if( aRead )
+        *aRead = read;
+
+    // Every pinned row is this sync's, and which pins an unread file's sources satisfy is unknown
+    if( !read.IsOk() )
+        return false;
 
     // Only pinned copies register project rows, so no other marked row is this sync's to remove
     return syncRows( aTable, aType, copies, aConflicts, aTaken, &MDW_LIBRARY_SOURCES::IsPinned, aReportSources,

@@ -21,14 +21,13 @@
 
 #include <wx/bmpbuttn.h>
 #include <wx/clntdata.h>
-#include <wx/dirdlg.h>
-#include <wx/msgdlg.h>
 #include <wx/rearrangectrl.h>
 
 #include <plotters/plotter.h>
 #include <confirm.h>
 #include <pcb_edit_frame.h>
 #include <project/project_file.h>
+#include <kiplatform/environment.h>
 #include <pcbplot.h>
 #include <pgm_base.h>
 #include <gerber_jobfile_writer.h>
@@ -40,6 +39,7 @@
 #include <string_utils.h>
 #include <widgets/wx_html_report_panel.h>
 #include <widgets/std_bitmap_button.h>
+#include <widgets/wx_dirpickerctrl.h>
 #include <widgets/color_swatch.h>
 #include <tool/tool_manager.h>
 #include <tools/zone_filler_tool.h>
@@ -124,12 +124,13 @@ DIALOG_PLOT::DIALOG_PLOT( PCB_EDIT_FRAME* aEditFrame, wxWindow* aParent, JOB_EXP
 
     if( m_job )
     {
+        OptOut( this );
         SetTitle( aJob->GetSettingsDialogTitle() );
 
         PCB_PLOTTER::PlotJobToPlotOpts( m_plotOpts, m_job, m_messagesPanel->Reporter() );
         m_messagesPanel->Hide();
 
-        m_browseButton->Hide();
+        m_outputPath->HideBrowseButton();
         m_openDirButton->Hide();
         m_staticTextPlotFmt->Hide();
         m_plotFormatOpt->Hide();
@@ -148,6 +149,20 @@ DIALOG_PLOT::DIALOG_PLOT( PCB_EDIT_FRAME* aEditFrame, wxWindow* aParent, JOB_EXP
     }
     else
     {
+        m_outputPath->SetupPathHandlers(
+                [this]( const wxString& aRawPath )
+                {
+                    std::function<bool( wxString* )> textResolver =
+                            [&]( wxString* token ) -> bool
+                            {
+                                return resolveTextVar( token );
+                            };
+
+                    return ExpandPathVariables( aRawPath, &Prj(), &textResolver );
+                },
+                // Plotting is done relative to board path, not project path
+                wxFileName( m_editFrame->GetBoard()->GetFileName() ).GetPathWithSep() );
+
         m_plotOpts = m_editFrame->GetPlotSettings();
         m_messagesPanel->SetFileName( Prj().GetProjectPath() + wxT( "report.txt" ) );
         m_allCopperLayers->Hide();
@@ -248,7 +263,6 @@ DIALOG_PLOT::DIALOG_PLOT( PCB_EDIT_FRAME* aEditFrame, wxWindow* aParent, JOB_EXP
 
     bmiddleSizer->Insert( 1, sbSizer, 1, wxALL | wxEXPAND, 5 );
 
-    m_browseButton->SetBitmap( KiBitmapBundle( BITMAPS::small_folder ) );
     m_openDirButton->SetBitmap( KiBitmapBundle( BITMAPS::small_new_window ) );
 
     if( m_job )
@@ -337,9 +351,7 @@ COLOR_SETTINGS* DIALOG_PLOT::getColorSettings() const
     if( selection >= 0 && selection < (int) m_colorTheme->GetCount() )
     {
         if( COLOR_SETTINGS* settings = static_cast<COLOR_SETTINGS*>( m_colorTheme->GetClientData( selection ) ) )
-        {
             return settings;
-        }
     }
 
     return getEditorColorSettings();
@@ -352,9 +364,11 @@ bool DIALOG_PLOT::formatUsesColorTheme()
     {
     case PLOT_FORMAT::SVG:
     case PLOT_FORMAT::PDF:
-    case PLOT_FORMAT::PNG: return true;
+    case PLOT_FORMAT::PNG:
+        return true;
 
-    default: return false;
+    default:
+        return false;
     }
 }
 
@@ -399,6 +413,13 @@ bool DIALOG_PLOT::TransferDataToWindow()
     }
     else
     {
+        // When editing a schematic that is not part of a project in the stand alone mode, the
+        // project path is not defined so point to the users document path to save the plot files.
+        if( m_outputPath->GetPath().IsEmpty() && Prj().IsNullProject() )
+        {
+            m_outputPath->SetPath( KIPLATFORM::ENV::GetDocumentsPath() );
+        }
+
         wxString currentVariant = board->GetCurrentVariant();
 
         if( !currentVariant.IsEmpty() )
@@ -578,26 +599,27 @@ void DIALOG_PLOT::updateJobOutputLabel()
     PLOT_FORMAT fmt = getPlotFormat();
     bool        singleFile = ( fmt == PLOT_FORMAT::PDF && m_pdfSingle->GetValue() )
                              || ( fmt == PLOT_FORMAT::DXF && m_DXF_exportAsMultiLayeredFile->GetValue() );
-
-    wxString label = singleFile ? _( "Output file:" ) : _( "Output directory:" );
-
-    if( m_staticTextDir->GetLabel() == label )
-        return;
-
-    m_staticTextDir->SetLabel( label );
+    wxString    label;
+    wxString    tooltip;
 
     if( singleFile )
     {
-        m_outputDirectoryName->SetToolTip( _( "Target file for the plot. Can be absolute or relative to the board "
-                                              "file location." ) );
+        label = _( "Output file:" );
+        tooltip = _( "Target file for the plot. Can be absolute or relative to the board file location." );
     }
     else
     {
-        m_outputDirectoryName->SetToolTip( _( "Target directory for plot files. Can be absolute or relative to "
-                                              "the board file location." ) );
+        label = _( "Output directory:" );
+        tooltip = _( "Target directory for plot files. Can be absolute or relative to the board file location." );
     }
 
-    Layout();
+    m_outputPath->SetToolTip( tooltip );
+
+    if( m_staticTextDir->GetLabel() != label )
+    {
+        m_staticTextDir->SetLabel( label );
+        Layout();
+    }
 }
 
 
@@ -730,7 +752,7 @@ void DIALOG_PLOT::reInitDialog()
     // after calling the Drill or DRC dialogs some parameters can be modified....
 
     // Output directory
-    m_outputDirectoryName->SetValue( m_plotOpts.GetOutputDirectory() );
+    m_outputPath->SetPath( m_plotOpts.GetOutputDirectory() );
 
     // Origin of coordinates:
     m_useAuxOriginCheckBox->SetValue( m_plotOpts.GetUseAuxOrigin() );
@@ -769,6 +791,13 @@ void DIALOG_PLOT::reInitDialog()
     {
         m_PlotOptionsSizer->Hide( m_SizerSolderMaskAlert );
     }
+}
+
+
+bool DIALOG_PLOT::resolveTextVar( wxString* aToken ) const
+{
+    // The output path must follow the variant chosen here, not the one active in the editor
+    return m_editFrame->GetBoard()->ResolveTextVar( aToken, getSelectedVariant(), 0 );
 }
 
 
@@ -1002,8 +1031,13 @@ void DIALOG_PLOT::CreateDrillFile( wxCommandEvent& event )
     // Be sure drill file use the same settings (axis option, plot directory) as plot files:
     applyPlotSettings();
 
-    DIALOG_GENDRILL dlg( m_editFrame, this );
-    dlg.ShowModal();
+    // The drill dialog resolves its output path from the board, so it must see the variant chosen here
+    {
+        SCOPED_BOARD_VARIANT variantScope( *m_editFrame->GetBoard(), getSelectedVariant() );
+
+        DIALOG_GENDRILL dlg( m_editFrame, this );
+        dlg.ShowModal();
+    }
 
     // a few plot settings can be modified: take them in account
     m_plotOpts = m_editFrame->GetPlotSettings();
@@ -1021,45 +1055,6 @@ void DIALOG_PLOT::OnChangeDXFPlotMode( wxCommandEvent& event )
     // m_DXF_plotTextStrokeFontOpt to true to use Pcbnew stroke font
     if( !m_DXF_plotTextStrokeFontOpt->IsEnabled() )
         m_DXF_plotTextStrokeFontOpt->SetValue( true );
-}
-
-
-void DIALOG_PLOT::onOutputDirectoryBrowseClicked( wxCommandEvent& event )
-{
-    // Build the absolute path of current output directory to preselect it in the file browser.
-    std::function<bool( wxString* )> textResolver =
-            [&]( wxString* token ) -> bool
-            {
-                return m_editFrame->GetBoard()->ResolveTextVar( token, 0 );
-            };
-
-    wxString path = ResolveProjectPath( m_outputDirectoryName->GetValue(), &Prj(), &textResolver );
-
-#ifdef __WXMAC__
-    wxDirDialog dirDialog( this, _( "Select Output Folder" ), path );
-#else
-    wxDirDialog dirDialog( this, _( "Select Output Directory" ), path );
-#endif
-
-    if( dirDialog.ShowModal() == wxID_CANCEL )
-        return;
-
-    wxFileName dirName = wxFileName::DirName( dirDialog.GetPath() );
-
-    wxFileName fn( Prj().AbsolutePath( m_editFrame->GetBoard()->GetFileName() ) );
-    wxString   defaultPath = fn.GetPathWithSep();
-    wxFileName relPathTest; // Used to test if we can make the path relative
-
-    relPathTest.Assign( dirDialog.GetPath() );
-
-    // Test if making the path relative is possible before asking the user if they want to do it
-    if( relPathTest.MakeRelativeTo( defaultPath ) )
-    {
-        if( IsOK( this, wxString::Format( _( "Do you want to use a path relative to\n'%s'?" ), defaultPath ) ) )
-            dirName.MakeRelativeTo( defaultPath );
-    }
-
-    m_outputDirectoryName->SetValue( dirName.GetFullPath() );
 }
 
 
@@ -1415,7 +1410,7 @@ void DIALOG_PLOT::applyPlotSettings()
 
     // Set output directory and replace backslashes with forward ones
     wxString dirStr;
-    dirStr = m_outputDirectoryName->GetValue();
+    dirStr = m_outputPath->GetPath();
     dirStr.Replace( wxT( "\\" ), wxT( "/" ) );
     tempOptions.SetOutputDirectory( dirStr );
     m_editFrame->Prj().GetProjectFile().m_PcbLastPath[ LAST_PATH_PLOT ] = dirStr;
@@ -1473,7 +1468,7 @@ void DIALOG_PLOT::Plot( wxCommandEvent& event )
                 [&]( wxString* token ) -> bool
                 {
                     // Handles board->GetTitleBlock() *and* board->GetProject()
-                    return m_editFrame->GetBoard()->ResolveTextVar( token, 0 );
+                    return resolveTextVar( token );
                 };
 
         wxString path = ExpandPathVariables( m_plotOpts.GetOutputDirectory(), board->GetProject(), &textResolver );
@@ -1532,8 +1527,7 @@ void DIALOG_PLOT::Plot( wxCommandEvent& event )
         // Save the current plot options in the board
         m_editFrame->SetPlotSettings( m_plotOpts );
 
-        wxString oldVariant = board->GetCurrentVariant();
-        board->SetCurrentVariant( getSelectedVariant() );
+        SCOPED_BOARD_VARIANT variantScope( *board, getSelectedVariant() );
 
         PCB_PLOTTER pcbPlotter( m_editFrame->GetBoard(), &reporter, m_plotOpts );
 
@@ -1558,10 +1552,15 @@ void DIALOG_PLOT::Plot( wxCommandEvent& event )
         bool plotAllLayersToOneFile = m_plotOpts.m_PDFSingle || m_plotOpts.GetDXFMultiLayeredExportOption();
         bool forceAllLayersToOnePage = false;
 
-        pcbPlotter.Plot( outputDir.GetPath(), layersToPlot, commonLayers, m_plotOpts.GetUseGerberProtelExtensions(),
-                         plotAllLayersToOneFile, forceAllLayersToOnePage );
+        if( plotAllLayersToOneFile )
+        {
+            wxFileName boardFn( boardFilename );
+            wxFileName outputFn( path, boardFn.GetName(), GetDefaultPlotExtension( m_plotOpts.GetFormat() ) );
+            path = outputFn.GetFullPath();
+        }
 
-        board->SetCurrentVariant( oldVariant );
+        pcbPlotter.Plot( path, layersToPlot, commonLayers, m_plotOpts.GetUseGerberProtelExtensions(),
+                         plotAllLayersToOneFile, forceAllLayersToOnePage );
     }
 }
 
@@ -1590,13 +1589,7 @@ void DIALOG_PLOT::onRunDRC( wxCommandEvent& event )
 
 void DIALOG_PLOT::onOpenOutputDirectory( wxCommandEvent& event )
 {
-    std::function<bool( wxString* )> textResolver =
-            [&]( wxString* token ) -> bool
-            {
-                return m_editFrame->GetBoard()->ResolveTextVar( token, 0 );
-            };
-
-    wxString path = ResolveProjectPath( m_outputDirectoryName->GetValue(), &Prj(), &textResolver );
+    wxString path = m_outputPath->GetResolvedPath();
 
     if( !wxDirExists( path ) )
     {

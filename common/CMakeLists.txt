@@ -59,8 +59,9 @@ add_custom_target(
 add_custom_target(
     banned_functions ALL
     COMMAND ${CMAKE_COMMAND}
-        -DBANNED_DIRS="${PROJECT_SOURCE_DIR}/common/io;${PROJECT_SOURCE_DIR}/pcbnew/pcb_io;${PROJECT_SOURCE_DIR}/eeschema/sch_io"
-        -P ${KICAD_CMAKE_MODULE_PATH}/CheckBannedFunctions.cmake
+        "-DBANNED_DIRS=${PROJECT_SOURCE_DIR}/common/io;${PROJECT_SOURCE_DIR}/pcbnew/pcb_io;${PROJECT_SOURCE_DIR}/eeschema/sch_io"
+        -P "${KICAD_CMAKE_MODULE_PATH}/CheckBannedFunctions.cmake"
+    VERBATIM
 )
 
 if( NOT (${CMAKE_CURRENT_SOURCE_DIR} STREQUAL ${CMAKE_CURRENT_BINARY_DIR} ) )
@@ -289,6 +290,8 @@ set( KICOMMON_SRCS
     widgets/up_down_tree.cpp
     widgets/wx_collapsible_pane.cpp
     widgets/wx_dataviewctrl.cpp
+    widgets/wx_dirpickerctrl.cpp
+    widgets/wx_filepickerctrl.cpp
     widgets/wx_grid.cpp
     widgets/wx_data_view_hyperlink_renderer.cpp
     widgets/wx_html_report_panel.cpp
@@ -385,6 +388,7 @@ set( KICOMMON_SRCS
     io/io_base.cpp
     io/io_utils.cpp
 
+    api/api_capabilities.cpp
     api/api_client.cpp
     api/api_enums.cpp
     api/api_handler.cpp
@@ -554,6 +558,7 @@ set_target_properties(kicommon PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_link_libraries( kicommon
     core
     kiapi
+    kimdwproto
     mdw_runtime
     kimath
     kinng
@@ -1393,7 +1398,7 @@ set( PCB_COMMON_SRCS
     ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_rule.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_rule_condition.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_rule_parser.cpp
-    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_test_provider.cpp
+    ${CMAKE_SOURCE_DIR}/pcbnew/drc/drc_provider.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/footprint_editor_settings.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/generators_mgr.cpp
     ${CMAKE_SOURCE_DIR}/pcbnew/kicad_clipboard.cpp

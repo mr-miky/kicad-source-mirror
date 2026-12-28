@@ -54,6 +54,7 @@
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
 #include <wx/textdlg.h>
+#include <wx/weakref.h>
 
 
 // Texts of the stock backends' manifests, listed for translation since only their keys are read from the manifest
@@ -77,6 +78,11 @@ DIALOG_WORKSPACE_CONFIG::DIALOG_WORKSPACE_CONFIG( wxWindow* aParent, const wxStr
 
     // Saved control state would keep the typed password in the common settings
     OptOut( this );
+
+    // Undo would bring back a login cleared because it was typed for another server
+    ExcludeFromControlUndoRedo( m_usernameCtrl );
+    ExcludeFromControlUndoRedo( m_passwordCtrl );
+
     SetupStandardButtons();
 
     finishDialogSettings();
@@ -84,6 +90,25 @@ DIALOG_WORKSPACE_CONFIG::DIALOG_WORKSPACE_CONFIG( wxWindow* aParent, const wxStr
     // Sized to its content and centred on whichever window opened it, never where it was last left
     resetSize();
     Centre( wxBOTH );
+}
+
+
+MDW_HELD_LOGIN::DESTINATION DIALOG_WORKSPACE_CONFIG::loginDestination() const
+{
+    const MDW_PROJECT_BINDING binding = collectBinding();
+
+    // The repository's login is pinned to the remote shown, so another remote, even a local one, is another destination
+    if( m_remoteType )
+        return MDW_HELD_LOGIN::For( binding.backend_id, m_remoteEndpoint, binding.binding );
+
+    return LoginDestination( m_projectPath, binding.backend_id, binding.binding );
+}
+
+
+void DIALOG_WORKSPACE_CONFIG::OnLoginText( wxCommandEvent& aEvent )
+{
+    m_heldLogin.Edited( loginDestination(), m_usernameCtrl->IsEmpty() && m_passwordCtrl->IsEmpty() );
+    aEvent.Skip();
 }
 
 
@@ -122,16 +147,22 @@ wxString DIALOG_WORKSPACE_CONFIG::GetUsername() const
 
 std::optional<wxString> DIALOG_WORKSPACE_CONFIG::GetSSHKey() const
 {
-    if( m_remoteType != KIGIT::GIT_CONN_TYPE::GIT_CONN_SSH )
+    if( !keyAuth() )
         return std::nullopt;
 
     return sshKeyFile();
 }
 
 
+bool DIALOG_WORKSPACE_CONFIG::keyAuth() const
+{
+    return m_asksKeyFile && m_remoteType == KIGIT::GIT_CONN_TYPE::GIT_CONN_SSH;
+}
+
+
 wxString DIALOG_WORKSPACE_CONFIG::sshKeyFile() const
 {
-    if( m_remoteType != KIGIT::GIT_CONN_TYPE::GIT_CONN_SSH || !m_sshKeyCheck->IsChecked() )
+    if( !keyAuth() || !m_sshKeyCheck->IsChecked() )
         return wxEmptyString;
 
     return KIGIT::PrivateKeyPath( m_sshKeyPicker->GetPath() );
@@ -151,6 +182,13 @@ bool DIALOG_WORKSPACE_CONFIG::reportUnusableKey()
     // The key checks word their reasons as headings, so each gets a line rather than punctuation
     SetWrappedStatus( this, m_statusText, error + wxS( "\n" ) + details );
     return true;
+}
+
+
+void DIALOG_WORKSPACE_CONFIG::refillAddressUsername()
+{
+    if( m_remoteType == KIGIT::GIT_CONN_TYPE::GIT_CONN_SSH && !m_remoteUsername.IsEmpty() && m_usernameCtrl->IsEmpty() )
+        m_usernameCtrl->SetValue( m_remoteUsername );
 }
 
 
@@ -200,8 +238,8 @@ bool DIALOG_WORKSPACE_CONFIG::TransferDataToWindow()
 
     updateFields();
 
-    PrefillCredentials( MDW_SETUP::Realm( m_projectPath, m_binding.binding ), m_username, m_usernameCtrl,
-                        m_passwordCtrl );
+    PrefillCredentials( MDW_SETUP::Realm( m_projectPath, m_binding.backend_id, m_binding.binding ), m_username,
+                        m_usernameCtrl, m_passwordCtrl );
 
     return true;
 }
@@ -271,11 +309,12 @@ void DIALOG_WORKSPACE_CONFIG::updateFields()
 
     m_findProduct->Show( backend && backend->binding_search );
 
-    const bool      gitRemote = backend && backend->binding_source == MDW_BINDING_SOURCE::GIT_REMOTE;
-    PROJECT*        project = gitRemote ? Pgm().GetSettingsManager().GetProject( m_projectPath ) : nullptr;
+    const bool      repository = backend && backend->binds_project_repository;
+    PROJECT*        project = repository ? Pgm().GetSettingsManager().GetProject( m_projectPath ) : nullptr;
     git_repository* repo = nullptr;
     wxString        name;
     wxString        url;
+    wxString        endpoint;
 
     if( project && project->AttachGitRepository() )
     {
@@ -283,6 +322,7 @@ void DIALOG_WORKSPACE_CONFIG::updateFields()
 
         repo = git->GetRepo();
         name = git->GetRemoteNameOrDefault();
+        endpoint = git->GetRemoteEndpoint( name );
 
         for( const auto& [remoteName, remoteUrl] : git->GetRemotes() )
         {
@@ -293,10 +333,11 @@ void DIALOG_WORKSPACE_CONFIG::updateFields()
 
     wxString note;
 
-    if( gitRemote && backend->binding_fields && backend->binding_fields->empty() )
+    if( repository && backend->binding_fields && backend->binding_fields->empty() )
     {
+        // Named by its server alone, as an '@' in the path can pass for a login and hide the host
         note = url.IsEmpty() ? _( "This project has no git remote yet." )
-                             : wxString::Format( _( "Remote: %s (%s)" ), name, url );
+                             : wxString::Format( _( "Remote: %s (%s)" ), name, endpoint.IsEmpty() ? url : endpoint );
     }
 
     SetWrappedStatus( this, m_noFieldsNote, note );
@@ -305,9 +346,12 @@ void DIALOG_WORKSPACE_CONFIG::updateFields()
 
     m_remoteType.reset();
     m_remoteUsername = parsed.username;
+    m_remoteEndpoint = endpoint;
 
-    if( gitRemote )
+    if( repository )
         m_remoteType = url.IsEmpty() ? KIGIT::GIT_CONN_TYPE::GIT_CONN_LOCAL : parsed.connType;
+
+    m_asksKeyFile = backend && backend->asks_key_file;
 
     // As the git remote dialog does, an SSH remote starts from the key ssh itself would pick
     if( m_remoteType == KIGIT::GIT_CONN_TYPE::GIT_CONN_SSH && m_sshKeyPicker->GetPath().IsEmpty() )
@@ -322,11 +366,12 @@ void DIALOG_WORKSPACE_CONFIG::updateFields()
         }
     }
 
+    // Through the text event, so the login it starts is held for the remote's server
     if( !parsed.username.IsEmpty() )
-        m_usernameCtrl->ChangeValue( parsed.username );
+        m_usernameCtrl->SetValue( parsed.username );
 
-    m_sshKeyCheck->Show( gitRemote );
-    m_sshKeyPicker->Show( gitRemote );
+    m_sshKeyCheck->Show( m_asksKeyFile );
+    m_sshKeyPicker->Show( m_asksKeyFile );
     updateAuthControls();
 
     // The size the constructor fitted had every row shown, and hidden rows would leave a gap below the buttons
@@ -337,18 +382,19 @@ void DIALOG_WORKSPACE_CONFIG::updateFields()
 void DIALOG_WORKSPACE_CONFIG::updateAuthControls()
 {
     const bool ssh = m_remoteType == KIGIT::GIT_CONN_TYPE::GIT_CONN_SSH;
-    const bool custom = ssh && m_sshKeyCheck->IsChecked();
+    const bool keyed = keyAuth();
+    const bool custom = keyed && m_sshKeyCheck->IsChecked();
 
     // A git remote with no transport yet has nothing to sign in to
     const bool local = m_remoteType == KIGIT::GIT_CONN_TYPE::GIT_CONN_LOCAL;
 
-    m_sshKeyCheck->Enable( ssh );
+    m_sshKeyCheck->Enable( keyed );
     m_sshKeyPicker->Enable( custom );
 
     // An SSH username written into the address is the one that signs in, so the field cannot disagree with it
-    m_usernameCtrl->Enable( ssh ? custom && m_remoteUsername.IsEmpty() : !local );
-    m_passwordCtrl->Enable( ssh ? custom : !local );
-    m_passwordLabel->SetLabel( ssh ? _( "SSH key password:" ) : _( "Password or token:" ) );
+    m_usernameCtrl->Enable( ssh ? ( custom || !keyed ) && m_remoteUsername.IsEmpty() : !local );
+    m_passwordCtrl->Enable( keyed ? custom : !local );
+    m_passwordLabel->SetLabel( keyed ? _( "SSH key password:" ) : _( "Password or token:" ) );
 }
 
 
@@ -365,8 +411,19 @@ bool DIALOG_WORKSPACE_CONFIG::TransferDataFromWindow()
     if( reportUnusableKey() )
         return false;
 
-    return VerifyTypedLogin( this, m_statusText, m_result.backend_id, m_result.workspace_id, m_result.binding,
-                             m_projectPath, m_usernameCtrl, m_passwordCtrl, sshKeyFile() );
+    wxWeakRef<wxWindow> alive( this );
+
+    if( VerifyTypedLogin( this, m_statusText, m_result.backend_id, m_result.workspace_id, m_result.binding,
+                          m_projectPath, m_usernameCtrl, m_passwordCtrl, m_heldLogin, loginDestination(), sshKeyFile(),
+                          m_remoteEndpoint ) )
+    {
+        return true;
+    }
+
+    if( alive )
+        refillAddressUsername();
+
+    return false;
 }
 
 
@@ -385,11 +442,18 @@ void DIALOG_WORKSPACE_CONFIG::OnTestConnection( wxCommandEvent& aEvent )
 
     dropTested();
 
+    wxWeakRef<wxWindow> alive( this );
+
     if( ShowConnectionTest( this, m_statusText, binding.backend_id, binding.workspace_id, binding.binding,
-                            m_projectPath, m_usernameCtrl, m_passwordCtrl, &m_tested, sshKeyFile() )
+                            m_projectPath, m_usernameCtrl, m_passwordCtrl, m_heldLogin, loginDestination(), &m_tested,
+                            sshKeyFile(), m_remoteEndpoint )
                 .IsOk() )
     {
         m_findProduct->Enable( m_findProduct->IsShown() );
+    }
+    else if( alive )
+    {
+        refillAddressUsername();
     }
 }
 

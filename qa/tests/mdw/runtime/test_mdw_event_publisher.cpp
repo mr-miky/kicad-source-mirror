@@ -21,10 +21,10 @@
 
 #include <mdw_runtime/mdw_event_publisher.h>
 
-#include <api/mdw/mdw_envelope.pb.h>
+#include <kicad/mdw/mdw_envelope.pb.h>
 
+#include <kinng_version_shim.h>
 #include <nng/nng.h>
-#include <nng/protocol/reqrep0/rep.h>
 
 #include <cstdint>
 #include <string>
@@ -38,8 +38,8 @@ const std::string TOKEN = "phases";
 
 void report( MDW_EVENT_PUBLISHER& aPublisher, std::uint64_t aDone, std::uint64_t aTotal, const std::string& aPhase )
 {
-    kiapi::workspace::EventEnvelope event;
-    event.set_type( kiapi::workspace::ET_PROGRESS );
+    kicad::mdw::EventEnvelope event;
+    event.set_type( kicad::mdw::ET_PROGRESS );
     event.mutable_progress()->set_done( aDone );
     event.mutable_progress()->set_total( aTotal );
     event.mutable_progress()->set_phase( aPhase );
@@ -61,18 +61,20 @@ nng_socket openIngress( const std::string& aUrl, int aTimeoutMs )
 /// The next report as "phase done/total", acknowledged when aAnswer is set
 std::string receive( nng_socket aClient, bool aAnswer = true )
 {
-    void*  message = nullptr;
-    size_t size = 0;
+    nng_msg* message = nullptr;
 
-    BOOST_REQUIRE_EQUAL( nng_recv( aClient, &message, &size, NNG_FLAG_ALLOC ), 0 );
+    BOOST_REQUIRE_EQUAL( nng_recvmsg( aClient, &message, 0 ), 0 );
 
-    kiapi::mdw::PublishEvent publish;
-    BOOST_REQUIRE( publish.ParseFromArray( message, static_cast<int>( size ) ) );
-    nng_free( message, size );
+    kicad::mdw::PublishEvent publish;
+    bool parsed = publish.ParseFromArray( nng_msg_body( message ), static_cast<int>( nng_msg_len( message ) ) );
+
+    nng_msg_free( message );
+
+    BOOST_REQUIRE( parsed );
 
     if( aAnswer )
     {
-        kiapi::mdw::PublishEventAck ack;
+        kicad::mdw::PublishEventAck ack;
         ack.set_channel_token( TOKEN );
         ack.set_seq( publish.event().seq() );
 
@@ -80,7 +82,7 @@ std::string receive( nng_socket aClient, bool aAnswer = true )
         BOOST_REQUIRE_EQUAL( nng_send( aClient, reply.data(), reply.size(), 0 ), 0 );
     }
 
-    const kiapi::workspace::ProgressNotice& progress = publish.event().progress();
+    const kicad::mdw::ProgressNotice& progress = publish.event().progress();
     return progress.phase() + " " + std::to_string( progress.done() ) + "/" + std::to_string( progress.total() );
 }
 } // namespace
@@ -111,7 +113,7 @@ BOOST_AUTO_TEST_CASE( SlowClientSeesEachPhaseEnd )
         seen.push_back( receive( client ) );
 
     publisher.Stop();
-    nng_close( client );
+    KINNG_CloseSocket( client );
 
     // Only the report in flight when the client came may precede the last of each phase
     const std::vector<std::string> ends = { "receive 8/8", "checkout 2/2", "index 0/0" };
@@ -126,6 +128,9 @@ BOOST_AUTO_TEST_CASE( SlowClientSeesEachPhaseEnd )
 // A phase's last report that times out on a busy client is sent again, since nothing newer replaces it
 BOOST_AUTO_TEST_CASE( UnansweredLastReportIsTriedAgain )
 {
+    KINNG_INIT_FINI_PAIR nngInitFiniPair;
+    BOOST_REQUIRE_EQUAL( nngInitFiniPair.InitResult(), 0 );
+
     const std::string   url = "inproc://mdw-publisher-retry";
     nng_socket          client = openIngress( url, 5000 );
     MDW_EVENT_PUBLISHER publisher( TOKEN );
@@ -137,14 +142,16 @@ BOOST_AUTO_TEST_CASE( UnansweredLastReportIsTriedAgain )
     BOOST_CHECK_EQUAL( receive( client, false ), "checkout 2/2" );
 
     // A third copy would come about 2.2 s after the second, so the retry stops after one
-    void*  message = nullptr;
-    size_t size = 0;
+    nng_msg* message = nullptr;
 
     BOOST_REQUIRE_EQUAL( nng_socket_set_ms( client, NNG_OPT_RECVTIMEO, 3500 ), 0 );
-    BOOST_CHECK_EQUAL( nng_recv( client, &message, &size, NNG_FLAG_ALLOC ), NNG_ETIMEDOUT );
+    BOOST_CHECK_EQUAL( nng_recvmsg( client, &message, 0 ), NNG_ETIMEDOUT );
+
+    if( message )
+        nng_msg_free( message );
 
     publisher.Stop();
-    nng_close( client );
+    KINNG_CloseSocket( client );
 }
 
 

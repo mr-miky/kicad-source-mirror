@@ -73,13 +73,6 @@ bool KIPLATFORM::APP::AttachConsole( bool aTryAlloc )
 }
 
 
-bool KIPLATFORM::APP::IsOperatingSystemUnsupported()
-{
-    // Not implemented on this platform
-    return false;
-}
-
-
 bool KIPLATFORM::APP::RegisterApplicationRestart( const wxString& aCommandLine )
 {
     // Not implemented on this platform
@@ -117,6 +110,18 @@ void KIPLATFORM::APP::ForceTimerMessagesToBeCreatedIfNecessary()
 
 void KIPLATFORM::APP::AddDynamicLibrarySearchPath( const wxString& aPath )
 {
+}
+
+
+bool KIPLATFORM::APP::ProcessHasWindow( long aPid )
+{
+    return false;
+}
+
+
+bool KIPLATFORM::APP::ActivateProcess( long aPid )
+{
+    return false;
 }
 
 

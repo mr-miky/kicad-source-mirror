@@ -29,6 +29,7 @@
 #include <io/altium/altium_binary_parser.h>
 #include <io/altium/altium_ascii_parser.h>
 #include <io/altium/altium_parser_utils.h>
+#include <io/altium/altium_props_utils.h>
 #include <io/altium/altium_project_variants.h>
 #include <sch_io/altium/sch_io_altium.h>
 
@@ -145,11 +146,7 @@ static const VECTOR2I GetRelativePosition( const VECTOR2I& aPosition, const SCH_
 
 static COLOR4D GetColorFromInt( int color )
 {
-    int red   = color & 0x0000FF;
-    int green = ( color & 0x00FF00 ) >> 8;
-    int blue  = ( color & 0xFF0000 ) >> 16;
-
-    return COLOR4D().FromCSSRGBA( red, green, blue, 1.0 );
+    return ALTIUM_PROPS_UTILS::ConvertColor( color );
 }
 
 
@@ -397,6 +394,36 @@ void SCH_IO_ALTIUM::fixupSymbolPinNameNumbers( SYMBOL* aSymbol )
 }
 
 
+void SCH_IO_ALTIUM::retainSourceLibrarySymbol( int aIndex, const LIB_SYMBOL& aSymbol )
+{
+    auto component = m_altiumComponents.find( aIndex );
+
+    if( component == m_altiumComponents.end() || component->second.sourcelibraryname.IsEmpty()
+        || component->second.libreference.IsEmpty() )
+    {
+        return;
+    }
+
+    wxString key = aSymbol.GetLibId().Format().wx_str();
+
+    if( !m_importedLibSymbols.contains( key ) )
+        m_importedLibSymbols.emplace( key, std::make_unique<LIB_SYMBOL>( aSymbol ) );
+}
+
+
+std::vector<LIB_SYMBOL*> SCH_IO_ALTIUM::GetImportedCachedLibrarySymbols()
+{
+    std::vector<LIB_SYMBOL*> result;
+
+    result.reserve( m_importedLibSymbols.size() );
+
+    for( const auto& [id, symbol] : m_importedLibSymbols )
+        result.push_back( new LIB_SYMBOL( *symbol ) );
+
+    return result;
+}
+
+
 wxString SCH_IO_ALTIUM::getLibName()
 {
     if( m_libName.IsEmpty() )
@@ -414,7 +441,7 @@ wxString SCH_IO_ALTIUM::getLibName()
             m_libName = "noname";
 
         m_libName += "-altium-import";
-        m_libName = LIB_ID::FixIllegalChars( m_libName, true ).wx_str();
+        m_libName = LIB_ID::FixIllegalLibNicknameChars( m_libName ).wx_str();
     }
 
     return m_libName;
@@ -537,6 +564,14 @@ SCH_SHEET* SCH_IO_ALTIUM::LoadSchematicProject( SCHEMATIC* aSchematic, const std
             getCurrentScreen()->Remove( sheet );
     }
 
+    std::map<wxString, wxString> sheetMap;
+    SCH_SHEET_LIST sheetHierarchy( m_rootSheet );
+
+    for( const SCH_SHEET_PATH& sheet : sheetHierarchy )
+        sheetMap[sheet.Last()->GetName()] = sheet.Last()->m_Uuid.AsString();
+
+    aSchematic->SetImportSheetMap( sheetMap );
+
     return m_rootSheet;
 }
 
@@ -553,6 +588,7 @@ SCH_SHEET* SCH_IO_ALTIUM::LoadSchematicFile( const wxString& aFileName, SCHEMATI
 
     // Importer may be reused so reset per-import state or freed pointers leak into the new hierarchy
     m_parsingFiles.clear();
+    m_importedLibSymbols.clear();
     m_loadedScreens.clear();
     m_missingScreens.clear();
     m_projectDocuments.clear();
@@ -563,6 +599,8 @@ SCH_SHEET* SCH_IO_ALTIUM::LoadSchematicFile( const wxString& aFileName, SCHEMATI
     m_sheetSpecialStrings.clear();
     m_unsetSheetParams.clear();
     m_sheets.clear();
+    m_powerPortNames.clear();
+    m_hasSheetEntriesOrPorts = false;
     m_sheetPath = SCH_SHEET_PATH();
     m_rootFilepath.clear();
 
@@ -575,9 +613,6 @@ SCH_SHEET* SCH_IO_ALTIUM::LoadSchematicFile( const wxString& aFileName, SCHEMATI
 
     // Collect the font substitution warnings (RAII - automatically reset on scope exit)
     FONTCONFIG_REPORTER_SCOPE fontconfigScope( &LOAD_INFO_REPORTER::GetInstance() );
-
-    // Delete on exception, if I own m_rootSheet, according to aAppendToMe
-    std::unique_ptr<SCH_SHEET> deleter( aAppendToMe ? nullptr : m_rootSheet );
 
     if( aAppendToMe )
     {
@@ -608,6 +643,11 @@ SCH_SHEET* SCH_IO_ALTIUM::LoadSchematicFile( const wxString& aFileName, SCHEMATI
         }
         else
         {
+            SCH_SCREEN* screen = new SCH_SCREEN( m_schematic );
+            screen->SetFileName( aFileName );
+            m_rootSheet->SetScreen( screen );
+            m_rootSheet->SyncUuidToScreen();
+
             // For single-file imports, set as top-level sheet immediately and assign
             // a placeholder page number that will be updated if we find a pageNumber record.
             aSchematic->SetTopLevelSheets( { m_rootSheet } );
@@ -623,10 +663,6 @@ SCH_SHEET* SCH_IO_ALTIUM::LoadSchematicFile( const wxString& aFileName, SCHEMATI
         SCH_SCREEN* screen = new SCH_SCREEN( m_schematic );
         screen->SetFileName( aFileName );
         m_rootSheet->SetScreen( screen );
-
-        // For single-file import, use the screen's UUID for the root sheet
-        if( !aFileName.empty() )
-            m_rootSheet->SyncUuidToScreen();
     }
 
     m_sheetPath.push_back( m_rootSheet );
@@ -768,6 +804,9 @@ SCH_SHEET* SCH_IO_ALTIUM::LoadSchematicFile( const wxString& aFileName, SCHEMATI
     allSheets.UpdateSymbolLinks();
     allSheets.ClearEditFlags();
 
+    // Altium stores only manual junctions and joins 3 or more connections on its own
+    m_schematic->FixupJunctionsAfterImport( allSheets );
+
     // Apply Altium project variants to schematic symbols
     if( aProperties && aProperties->count( "project_file" ) )
     {
@@ -886,6 +925,9 @@ SCH_SHEET* SCH_IO_ALTIUM::LoadSchematicFile( const wxString& aFileName, SCHEMATI
             }
         }
     }
+
+    if( aProperties && aProperties->count( "project_file" ) )
+        ApplyNetIdentifierScope( ParseAltiumNetIdentifierScope( aProperties->at( "project_file" ) ) );
 
     if( aProperties && aProperties->count( "project_file" )
         && !AltiumPowerPortNamesTakePriority( aProperties->at( "project_file" ) ) )
@@ -1509,6 +1551,25 @@ static bool sameNets( const ITEM_NET_CODES& aBefore, const ITEM_NET_CODES& aAfte
 }
 
 
+static SCH_GLOBALLABEL* makeGlobalLabel( const SCH_LABEL* aLabel )
+{
+    SCH_GLOBALLABEL* globalLabel = new SCH_GLOBALLABEL( aLabel->GetPosition(), aLabel->GetText() );
+
+    globalLabel->SetShape( LABEL_FLAG_SHAPE::L_UNSPECIFIED );
+    globalLabel->SetAttributes( *aLabel, false );
+    globalLabel->SetSpinStyle( aLabel->GetSpinStyle() );
+    globalLabel->GetField( FIELD_T::INTERSHEET_REFS )->SetVisible( false );
+
+    // Same mirroring as the change-label-type tool so the text keeps its side
+    if( aLabel->GetSpinStyle() == SPIN_STYLE::SPIN::UP || aLabel->GetSpinStyle() == SPIN_STYLE::SPIN::BOTTOM )
+        globalLabel->MirrorVertically( aLabel->GetPosition().y );
+    else
+        globalLabel->MirrorHorizontally( aLabel->GetPosition().x );
+
+    return globalLabel;
+}
+
+
 void SCH_IO_ALTIUM::NameNetsAfterNetLabels()
 {
     SCH_SHEET_LIST    hierarchy = m_schematic->Hierarchy();
@@ -1611,23 +1672,7 @@ void SCH_IO_ALTIUM::NameNetsAfterNetLabels()
 
         for( SCH_LABEL* label : nets[codes.front()].labels )
         {
-            SCH_GLOBALLABEL* globalLabel = new SCH_GLOBALLABEL( label->GetPosition(), label->GetText() );
-
-            globalLabel->SetShape( LABEL_FLAG_SHAPE::L_UNSPECIFIED );
-            globalLabel->SetAttributes( *label, false );
-            globalLabel->SetSpinStyle( label->GetSpinStyle() );
-            globalLabel->GetField( FIELD_T::INTERSHEET_REFS )->SetVisible( false );
-
-            // Same mirroring as the change-label-type tool so the text keeps its side
-            if( label->GetSpinStyle() == SPIN_STYLE::SPIN::UP
-                || label->GetSpinStyle() == SPIN_STYLE::SPIN::BOTTOM )
-            {
-                globalLabel->MirrorVertically( label->GetPosition().y );
-            }
-            else
-            {
-                globalLabel->MirrorHorizontally( label->GetPosition().x );
-            }
+            SCH_GLOBALLABEL* globalLabel = makeGlobalLabel( label );
 
             converted.emplace_back( label, globalLabel );
         }
@@ -1689,6 +1734,85 @@ void SCH_IO_ALTIUM::NameNetsAfterNetLabels()
     if( m_reporter )
         m_reporter->Report( wxS( "Net labels kept local, a global label would have changed connectivity" ),
                             RPT_SEVERITY_DEBUG );
+}
+
+
+void SCH_IO_ALTIUM::ApplyNetIdentifierScope( ALTIUM_NET_SCOPE aScope )
+{
+    // Automatic joins net labels across sheets only when nothing else connects the sheets
+    bool labelsAreGlobal = aScope == ALTIUM_NET_SCOPE::GLOBAL
+                           || ( aScope == ALTIUM_NET_SCOPE::AUTOMATIC && !m_hasSheetEntriesOrPorts );
+
+    if( !labelsAreGlobal )
+        return;
+
+    SCH_SHEET_LIST hierarchy = m_schematic->Hierarchy();
+
+    std::map<wxString, int>                        sheetCount;
+    std::map<SCH_SCREEN*, std::vector<SCH_LABEL*>> screenLabels;
+
+    for( const SCH_SHEET_PATH& path : hierarchy )
+    {
+        SCH_SCREEN* screen = path.LastScreen();
+
+        if( !screen )
+            continue;
+
+        auto [it, firstVisit] = screenLabels.try_emplace( screen );
+
+        if( firstVisit )
+        {
+            for( SCH_ITEM* item : screen->Items().OfType( SCH_LABEL_T ) )
+                it->second.push_back( static_cast<SCH_LABEL*>( item ) );
+        }
+
+        std::set<wxString> names;
+
+        for( SCH_LABEL* label : it->second )
+            names.insert( label->GetText() );
+
+        for( const wxString& name : names )
+            sheetCount[name]++;
+    }
+
+    std::set<wxString> promoted;
+
+    for( auto& [screen, labels] : screenLabels )
+    {
+        std::vector<SCH_LABEL*> toConvert;
+
+        for( SCH_LABEL* label : labels )
+        {
+            // Bus group labels from harnesses are not net names
+            if( wxString( label->GetText() ).Trim().IsEmpty() || label->GetText().StartsWith( wxT( "{" ) ) )
+                continue;
+
+            if( sheetCount[label->GetText()] > 1 || m_powerPortNames.count( label->GetText() ) )
+                toConvert.push_back( label );
+        }
+
+        for( SCH_LABEL* label : toConvert )
+        {
+            promoted.insert( label->GetText() );
+
+            SCH_GLOBALLABEL* globalLabel = makeGlobalLabel( label );
+
+            screen->Remove( label );
+            screen->Append( globalLabel );
+            delete label;
+        }
+    }
+
+    if( m_reporter )
+    {
+        for( const wxString& name : promoted )
+        {
+            m_reporter->Report( wxString::Format( _( "Net label '%s' made global because the project's net "
+                                                     "identifier scope joins it across sheets." ),
+                                                  UnescapeString( name ) ),
+                                RPT_SEVERITY_INFO );
+        }
+    }
 }
 
 
@@ -2044,7 +2168,7 @@ void SCH_IO_ALTIUM::ParseStorage( const ALTIUM_COMPOUND_FILE& aAltiumSchFile )
     if( reader.GetRemainingBytes() != 0 )
     {
         m_errorMessages.emplace( wxString::Format( _( "Storage file not fully parsed (%d bytes remaining)." ),
-                                                   reader.GetRemainingBytes() ),
+                                                   static_cast<int>( reader.GetRemainingBytes() ) ),
                                  RPT_SEVERITY_ERROR );
     }
 }
@@ -2159,6 +2283,7 @@ void SCH_IO_ALTIUM::ParseFileHeader( const ALTIUM_COMPOUND_FILE& aAltiumSchFile 
 
         fixupSymbolPinNameNumbers( symbol.second );
         fixupSymbolPinNameNumbers( libSymbolIt->second );
+        retainSourceLibrarySymbol( symbol.first, *libSymbolIt->second );
 
         symbol.second->SetLibSymbol( libSymbolIt->second );
     }
@@ -2182,6 +2307,7 @@ void SCH_IO_ALTIUM::ParseFileHeader( const ALTIUM_COMPOUND_FILE& aAltiumSchFile 
 
     m_altiumPortsCurrentSheet.clear();
     m_altiumComponents.clear();
+    m_altiumParameterSets.clear();
     m_altiumTemplates.clear();
     m_altiumImplementationList.clear();
 
@@ -2272,6 +2398,7 @@ void SCH_IO_ALTIUM::ParseASCIISchematic( const wxString& aFileName )
 
         fixupSymbolPinNameNumbers( symbol.second );
         fixupSymbolPinNameNumbers( libSymbolIt->second );
+        retainSourceLibrarySymbol( symbol.first, *libSymbolIt->second );
 
         symbol.second->SetLibSymbol( libSymbolIt->second );
     }
@@ -2303,6 +2430,7 @@ void SCH_IO_ALTIUM::ParseASCIISchematic( const wxString& aFileName )
     m_altiumHarnesses.clear();
     m_altiumPortsCurrentSheet.clear();
     m_altiumComponents.clear();
+    m_altiumParameterSets.clear();
     m_altiumTemplates.clear();
     m_altiumImplementationList.clear();
 
@@ -2460,7 +2588,7 @@ void SCH_IO_ALTIUM::ParseRecord( int index, std::map<wxString, wxString>& proper
         break;
 
     case ALTIUM_SCH_RECORD::PARAMETER_SET:
-        m_errorMessages.emplace( _( "Parameter Set not currently supported." ), RPT_SEVERITY_ERROR );
+        ParseParameterSet( index, properties );
         break;
 
     case ALTIUM_SCH_RECORD::IMPLEMENTATION_LIST:
@@ -2665,7 +2793,10 @@ void SCH_IO_ALTIUM::ParseComponent( int aIndex, const std::map<wxString, wxStrin
     m_symbols.insert( { aIndex, symbol } );
 
     if( !elem.uniqueid.empty() )
+    {
+        const_cast<KIID&>( symbol->m_Uuid ) = AltiumUniqueIdToKiid( elem.uniqueid );
         m_altiumSymbolToUid[symbol] = elem.uniqueid;
+    }
 }
 
 
@@ -2974,63 +3105,48 @@ void SetTextPositioning( EDA_TEXT* text, ASCH_LABEL_JUSTIFICATION justification,
 }
 
 
-// Altium text orientation and justification are in absolute (page) coordinates. KiCad stores
-// field text properties relative to the parent symbol and applies the symbol's transform at
-// render time. This function adjusts the field's stored text angle and justification to
-// compensate for the symbol's orientation so that the final rendered appearance matches the
-// original Altium layout.
-//
-// The compensation follows the same logic as SCH_FIELD::Rotate() but applied in the
-// inverse direction to undo the symbol's rotation effect on text properties.
-void AdjustFieldForSymbolOrientation( SCH_FIELD* aField, const ASCH_SYMBOL& aSymbol )
+// Altium field justification is in page coordinates and ours is in the symbol frame
+// Store the values whose transformed text box lands on the same side of the anchor
+void AdjustFieldForSymbolOrientation( SCH_FIELD* aField, const TRANSFORM& aTransform )
 {
-    bool isHorizontal = aField->GetTextAngle().IsHorizontal();
+    const bool pageVertical = aField->GetTextAngle().IsVertical();
 
-    // Altium orientation 0 (RIGHTWARDS) maps to KiCad SYM_ORIENT_0 (identity). No rotation
-    // compensation needed.
+    // Vertical text is rotated 90 degrees CCW, so its box axes are swapped
+    const int hSign = aField->GetHorizJustify() == GR_TEXT_H_ALIGN_LEFT ? 1
+                      : aField->GetHorizJustify() == GR_TEXT_H_ALIGN_RIGHT ? -1 : 0;
+    const int vSign = aField->GetVertJustify() == GR_TEXT_V_ALIGN_TOP ? 1
+                      : aField->GetVertJustify() == GR_TEXT_V_ALIGN_BOTTOM ? -1 : 0;
 
-    // Altium orientation 1 (UPWARDS) maps to KiCad SYM_ORIENT_90 (CCW). To compensate,
-    // apply CW 90-degree rotation to text properties. Per SCH_FIELD::Rotate(), CW rotation
-    // of horizontal text flips justification; CW rotation of vertical text does not.
-    if( aSymbol.orientation == 1 )
-    {
-        if( isHorizontal )
-        {
-            aField->SetHorizJustify(
-                    static_cast<GR_TEXT_H_ALIGN_T>( -aField->GetHorizJustify() ) );
-        }
+    const VECTOR2I pageOffset = pageVertical ? VECTOR2I( vSign, -hSign ) : VECTOR2I( hSign, vSign );
 
-        aField->SetTextAngle( isHorizontal ? ANGLE_VERTICAL : ANGLE_HORIZONTAL );
-    }
-    // Altium orientation 2 (LEFTWARDS) maps to KiCad SYM_ORIENT_180 (two CCW rotations). The
-    // transform [-1,0,0,-1] negates both X and Y, flipping horizontal justification. Apply
-    // one correction for the full 180 degrees regardless of text angle.
-    else if( aSymbol.orientation == 2 )
-    {
-        aField->SetHorizJustify(
-                static_cast<GR_TEXT_H_ALIGN_T>( -aField->GetHorizJustify() ) );
-    }
-    // Altium orientation 3 (DOWNWARDS) maps to KiCad SYM_ORIENT_270 (CW). To compensate,
-    // apply CCW 90-degree rotation to text properties. Per SCH_FIELD::Rotate(), CCW rotation
-    // of vertical text flips justification; CCW rotation of horizontal text does not.
-    else if( aSymbol.orientation == 3 )
-    {
-        if( !isHorizontal )
-        {
-            aField->SetHorizJustify(
-                    static_cast<GR_TEXT_H_ALIGN_T>( -aField->GetHorizJustify() ) );
-        }
+    // The transform is a signed permutation so its inverse is its transpose
+    const TRANSFORM& t = aTransform;
+    const VECTOR2I   local( t.x1 * pageOffset.x + t.x2 * pageOffset.y, t.y1 * pageOffset.x + t.y2 * pageOffset.y );
 
-        aField->SetTextAngle( isHorizontal ? ANGLE_VERTICAL : ANGLE_HORIZONTAL );
-    }
+    // Axis swapping transforms turn horizontal text vertical and back
+    const bool localVertical = ( t.y1 != 0 ) ? !pageVertical : pageVertical;
 
-    // Mirror-Y in KiCad negates the X component of the bounding box, which effectively
-    // flips horizontal justification. Compensate so the rendered text matches Altium.
-    if( aSymbol.isMirrored )
-    {
-        aField->SetHorizJustify(
-                static_cast<GR_TEXT_H_ALIGN_T>( -aField->GetHorizJustify() ) );
-    }
+    const int localH = localVertical ? -local.y : local.x;
+    const int localV = localVertical ? local.x : local.y;
+
+    aField->SetTextAngle( localVertical ? ANGLE_VERTICAL : ANGLE_HORIZONTAL );
+    aField->SetHorizJustify( localH > 0 ? GR_TEXT_H_ALIGN_LEFT
+                             : localH < 0 ? GR_TEXT_H_ALIGN_RIGHT : GR_TEXT_H_ALIGN_CENTER );
+    aField->SetVertJustify( localV > 0 ? GR_TEXT_V_ALIGN_TOP
+                            : localV < 0 ? GR_TEXT_V_ALIGN_BOTTOM : GR_TEXT_V_ALIGN_CENTER );
+}
+
+
+// Upside down and downward Altium text extends to the opposite side vertically as well
+void PlaceFieldText( SCH_FIELD* aField, ASCH_LABEL_JUSTIFICATION aJustification, ASCH_RECORD_ORIENTATION aOrientation,
+                     const TRANSFORM& aTransform )
+{
+    SetTextPositioning( aField, aJustification, aOrientation );
+
+    if( aOrientation == ASCH_RECORD_ORIENTATION::LEFTWARDS || aOrientation == ASCH_RECORD_ORIENTATION::DOWNWARDS )
+        aField->SetVertJustify( static_cast<GR_TEXT_V_ALIGN_T>( -aField->GetVertJustify() ) );
+
+    AdjustFieldForSymbolOrientation( aField, aTransform );
 }
 
 
@@ -3657,6 +3773,12 @@ void SCH_IO_ALTIUM::ParsePolygon( const std::map<wxString, wxString>& aPropertie
                                   std::vector<LIB_SYMBOL*>& aSymbol )
 {
     ASCH_POLYGON elem( aProperties );
+
+    if( elem.points.empty() )
+    {
+        m_errorMessages.emplace( _( "Polygon has no vertices." ), RPT_SEVERITY_WARNING );
+        return;
+    }
 
     if( aSymbol.empty() && ShouldPutItemOnSheet( elem.ownerindex ) )
     {
@@ -4519,7 +4641,7 @@ void SCH_IO_ALTIUM::ParseSignalHarness( const std::map<wxString, wxString>& aPro
         SCH_SCREEN* screen = getCurrentScreen();
         wxCHECK( screen, /* void */ );
 
-        for( size_t ii = 0; ii < elem.points.size() - 1; ii++ )
+        for( size_t ii = 0; ii + 1 < elem.points.size(); ii++ )
         {
             SCH_LINE* line = new SCH_LINE( elem.points[ii] + m_sheetOffset, SCH_LAYER_ID::LAYER_BUS );
             line->SetEndPoint( elem.points[ii + 1] + m_sheetOffset );
@@ -4783,6 +4905,8 @@ void SCH_IO_ALTIUM::ParseSheetSymbol( int aIndex, const std::map<wxString, wxStr
 void SCH_IO_ALTIUM::ParseSheetEntry( const std::map<wxString, wxString>& aProperties )
 {
     ASCH_SHEET_ENTRY elem( aProperties );
+
+    m_hasSheetEntriesOrPorts = true;
 
     const auto& sheetIt = m_sheets.find( elem.ownerindex );
 
@@ -5075,6 +5199,8 @@ void SCH_IO_ALTIUM::ParsePowerPort( const std::map<wxString, wxString>& aPropert
 
     wxString kicadText = AltiumSchSpecialStringsToKiCadVariables( elem.text, variableMap );
 
+    m_powerPortNames.insert( kicadText );
+
     wxString    symName( kicadText );
     std::string styleName( magic_enum::enum_name<ASCH_POWER_PORT_STYLE>( elem.style ) );
 
@@ -5181,6 +5307,8 @@ void SCH_IO_ALTIUM::ParseHarnessPort( const ASCH_PORT& aElem )
 
 void SCH_IO_ALTIUM::ParsePort( const ASCH_PORT& aElem )
 {
+    m_hasSheetEntriesOrPorts = true;
+
     if( !aElem.HarnessType.IsEmpty() )
     {
         // Parse harness ports after "Additional" compound section is parsed
@@ -5718,12 +5846,7 @@ void SCH_IO_ALTIUM::ParseDesignator( const std::map<wxString, wxString>& aProper
     SCH_FIELD* field = symbol->GetField( FIELD_T::REFERENCE );
     field->SetVisible( visible );
     field->SetPosition( elem.location + m_sheetOffset );
-    SetTextPositioning( field, elem.justification, elem.orientation );
-
-    const auto& altiumSymIt = m_altiumComponents.find( elem.ownerindex );
-
-    if( altiumSymIt != m_altiumComponents.end() )
-        AdjustFieldForSymbolOrientation( field, altiumSymIt->second );
+    PlaceFieldText( field, elem.justification, elem.orientation, symbol->GetTransform() );
 }
 
 
@@ -5832,6 +5955,48 @@ void SCH_IO_ALTIUM::ParseParameter( const std::map<wxString, wxString>& aPropert
             m_schematic->Project().GetTextVars()[ paramName ] = kicadText;
         }
     }
+    else if( auto setIt = m_altiumParameterSets.find( elem.ownerindex ); setIt != m_altiumParameterSets.end() )
+    {
+        SCH_DIRECTIVE_LABEL* label = setIt->second;
+
+        // Components carry ClassName too, but only a directive's names a netclass
+        bool     isNetclass = elem.name.IsSameAs( wxS( "ClassName" ), false );
+        wxString fieldName = isNetclass ? wxString( wxS( "Netclass" ) ) : elem.name;
+
+        // Any spelling of Netclass assigns a class, which Altium never meant
+        if( !isNetclass && SCH_FIELD::IsNetclassLabelFieldName( fieldName ) )
+            fieldName.Prepend( wxS( "ALTIUM_" ) );
+
+        if( elem.name.IsSameAs( wxS( "Rule" ), false ) )
+        {
+            m_errorMessages.emplace( _( "Parameter set rules are imported as text and not enforced." ),
+                                     RPT_SEVERITY_WARNING );
+        }
+
+        SCH_FIELD field( label, FIELD_T::USER, fieldName );
+        field.SetText( kicadText );
+        field.SetPosition( elem.location + m_sheetOffset );
+        field.SetVisible( !elem.isHidden );
+        field.SetNameShown( elem.isShowName );
+        PlaceFieldText( &field, elem.justification, elem.orientation, TRANSFORM() );
+        label->AddField( field );
+
+        if( field.IsVisible() )
+            getCurrentScreen()->Update( label );
+
+        // A special string names no fixed class, and Default already exists
+        if( isNetclass && !kicadText.IsEmpty() && !elem.text.StartsWith( wxS( "=" ) )
+            && kicadText != NETCLASS::Default )
+        {
+            std::shared_ptr<NET_SETTINGS>& netSettings = m_schematic->Project().GetProjectFile().NetSettings();
+
+            if( !netSettings->HasNetclass( kicadText ) )
+            {
+                std::shared_ptr<NETCLASS> netclass = std::make_shared<NETCLASS>( kicadText, false );
+                netSettings->SetNetclass( kicadText, netclass );
+            }
+        }
+    }
     else
     {
         const auto& libSymbolIt = m_libSymbols.find( elem.ownerindex );
@@ -5878,13 +6043,41 @@ void SCH_IO_ALTIUM::ParseParameter( const std::map<wxString, wxString>& aPropert
         field->SetPosition( elem.location + m_sheetOffset );
         field->SetVisible( !elem.isHidden );
         field->SetNameShown( elem.isShowName );
-        SetTextPositioning( field, elem.justification, elem.orientation );
-
-        const auto& altiumSymIt = m_altiumComponents.find( elem.ownerindex );
-
-        if( altiumSymIt != m_altiumComponents.end() )
-            AdjustFieldForSymbolOrientation( field, altiumSymIt->second );
+        PlaceFieldText( field, elem.justification, elem.orientation, symbol->GetTransform() );
     }
+}
+
+
+void SCH_IO_ALTIUM::ParseParameterSet( int aIndex, const std::map<wxString, wxString>& aProperties )
+{
+    ASCH_PARAMETER_SET elem( aProperties );
+
+    SCH_SCREEN* screen = getCurrentScreen();
+    wxCHECK( screen, /* void */ );
+
+    SCH_DIRECTIVE_LABEL* label = new SCH_DIRECTIVE_LABEL( elem.location + m_sheetOffset );
+
+    // The unrotated directive flag points down, so this differs from the net label mapping
+    switch( elem.orientation )
+    {
+    case ASCH_RECORD_ORIENTATION::RIGHTWARDS: label->SetSpinStyle( SPIN_STYLE::BOTTOM ); break;
+    case ASCH_RECORD_ORIENTATION::UPWARDS: label->SetSpinStyle( SPIN_STYLE::RIGHT ); break;
+    case ASCH_RECORD_ORIENTATION::LEFTWARDS: label->SetSpinStyle( SPIN_STYLE::UP ); break;
+    case ASCH_RECORD_ORIENTATION::DOWNWARDS: label->SetSpinStyle( SPIN_STYLE::LEFT ); break;
+    }
+
+    if( !elem.name.IsEmpty() )
+    {
+        SCH_FIELD field( label, FIELD_T::USER, wxS( "Label" ) );
+        field.SetText( AltiumEscapeTextVars( elem.name ) );
+        label->AddField( field );
+        label->AutoplaceFields( screen, AUTOPLACE_AUTO );
+    }
+
+    label->SetFlags( IS_NEW );
+    screen->Append( label );
+
+    m_altiumParameterSets[aIndex] = label;
 }
 
 
@@ -6270,6 +6463,7 @@ SCH_IO_ALTIUM::ParseLibFile( const ALTIUM_COMPOUND_FILE& aAltiumLibFile )
             valField.SetText( name );
 
         symbol->SetName( name );
+        symbol->SetLibId( AltiumToKiCadLibID( getLibName(), name ) );
         ret[name] = symbol;
     }
 

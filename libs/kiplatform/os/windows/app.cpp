@@ -31,7 +31,6 @@
 #include <windows.h>
 #include <strsafe.h>
 #include <config.h>
-#include <versionhelpers.h>
 #include <iostream>
 #include <cstdio>
 #include <io.h>
@@ -179,22 +178,6 @@ bool KIPLATFORM::APP::AttachConsole( bool aTryAlloc )
 }
 
 
-bool KIPLATFORM::APP::IsOperatingSystemUnsupported()
-{
-#if defined( PYTHON_VERSION_MAJOR ) && ( ( PYTHON_VERSION_MAJOR == 3 && PYTHON_VERSION_MINOR >= 8 ) \
-             || PYTHON_VERSION_MAJOR > 3 )
-    // Python 3.8 switched to Windows 8+ API, we do not support Windows 7 and will not
-    // attempt to hack around it. A normal user will never get here because the Python DLL
-    // is missing dependencies - and because it is not dynamically loaded, KiCad will not even
-    // start without patching Python or its WinAPI dependency. This is just to create a nag dialog
-    // for those who run patched Python and prevent them from submitting bug reports.
-    return !IsWindows8OrGreater();
-#else
-    return false;
-#endif
-}
-
-
 bool KIPLATFORM::APP::RegisterApplicationRestart( const wxString& aCommandLine )
 {
     // Command line arguments with spaces require quotes.
@@ -257,6 +240,18 @@ void KIPLATFORM::APP::ForceTimerMessagesToBeCreatedIfNecessary()
 void KIPLATFORM::APP::AddDynamicLibrarySearchPath( const wxString& aPath )
 {
     SetDllDirectory( aPath.c_str() );
+}
+
+
+bool KIPLATFORM::APP::ProcessHasWindow( long aPid )
+{
+    return false;
+}
+
+
+bool KIPLATFORM::APP::ActivateProcess( long aPid )
+{
+    return false;
 }
 
 

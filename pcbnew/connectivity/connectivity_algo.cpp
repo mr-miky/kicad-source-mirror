@@ -82,6 +82,11 @@ bool CN_CONNECTIVITY_ALGO::Remove( BOARD_ITEM* aItem )
         }
         break;
 
+    // Removal moves its items to no net unseen, so search the net again to drop its airlines
+    case PCB_NETINFO_T:
+        MarkNetAsDirty( static_cast<NETINFO_ITEM*>( aItem )->GetNetCode() );
+        break;
+
     default:
         return false;
     }
@@ -137,9 +142,6 @@ bool CN_CONNECTIVITY_ALGO::Add( BOARD_ITEM* aItem )
 
     case PCB_FOOTPRINT_T:
     {
-        if( static_cast<FOOTPRINT*>( aItem )->GetAttributes() & FP_JUST_ADDED )
-            return false;
-
         for( PAD* pad : static_cast<FOOTPRINT*>( aItem )->Pads() )
         {
             if( !pad->IsOnCopperLayer() )
@@ -158,12 +160,6 @@ bool CN_CONNECTIVITY_ALGO::Add( BOARD_ITEM* aItem )
     {
         if( !aItem->IsOnCopperLayer() )
             return false;
-
-        if( FOOTPRINT* fp = aItem->GetParentFootprint() )
-        {
-            if( fp->GetAttributes() & FP_JUST_ADDED )
-                return false;
-        }
 
         if( alreadyAdded( aItem ) )
             return false;

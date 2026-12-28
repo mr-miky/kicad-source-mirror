@@ -3973,14 +3973,17 @@ void BOARD::ResetNetHighLight()
 
 void BOARD::SetHighLightNet( int aNetCode, bool aMulti )
 {
-    bool already = m_highLight.m_netCodes.count( aNetCode );
+    std::set<int>& codes = m_highLight.m_netCodes;
 
-    if( !already )
+    // A single net replaces a multi-net highlight even when it is one of its nets
+    const bool unchanged = aMulti ? codes.contains( aNetCode ) : codes.size() == 1 && codes.contains( aNetCode );
+
+    if( !unchanged )
     {
         if( !aMulti )
-            m_highLight.m_netCodes.clear();
+            codes.clear();
 
-        m_highLight.m_netCodes.insert( aNetCode );
+        codes.insert( aNetCode );
         InvokeListeners( &BOARD_LISTENER::OnBoardHighlightNetChanged, *this );
     }
 }
@@ -4100,37 +4103,6 @@ bool BOARD::cmp_items::operator()( const BOARD_ITEM* a, const BOARD_ITEM* b ) co
 }
 
 
-bool BOARD::cmp_zones::operator()( const ZONE* aFirst, const ZONE* aSecond ) const
-{
-    if( aFirst->GetLayerSet() != aSecond->GetLayerSet() )
-        return aFirst->GetLayerSet().Seq() < aSecond->GetLayerSet().Seq();
-
-    if( aFirst->IsTeardropArea() != aSecond->IsTeardropArea() )
-        return aSecond->IsTeardropArea();
-
-    // The file keeps no teardrop UUID, and a load and a refill give the same teardrop different ones
-    if( aFirst->IsTeardropArea() )
-    {
-        const SHAPE_POLY_SET* first = aFirst->Outline();
-        const SHAPE_POLY_SET* second = aSecond->Outline();
-
-        if( first->TotalVertices() != second->TotalVertices() )
-            return first->TotalVertices() < second->TotalVertices();
-
-        for( int ii = 0; ii < first->TotalVertices(); ++ii )
-        {
-            if( int cmp = LexicographicalCompare( first->CVertex( ii ), second->CVertex( ii ) ) )
-                return cmp < 0;
-        }
-    }
-
-    if( aFirst->m_Uuid != aSecond->m_Uuid )
-        return aFirst->m_Uuid < aSecond->m_Uuid;
-
-    return aFirst < aSecond;
-}
-
-
 bool BOARD::cmp_drawings::operator()( const BOARD_ITEM* aFirst, const BOARD_ITEM* aSecond ) const
 {
     if( aFirst->Type() != aSecond->Type() )
@@ -4194,7 +4166,8 @@ bool BOARD::cmp_drawings::operator()( const BOARD_ITEM* aFirst, const BOARD_ITEM
 
 
 void BOARD::ConvertBrdLayerToPolygonalContours( PCB_LAYER_ID aLayer, SHAPE_POLY_SET& aOutlines,
-                                                KIGFX::RENDER_SETTINGS* aRenderSettings ) const
+                                                KIGFX::RENDER_SETTINGS* aRenderSettings,
+                                                const std::function<bool( const BOARD_ITEM& )>& aFPItemFilter ) const
 {
     int maxError = GetDesignSettings().m_MaxError;
 
@@ -4216,7 +4189,8 @@ void BOARD::ConvertBrdLayerToPolygonalContours( PCB_LAYER_ID aLayer, SHAPE_POLY_
 
         footprint->TransformFPShapesToPolySet( aOutlines, aLayer, 0, maxError, ERROR_INSIDE, true, /* include text */
                                                true,                                               /* include shapes */
-                                               false /* include private items */ );
+                                               false, /* include private items */
+                                               aFPItemFilter );
 
         for( const ZONE* zone : footprint->Zones() )
         {

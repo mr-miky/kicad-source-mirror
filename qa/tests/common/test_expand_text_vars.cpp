@@ -72,6 +72,19 @@ struct ExpandTextVarsFixture
 
 BOOST_FIXTURE_TEST_SUITE( ExpandTextVarsTests, ExpandTextVarsFixture )
 
+BOOST_AUTO_TEST_CASE( GeneratedFieldNames )
+{
+    BOOST_CHECK( IsGeneratedField( wxS( "${NET_NAME(1)}" ) ) );
+    BOOST_CHECK( IsGeneratedField( wxS( "${PIN_NAME(A1)}" ) ) );
+    BOOST_CHECK( IsGeneratedField( wxS( "${PROPERTY.Position_X}" ) ) );
+    BOOST_CHECK( IsGeneratedField( wxS( "@{${X}+${Y}}" ) ) );
+
+    BOOST_CHECK( !IsGeneratedField( wxS( "Net ${NET_NAME(1)}" ) ) );
+    BOOST_CHECK( !IsGeneratedField( wxS( "${NET_NAME(1)}${NET_NAME(2)}" ) ) );
+    BOOST_CHECK( !IsGeneratedField( wxS( "${NET_NAME(1}" ) ) );
+}
+
+
 BOOST_AUTO_TEST_CASE( AssertionsRemainAvailableOnlyDuringRuleChecks )
 {
     for( const wxString& prefix : { wxString( "ERC_WARNING" ), wxString( "ERC_ERROR" ),
@@ -226,6 +239,29 @@ BOOST_AUTO_TEST_CASE( ForwardSlashBeforeVariableExpands )
     wxString result = ExpandTextVars( wxT( "subdir/${VAR}_file.txt" ), &resolver, INTERNAL );
 
     BOOST_CHECK( result == wxT( "subdir/value_file.txt" ) );
+}
+
+
+// Issue 25808: a brace in a quoted string is string content, so it must not end the expression.
+// The quote that carries the inch unit is not a string at all and must stay with its number.
+BOOST_AUTO_TEST_CASE( QuotedBraceDoesNotEndMathExpression )
+{
+    const wxString unchanged[] = { wxT( "@{\"{\"}" ),
+                                   wxT( "@{\"}\"}" ),
+                                   wxT( "@{'{'}" ),
+                                   wxT( "Prefix @{\"{\"} suffix" ),
+                                   wxT( "@{\"\\\\\"} @{\"{\"}" ),
+                                   wxT( "@{upper(\"x{y\")}" ),
+                                   wxT( "@{1\"}" ),
+                                   wxT( "@{2\" + 1mm}" ),
+                                   wxT( "@{2\"} and @{3mm}" ),
+                                   wxT( "@{\"abc}" ) };
+
+    for( const wxString& text : unchanged )
+        BOOST_CHECK_EQUAL( ExpandTextVars( text, &resolver, INTERNAL ), text );
+
+    BOOST_CHECK_EQUAL( ExpandTextVars( wxT( "@{concat(\"{\", ${X})}" ), &resolver, INTERNAL ),
+                       wxString( wxT( "@{concat(\"{\", 5)}" ) ) );
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -494,6 +530,28 @@ BOOST_AUTO_TEST_CASE( UndefinedReferenceLeavesLiteralMarker )
 
     wxString expanded = ExpandEnvVarSubstitutions( wxS( "${KICAD_QA_OUTER}" ), nullptr );
     BOOST_CHECK_EQUAL( expanded, "${KICAD_QA_INNER}/templates" );
+}
+
+
+BOOST_AUTO_TEST_CASE( UnresolvedTokenAtEndLeftLiteral )
+{
+    BOOST_CHECK_EQUAL( ExpandEnvVarSubstitutions( wxS( "\\\\fileserver\\c$" ), nullptr ), "\\\\fileserver\\c$" );
+    BOOST_CHECK_EQUAL( ExpandEnvVarSubstitutions( wxS( "/usr/share/kicad/symbols/${" ), nullptr ),
+                       "/usr/share/kicad/symbols/${" );
+
+    KI_TEST::SCOPED_PROCESS_ENV_VAR alias( wxS( "KICAD_SYMBOL_DIR" ), std::nullopt );
+    KI_TEST::SCOPED_PROCESS_ENV_VAR current( ENV_VAR::GetVersionedEnvVarName( wxS( "SYMBOL_DIR" ) ), std::nullopt );
+
+    BOOST_CHECK_EQUAL( ExpandEnvVarSubstitutions( wxS( "$KICAD_SYMBOL_DIR/Device.kicad_sym" ), nullptr ),
+                       "$KICAD_SYMBOL_DIR/Device.kicad_sym" );
+}
+
+
+BOOST_AUTO_TEST_CASE( RuleMarkerPassesThrough )
+{
+    BOOST_CHECK_EQUAL( ExpandEnvVarSubstitutions( wxS( "prefix ${DRC_WARNING embedded_warning} suffix" ), nullptr ),
+                       "prefix ${DRC_WARNING embedded_warning} suffix" );
+    BOOST_CHECK_EQUAL( ExpandEnvVarSubstitutions( wxS( "Fill in: ${DRC_ERROR" ), nullptr ), "Fill in: ${DRC_ERROR" );
 }
 
 

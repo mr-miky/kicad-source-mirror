@@ -24,56 +24,19 @@
 #include <mdw/mdw_lock_tracker.h>
 #include <mdw/client/mdw_events.h>
 
-#include <nlohmann/json.hpp>
-
 #include <algorithm>
-
-#include <wx/datetime.h>
 
 
 namespace
 {
 
-/// The lock an ITEM_LOCKED event names, with each field its payload carries overriding the envelope's guess
+/// The lock an ITEM_LOCKED event takes
 MDW_LOCK_INFO lockOf( const MDW_EVENT& aEvent )
 {
-    MDW_LOCK_INFO info;
+    // Without its lock the holder is unknown, since the envelope names only who sent the event
+    MDW_LOCK_INFO info = aEvent.lock.value_or( MDW_LOCK_INFO() );
+
     info.is_locked = true;
-    info.owner_id = aEvent.client_identity;
-    info.owner_display_name = aEvent.client_identity;
-    info.locked_by_me = aEvent.from_this_client;
-
-    nlohmann::json payload = nlohmann::json::parse( aEvent.payload.utf8_string(), nullptr, false );
-
-    if( !payload.is_object() )
-        return info;
-
-    auto text = [&]( const char* aKey, wxString& aField )
-    {
-        if( auto it = payload.find( aKey ); it != payload.end() && it->is_string() )
-            aField = wxString::FromUTF8( it->get<std::string>() );
-    };
-
-    auto flag = [&]( const char* aKey, bool& aField )
-    {
-        if( auto it = payload.find( aKey ); it != payload.end() && it->is_boolean() )
-            aField = it->get<bool>();
-    };
-
-    text( "owner_id", info.owner_id );
-    text( "owner_display_name", info.owner_display_name );
-
-    // The backend judges ownership by user, so a lock taken from another of our clients is still ours
-    flag( "locked_by_me", info.locked_by_me );
-    flag( "advisory", info.advisory );
-
-    if( auto it = payload.find( "lock_timestamp_unix" ); it != payload.end() && it->is_number_integer() )
-    {
-        // Zero is the protocol's absent timestamp, as for GetLockInfo
-        if( std::int64_t since = it->get<std::int64_t>(); since != 0 )
-            info.lock_timestamp = wxDateTime( static_cast<time_t>( since ) );
-    }
-
     return info;
 }
 
@@ -97,33 +60,6 @@ std::uint64_t MDW_LOCK_TRACKER::generationOf( const wxString& aItemId ) const
     auto it = m_changed.find( aItemId );
 
     return std::max( m_snapshot, it == m_changed.end() ? 0 : it->second );
-}
-
-
-std::uint64_t MDW_LOCK_TRACKER::Generation( const wxString& aItemId ) const
-{
-    std::lock_guard<std::mutex> lock( m_mutex );
-
-    return generationOf( aItemId );
-}
-
-
-bool MDW_LOCK_TRACKER::SetIfUnchanged( const wxString& aItemId, const MDW_LOCK_INFO& aInfo,
-                                       std::uint64_t aGeneration )
-{
-    std::lock_guard<std::mutex> lock( m_mutex );
-
-    if( generationOf( aItemId ) != aGeneration )
-        return false;
-
-    m_changed[aItemId] = ++m_clock;
-
-    if( aInfo.is_locked )
-        m_locks[aItemId] = aInfo;
-    else
-        m_locks.erase( aItemId );
-
-    return true;
 }
 
 

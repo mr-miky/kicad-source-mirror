@@ -23,8 +23,8 @@
 #include <algorithm>
 #include <set>
 
-namespace mdw = kiapi::mdw;
-namespace ws = kiapi::workspace;
+namespace mdw = kicad::mdw;
+namespace ws = kicad::mdw;
 
 
 namespace
@@ -292,6 +292,7 @@ void serveRevisions( MDW_BACKEND_SERVER& aServer, const MDW_LIFECYCLE_HOOKS& aHo
 
                             aReply.set_hold( source.hold );
                             aReply.set_holder( source.holder );
+                            aReply.set_hold_message( source.hold_message );
                             return MdwOk();
                         } );
             } );

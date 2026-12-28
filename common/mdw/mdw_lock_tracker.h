@@ -49,12 +49,6 @@ public:
 
     MDW_LOCK_INFO Get( const wxString& aItemId ) const;
 
-    /// When aItemId last changed, so a slow query can tell its answer went stale.
-    std::uint64_t Generation( const wxString& aItemId ) const;
-
-    /// Store a queried lock only if aItemId has not changed since \a aGeneration was read.
-    bool SetIfUnchanged( const wxString& aItemId, const MDW_LOCK_INFO& aInfo, std::uint64_t aGeneration );
-
     /// The clock to pass to ReplaceAll() for a query about to start.
     std::uint64_t Clock() const;
 
@@ -68,8 +62,8 @@ public:
     /// Read free items as free from now on, for a backend whose events are its only report of locks.
     void TrustEvents();
 
-    /// Fold an accepted backend lock or unlock event into the tracked state. A lock event's
-    /// payload, when it parses, names the owner; otherwise the envelope's client identity does.
+    /// Fold an accepted backend lock or unlock event into the tracked state. A lock event without its lock names no
+    /// holder, and never this user.
     void ApplyEvent( const MDW_EVENT& aEvent );
 
 private:

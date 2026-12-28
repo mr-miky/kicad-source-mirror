@@ -28,6 +28,9 @@
 #include <pcbnew_utils/board_test_utils.h>
 
 #include <board.h>
+#include <footprint.h>
+#include <pad.h>
+#include <pcb_text.h>
 #include <connectivity/connectivity_data.h>
 #include <drc/drc_exclusion.h>
 #include <drc/drc_item.h>
@@ -43,6 +46,7 @@
 #include <api/board/board_commands.pb.h>
 #include <api/board/board_rules.pb.h>
 #include <api/board/board_tasks.pb.h>
+#include <api/common/capabilities.pb.h>
 #include <api/common/commands/editor_commands.pb.h>
 #include <api/common/envelope.pb.h>
 #include <api/common/tasks.pb.h>
@@ -785,8 +789,8 @@ BOOST_AUTO_TEST_CASE( DrcExclusionDropsMarkerReportFields )
     drcItem->SetItems( KIID( "12345678-1234-1234-1234-123456789abc" ),
                        KIID( "87654321-4321-4321-4321-cba987654321" ) );
 
-    DRC_RULE rule( wxS( "custom clearance" ) );
-    drcItem->SetViolatingRule( &rule );
+    auto rule = std::make_shared<DRC_RULE>( wxS( "custom clearance" ) );
+    drcItem->SetViolatingRule( rule.get() );
 
     PCB_MARKER* marker = new PCB_MARKER( drcItem, VECTOR2I( 1000, 1000 ) );
     board->Add( marker );
@@ -814,6 +818,197 @@ BOOST_AUTO_TEST_CASE( DrcExclusionDropsMarkerReportFields )
     BOOST_CHECK( roundTrippedMsg.violating_rule().empty() );
     BOOST_CHECK( roundTrippedMsg.description().empty() );
     BOOST_CHECK( !roundTrippedMsg.excluded() );
+}
+
+
+BOOST_AUTO_TEST_CASE( FootprintCoordinatesCapability )
+{
+    BOARD* board = loadBoard( wxS( "api_kitchen_sink" ) );
+
+    FOOTPRINT* footprint = nullptr;
+    PAD*       pad = nullptr;
+
+    for( FOOTPRINT* candidate : board->Footprints() )
+    {
+        if( !candidate->Pads().empty() && candidate->GetPosition() != VECTOR2I( 0, 0 ) )
+        {
+            footprint = candidate;
+            pad = candidate->Pads().front();
+            break;
+        }
+    }
+
+    BOOST_REQUIRE( footprint && pad );
+    BOOST_REQUIRE( pad->GetPosition() != pad->GetLibraryPosition() );
+
+    auto getFootprint = [&]( bool aLocalCoordinates )
+    {
+        kiapi::common::commands::GetItems command;
+        *command.mutable_header()->mutable_document() = makeBoardDocument( *board );
+        command.add_types( kiapi::common::types::KiCadObjectType::KOT_PCB_FOOTPRINT );
+
+        kiapi::common::ApiRequest request;
+        request.mutable_header()->set_client_name( "kicad.qa" );
+
+        if( aLocalCoordinates )
+        {
+            request.mutable_header()->add_client_capabilities(
+                    kiapi::common::capabilities::ApiCapability::AC_FOOTPRINT_DEFINITION_LOCAL_COORDINATES );
+        }
+
+        BOOST_REQUIRE( request.mutable_message()->PackFrom( command ) );
+
+        API_HANDLER_PCB handler( m_context );
+        API_RESULT      result = handler.Handle( request );
+        BOOST_REQUIRE( result.has_value() );
+
+        kiapi::common::commands::GetItemsResponse response;
+        BOOST_REQUIRE( result->message().UnpackTo( &response ) );
+
+        for( const google::protobuf::Any& item : response.items() )
+        {
+            kiapi::board::types::FootprintInstance proto;
+
+            if( !item.UnpackTo( &proto ) || proto.id().value() != footprint->m_Uuid.AsStdString() )
+                continue;
+
+            for( const google::protobuf::Any& child : proto.definition().items() )
+            {
+                kiapi::board::types::Pad padProto;
+
+                if( child.UnpackTo( &padProto ) && padProto.id().value() == pad->m_Uuid.AsStdString() )
+                    return VECTOR2I( padProto.position().x_nm(), padProto.position().y_nm() );
+            }
+        }
+
+        BOOST_FAIL( "requested footprint and pad were not returned" );
+        return VECTOR2I();
+    };
+
+    BOOST_CHECK_EQUAL( getFootprint( false ), pad->GetPosition() );
+    BOOST_CHECK_EQUAL( getFootprint( true ), pad->GetLibraryPosition() );
+}
+
+
+BOOST_AUTO_TEST_CASE( UpdateFootprintUsesLocalCoordinatesWhenNegotiated )
+{
+    BOARD* board = loadBoard( wxS( "api_kitchen_sink" ) );
+
+    FOOTPRINT* footprint = nullptr;
+    PAD*       pad = nullptr;
+
+    for( FOOTPRINT* candidate : board->Footprints() )
+    {
+        if( !candidate->Pads().empty() && candidate->GetPosition() != VECTOR2I( 0, 0 ) )
+        {
+            footprint = candidate;
+            pad = candidate->Pads().front();
+            break;
+        }
+    }
+
+    BOOST_REQUIRE( footprint && pad );
+
+    const KIID     footprintId = footprint->m_Uuid;
+    const KIID     padId = pad->m_Uuid;
+    const VECTOR2I localPosition = pad->GetLibraryPosition();
+
+    kiapi::board::types::FootprintInstance proto;
+    google::protobuf::Any                any;
+    footprint->Serialize( any, true );
+    BOOST_REQUIRE( any.UnpackTo( &proto ) );
+
+    proto.mutable_orientation()->set_value_degrees( 90.0 );
+    BOOST_REQUIRE( any.PackFrom( proto ) );
+
+    kiapi::common::commands::UpdateItems command;
+    *command.mutable_header()->mutable_document() = makeBoardDocument( *board );
+    command.add_items()->CopyFrom( any );
+
+    kiapi::common::ApiRequest request;
+    request.mutable_header()->set_client_name( "kicad.qa" );
+    request.mutable_header()->add_client_capabilities(
+            kiapi::common::capabilities::ApiCapability::AC_FOOTPRINT_DEFINITION_LOCAL_COORDINATES );
+    BOOST_REQUIRE( request.mutable_message()->PackFrom( command ) );
+
+    API_HANDLER_PCB handler( m_context );
+    API_RESULT      result = handler.Handle( request );
+    BOOST_REQUIRE( result.has_value() );
+
+    kiapi::common::commands::UpdateItemsResponse response;
+    BOOST_REQUIRE( result->message().UnpackTo( &response ) );
+    BOOST_REQUIRE_EQUAL( response.updated_items_size(), 1 );
+    BOOST_REQUIRE_EQUAL( response.updated_items( 0 ).status().code(), kiapi::common::commands::ISC_OK );
+
+    FOOTPRINT* updated = nullptr;
+
+    for( FOOTPRINT* candidate : board->Footprints() )
+    {
+        if( candidate->m_Uuid == footprintId )
+            updated = candidate;
+    }
+
+    BOOST_REQUIRE( updated );
+    BOOST_CHECK_EQUAL( updated->GetOrientationDegrees(), 90.0 );
+
+    PAD* updatedPad = nullptr;
+
+    for( PAD* candidate : updated->Pads() )
+    {
+        if( candidate->m_Uuid == padId )
+            updatedPad = candidate;
+    }
+
+    BOOST_REQUIRE( updatedPad );
+    BOOST_CHECK_EQUAL( updatedPad->GetLibraryPosition(), localPosition );
+    BOOST_CHECK_EQUAL( updatedPad->GetPosition(), updated->GetTransform().Apply( localPosition ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( UpdateFootprintTextKeepsPlacement )
+{
+    BOARD* board = loadBoard( wxS( "orientation_drc" ) );
+
+    PCB_TEXT* text = nullptr;
+
+    for( FOOTPRINT* fp : board->Footprints() )
+    {
+        if( fp->GetOrientation() != ANGLE_90 )
+            continue;
+
+        for( BOARD_ITEM* item : fp->GraphicalItems() )
+        {
+            if( item->Type() == PCB_TEXT_T )
+                text = static_cast<PCB_TEXT*>( item );
+        }
+    }
+
+    BOOST_REQUIRE( text );
+
+    const VECTOR2I  position = text->GetPosition();
+    const EDA_ANGLE angle = text->GetTextAngle();
+
+    kiapi::common::commands::UpdateItems command;
+    *command.mutable_header()->mutable_document() = makeBoardDocument( *board );
+    text->Serialize( *command.add_items() );
+
+    kiapi::common::ApiRequest request;
+    request.mutable_header()->set_client_name( "kicad.qa" );
+    BOOST_REQUIRE( request.mutable_message()->PackFrom( command ) );
+
+    API_HANDLER_PCB handler( m_context );
+    API_RESULT      result = handler.Handle( request );
+
+    BOOST_REQUIRE( result.has_value() );
+
+    kiapi::common::commands::UpdateItemsResponse response;
+    BOOST_REQUIRE( result->message().UnpackTo( &response ) );
+    BOOST_REQUIRE_EQUAL( response.updated_items_size(), 1 );
+    BOOST_REQUIRE_EQUAL( response.updated_items( 0 ).status().code(), kiapi::common::commands::ISC_OK );
+
+    // Sending a text back unchanged must not move it
+    BOOST_CHECK_EQUAL( text->GetPosition(), position );
+    BOOST_CHECK_EQUAL( text->GetTextAngle().AsDegrees(), angle.AsDegrees() );
 }
 
 

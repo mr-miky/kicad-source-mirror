@@ -27,13 +27,11 @@
 #include <mdw/mdw_proto_convert.h>
 #include <mdw_runtime/mdw_backend_server.h>
 
-#include <api/mdw/backend_base.pb.h>
+#include <kicad/mdw/backend_base.pb.h>
 
 #include <kinng.h>
 
 #include <string>
-
-#include <wx/intl.h>
 
 
 MDW_BACKEND::MDW_BACKEND( const std::string& aControlUrl, const wxString& aChannelToken ) :
@@ -98,7 +96,7 @@ static MDW_TRANSPORT_RESULT toTransportResult( const KINNG_REQUEST_CLIENT::RESUL
 }
 
 
-std::uint64_t MDW_BACKEND::send( const kiapi::mdw::MdwRequest& aEnvelope, int aTimeoutMs,
+std::uint64_t MDW_BACKEND::send( const kicad::mdw::MdwRequest& aEnvelope, int aTimeoutMs,
                                  std::function<void( const MDW_TRANSPORT_RESULT& )> aOnReply, MDW_SEND_ORDER* aSent )
 {
     return m_client->Request(
@@ -115,7 +113,7 @@ std::uint64_t MDW_BACKEND::send( const kiapi::mdw::MdwRequest& aEnvelope, int aT
 }
 
 
-MDW_TRANSPORT_RESULT MDW_BACKEND::sendSync( const kiapi::mdw::MdwRequest& aEnvelope, int aTimeoutMs,
+MDW_TRANSPORT_RESULT MDW_BACKEND::sendSync( const kicad::mdw::MdwRequest& aEnvelope, int aTimeoutMs,
                                           MDW_SEND_ORDER* aSent )
 {
     return toTransportResult( m_client->RequestSync( aEnvelope.SerializeAsString(), aTimeoutMs,
@@ -127,7 +125,7 @@ MDW_TRANSPORT_RESULT MDW_BACKEND::sendSync( const kiapi::mdw::MdwRequest& aEnvel
 }
 
 
-bool MDW_BACKEND::makeEnvelope( const google::protobuf::Message& aPayload, kiapi::mdw::MdwRequest& aEnvelope )
+bool MDW_BACKEND::makeEnvelope( const google::protobuf::Message& aPayload, kicad::mdw::MdwRequest& aEnvelope )
 {
     aEnvelope.set_channel_token( MdwToUtf8( m_channelToken ) );
     aEnvelope.set_request_id( std::to_string( ++m_requestSeq ) );
@@ -136,16 +134,27 @@ bool MDW_BACKEND::makeEnvelope( const google::protobuf::Message& aPayload, kiapi
 }
 
 
-bool MDW_BACKEND::Handshake( kiapi::mdw::Hello aHello, int aTimeoutMs )
+MDW_RESULT MDW_BACKEND::Handshake( kicad::mdw::Hello aHello, int aTimeoutMs, bool* aAnswered )
 {
-    kiapi::mdw::Hello& hello = aHello;
+    kicad::mdw::Hello& hello = aHello;
     hello.mutable_protocol_version()->set_major( MDW_PROTOCOL_VERSION_MAJOR );
     hello.mutable_protocol_version()->set_minor( MDW_PROTOCOL_VERSION_MINOR );
 
-    kiapi::mdw::HelloReply reply;
+    kicad::mdw::HelloReply reply;
+    MDW_RESULT             result = CallSync( hello, reply, aTimeoutMs, nullptr, aAnswered );
 
-    if( !CallSync( hello, reply, aTimeoutMs ).IsOk() )
-        return false;
+    if( !result.IsOk() )
+        return result;
+
+    // Nothing else in a reply from another major can be read as this protocol's
+    if( const kicad::mdw::Version& peer = reply.protocol_version(); peer.major() != MDW_PROTOCOL_VERSION_MAJOR )
+    {
+        return MDW_RESULT::Fail( MDW_ERROR_CODE::PROTOCOL,
+                                 wxString::Format( _( "The workspace backend speaks protocol %u.%u and this KiCad "
+                                                      "speaks %u.%u. Install the backend built for this KiCad." ),
+                                                   peer.major(), peer.minor(), MDW_PROTOCOL_VERSION_MAJOR,
+                                                   MDW_PROTOCOL_VERSION_MINOR ) );
+    }
 
     m_info = MdwToStruct( reply.backend_info() );
 
@@ -156,16 +165,16 @@ bool MDW_BACKEND::Handshake( kiapi::mdw::Hello aHello, int aTimeoutMs )
         // Credentials are keyed by the realm, so a backend can neither widen it nor name another server's
         m_authChallenge->realm =
                 MDW_CREDENTIALS::BoundRealm( m_authChallenge->realm, MdwFromUtf8( hello.workspace().locator() ),
-                                             MdwFromUtf8( hello.workspace().local_root() ) );
+                                             m_serverScheme, m_bindsProjectRepository );
     }
 
     commitCapabilities( reply.capabilities() );
 
-    return true;
+    return result;
 }
 
 
-void MDW_BACKEND::commitCapabilities( const kiapi::workspace::Capabilities& aCapabilities )
+void MDW_BACKEND::commitCapabilities( const kicad::mdw::Capabilities& aCapabilities )
 {
     std::lock_guard<std::mutex> lock( m_descriptorMutex );
     m_capabilities = MdwToStruct( aCapabilities );
@@ -174,17 +183,13 @@ void MDW_BACKEND::commitCapabilities( const kiapi::workspace::Capabilities& aCap
 
 MDW_RESULT MDW_BACKEND::CheckConnection( int aTimeoutMs, MDW_ACCOUNT* aAccount, MDW_SEND_ORDER* aSent )
 {
-    kiapi::mdw::CheckConnectionRequest request;
-    kiapi::mdw::CheckConnectionReply   reply;
+    kicad::mdw::CheckConnectionRequest request;
+    kicad::mdw::CheckConnectionReply   reply;
     MDW_RESULT                         result = CallSync( request, reply, aTimeoutMs, aSent );
 
     // A backend from before CheckConnection never contacted its server, whatever it answers
     if( result.error == MDW_ERROR_CODE::NOT_SUPPORTED )
-    {
-        return MDW_RESULT::Fail( MDW_ERROR_CODE::PROTOCOL,
-                                 _( "The workspace backend is too old for this version of KiCad. "
-                                    "Reinstall or rebuild it." ) );
-    }
+        return MDW_RESULT::Fail( MDW_ERROR_CODE::BACKEND_TOO_OLD );
 
     if( result.IsOk() && aAccount )
         *aAccount = MdwToStruct( reply.account() );
@@ -212,8 +217,8 @@ bool MDW_BACKEND::RefreshCapabilities( int aTimeoutMs )
     // A refresh that read before a login must not commit after the one that read after it
     std::lock_guard<std::mutex> refresh( m_refreshMutex );
 
-    kiapi::mdw::GetCapabilitiesRequest request;
-    kiapi::mdw::GetCapabilitiesReply   reply;
+    kicad::mdw::GetCapabilitiesRequest request;
+    kicad::mdw::GetCapabilitiesReply   reply;
 
     if( !CallSync( request, reply, aTimeoutMs ).IsOk() )
         return false;
@@ -223,7 +228,7 @@ bool MDW_BACKEND::RefreshCapabilities( int aTimeoutMs )
 }
 
 
-bool MDW_BACKEND::tooLarge( const kiapi::mdw::MdwRequest& aEnvelope )
+bool MDW_BACKEND::tooLarge( const kicad::mdw::MdwRequest& aEnvelope )
 {
     return aEnvelope.ByteSizeLong() > MDW_CONTROL_MAX_BYTES;
 }
@@ -231,8 +236,8 @@ bool MDW_BACKEND::tooLarge( const kiapi::mdw::MdwRequest& aEnvelope )
 
 bool MDW_BACKEND::Ping( int aTimeoutMs )
 {
-    kiapi::mdw::PingRequest request;
-    kiapi::mdw::PingReply   reply;
+    kicad::mdw::PingRequest request;
+    kicad::mdw::PingReply   reply;
 
     return CallSync( request, reply, aTimeoutMs ).IsOk();
 }
@@ -250,8 +255,8 @@ void MDW_BACKEND::Cancel( const CALL& aCall )
 
 void MDW_BACKEND::cancelServing( const std::string& aRequestId )
 {
-    kiapi::mdw::CancelRequestRequest request;
-    kiapi::mdw::MdwRequest           envelope;
+    kicad::mdw::CancelRequestRequest request;
+    kicad::mdw::MdwRequest           envelope;
 
     request.set_request_id( aRequestId );
 
@@ -266,8 +271,8 @@ void MDW_BACKEND::cancelServing( const std::string& aRequestId )
 
 void MDW_BACKEND::Bye( int aTimeoutMs )
 {
-    kiapi::mdw::ByeRequest request;
-    kiapi::mdw::MdwRequest envelope;
+    kicad::mdw::ByeRequest request;
+    kicad::mdw::MdwRequest envelope;
 
     // A backend that already exited never answers, so waiting for the reply would cost the whole timeout
     if( makeEnvelope( request, envelope ) )

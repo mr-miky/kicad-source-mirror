@@ -140,9 +140,33 @@ int SCH_TABLECELL::GetColumn() const
 }
 
 
+// Column names run A to Z, then AA, AB and so on.
+static wxString columnName( int aColumn )
+{
+    wxString name;
+
+    for( int index = aColumn; index >= 0; index = index / 26 - 1 )
+        name.Prepend( wxUniChar( 'A' + index % 26 ) );
+
+    return name;
+}
+
+
+bool SCH_TABLECELL::IsLocked() const
+{
+    if( const SCH_TABLE* table = static_cast<const SCH_TABLE*>( GetParent() ) )
+    {
+        if( table->IsLocked() )
+            return true;
+    }
+
+    return SCH_ITEM::IsLocked();
+}
+
+
 wxString SCH_TABLECELL::GetAddr() const
 {
-    return wxString::Format( wxT( "%c%d" ), 'A' + GetColumn() % 26, GetRow() );
+    return columnName( GetColumn() ) + wxString::Format( wxT( "%d" ), GetRow() );
 }
 
 
@@ -290,8 +314,7 @@ wxString SCH_TABLECELL::GetShownText( const RENDER_SETTINGS* aSettings, const SC
                         wxString cellAddr;
                         if( targetRow >= 0 && targetCol >= 0 )
                         {
-                            char colLetter = 'A' + ( targetCol % 26 );
-                            cellAddr = wxString::Format( wxT( "%c%d" ), colLetter, targetRow );
+                            cellAddr = columnName( targetCol ) + wxString::Format( wxT( "%d" ), targetRow );
                         }
                         else
                         {

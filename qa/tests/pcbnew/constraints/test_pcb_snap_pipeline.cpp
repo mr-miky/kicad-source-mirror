@@ -348,6 +348,25 @@ BOOST_FIXTURE_TEST_CASE( DisabledSnapUsesCursorWhenGridDisabled, PCB_SNAP_FIXTUR
 }
 
 
+BOOST_FIXTURE_TEST_CASE( DiagonalAngleBranchGridsTheProjectedPoint, PCB_SNAP_FIXTURE )
+{
+    // Shift in the point editor drops object snaps, which leaves the angle branch and the grid
+    helper->SetSnap( false );
+    helper->SetUseGrid( true );
+    helper->SetAngleRestriction( VECTOR2I( 0, 0 ), 45.0 );
+
+    SNAP_RESULT result = helper->ResolveSnap( { 7 * MM, 3 * MM }, LSET::AllLayersMask() );
+
+    BOOST_CHECK_EQUAL( result.position, VECTOR2I( 5 * MM, 5 * MM ) );
+
+    // Grid snapping Never leaves the helper's grid flag set
+    options.m_gridSnapping = KIGFX::GRID_SNAPPING::NEVER;
+    result = helper->ResolveSnap( { 7 * MM, 3200000 }, LSET::AllLayersMask() );
+
+    BOOST_CHECK_EQUAL( result.position, VECTOR2I( 5100000, 5100000 ) );
+}
+
+
 BOOST_FIXTURE_TEST_CASE( TrackEndpointWinsOverGrid, PCB_SNAP_FIXTURE )
 {
     PCB_TRACK*                                track = AddTrack( { 1410000, 1590000 }, { 4 * MM, 1590000 } );
@@ -378,6 +397,18 @@ BOOST_FIXTURE_TEST_CASE( IntrinsicAnchorWinsOverConstructionLine, PCB_SNAP_FIXTU
     SNAP_RESULT result = helper->ResolveSnap( cursor, LSET( { F_Cu } ) );
     BOOST_CHECK_EQUAL( result.position, track->GetStart() );
     BOOST_CHECK_EQUAL( helper->GetSnapped(), track );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( DiagonalSnapLineIgnoresGridWhenGridDisabled, PCB_SNAP_FIXTURE )
+{
+    helper->SetUseGrid( false );
+    helper->SetSnapLineDirections( { { 1, 1 } } );
+    helper->SetSnapLineOrigin( { 0, 0 } );
+
+    SNAP_RESULT result = helper->ResolveSnap( { 1400000, 1410000 }, LSET( { F_Cu } ) );
+
+    BOOST_CHECK_EQUAL( result.position, VECTOR2I( 1405000, 1405000 ) );
 }
 
 
@@ -808,6 +839,48 @@ BOOST_FIXTURE_TEST_CASE( RectangleInteriorDoesNotCaptureCursor, PCB_SNAP_FIXTURE
     SNAP_RESULT result = helper->ResolveSnap( cursor, LSET( { F_SilkS } ) );
 
     BOOST_CHECK_EQUAL( result.position, cursor );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( ChainedSegmentReleasesGuideAtSnapOut, PCB_SNAP_FIXTURE )
+{
+    // The second segment of a chained line, dragged away from the first segment's horizontal guide
+    const VECTOR2I start( pcbIUScale.mmToIU( 152 ), pcbIUScale.mmToIU( 102 ) );
+    PCB_SHAPE*     previous = AddSegment( { pcbIUScale.mmToIU( 140 ), start.y }, start );
+    view.SetCenter( start );
+    helper->SetUseGrid( false );
+
+    helper->ResolveSnap( start, LSET( { F_SilkS } ) );
+    BOOST_REQUIRE_EQUAL( helper->GetSnapped(), previous );
+    helper->SetSkipPoint( start );
+
+    const VECTOR2I end = start + VECTOR2I( helper->SnapRange() * 3, helper->SnapOut() + helper->SnapRange() / 10 );
+    SNAP_RESULT    result;
+
+    for( int step = 1; step <= 12; ++step )
+        result = helper->ResolveSnap( start + ( end - start ) * step / 12, LSET( { F_SilkS } ) );
+
+    BOOST_CHECK_EQUAL( result.position, end );
+}
+
+
+BOOST_FIXTURE_TEST_CASE( AngleBranchRetentionEndsWithItsOrigin, PCB_SNAP_FIXTURE )
+{
+    // A 90 degree corner drag that ends vertical, then a drag of another corner leaning horizontal
+    // by less than the ranking hysteresis
+    const int      px = KiROUND( view.ToWorld( 1.0 ) );
+    const VECTOR2I first( 2 * MM, 2 * MM );
+    const VECTOR2I second = first + VECTOR2I( 0, -27 * px );
+    helper->SetUseGrid( false );
+
+    helper->SetAngleRestriction( first, 90.0 );
+    BOOST_REQUIRE_EQUAL( helper->ResolveSnap( first + VECTOR2I( 2 * px, -27 * px ), LSET( { F_SilkS } ) ).position.x,
+                         first.x );
+
+    helper->SetAngleRestriction( second, 90.0 );
+    SNAP_RESULT result = helper->ResolveSnap( second + VECTOR2I( 6 * px, -3 * px ), LSET( { F_SilkS } ) );
+
+    BOOST_CHECK_EQUAL( result.position.y, second.y );
 }
 
 

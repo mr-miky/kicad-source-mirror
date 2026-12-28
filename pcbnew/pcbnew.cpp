@@ -306,13 +306,19 @@ static float footprintLibraryLoadProgress()
 
 
 /**
- * The footprints placed on the board saved at aFile, read as Release Design checks them, as a JSON array of
- * objects with reference, lib_id and digest. Nothing when the board does not load.
+ * The footprints placed on the board saved at aFile, read as Release Design checks them. A JSON object whose
+ * parts array holds objects with reference, lib_id and digest, and whose files array holds aFile as an object with
+ * its path and written, its std::filesystem::file_time_type count taken just before the open. Nothing when the
+ * board does not load.
  */
 static std::optional<std::string> PcbCollectPlacedParts( const wxString& aFile, PROJECT& aProject,
                                                          PROGRESS_REPORTER* aReporter )
 {
     std::unique_ptr<BOARD> board;
+    std::error_code        ec;
+
+    // Taken before the open, so a write during the load leaves this time older than the file
+    const std::filesystem::file_time_type written = std::filesystem::last_write_time( ToFsPath( aFile ), ec );
 
     try
     {
@@ -336,7 +342,9 @@ static std::optional<std::string> PcbCollectPlacedParts( const wxString& aFile, 
                            { "digest", KICAD_DIFF::FootprintDigest( *footprint ).utf8_string() } } );
     }
 
-    return parts.dump();
+    nlohmann::json file = { { "path", aFile.utf8_string() }, { "written", written.time_since_epoch().count() } };
+
+    return nlohmann::json( { { "parts", std::move( parts ) }, { "files", nlohmann::json::array( { file } ) } } ).dump();
 }
 
 
@@ -733,6 +741,9 @@ static struct IFACE : public KIFACE_BASE, public UNITS_PROVIDER
     bool handleOpenFootprint( const wxString& aProjectPath, const wxString& aLibIdStr, KICAD_API_SERVER* aServer,
                               wxString* aError );
 
+    bool handleCreateFootprint( const wxString& aProjectPath, const LIB_ID& aFpid, KICAD_API_SERVER* aServer,
+                                wxString* aError );
+
     void PreloadLibraries( KIWAY* aKiway ) override;
     void ProjectChanged() override;
     void CancelPreload( bool aBlock = true ) override;
@@ -1005,7 +1016,17 @@ void IFACE::SaveFileAs( const wxString& aProjectBasePath, const wxString& aSrcPr
 
 int IFACE::HandleJob( JOB* aJob, REPORTER* aReporter, PROGRESS_REPORTER* aProgressReporter )
 {
-    return m_jobHandler->RunJob( aJob, aReporter, aProgressReporter );
+    const bool headlessOpen = static_cast<bool>( m_openContext );
+
+    if( headlessOpen )
+        m_jobHandler->SetOpenBoard( m_openContext->GetBoard(), m_openContext->GetToolManager() );
+
+    int exitCode = m_jobHandler->RunJob( aJob, aReporter, aProgressReporter );
+
+    if( headlessOpen )
+        m_jobHandler->SetOpenBoard( nullptr, nullptr );
+
+    return exitCode;
 }
 
 
@@ -1055,6 +1076,9 @@ bool IFACE::HandleApiOpenDocument( const DOCUMENT_SPEC& aSpec, KICAD_API_SERVER*
     if( aSpec.kind == DOCUMENT_SPEC::KIND::LIBID_KIND )
         return handleOpenFootprint( aSpec.path, aSpec.libId.GetUniStringLibId(), aServer, aError );
 
+    if( aSpec.kind == DOCUMENT_SPEC::KIND::CREATE_LIBID_KIND )
+        return handleCreateFootprint( aSpec.path, aSpec.libId, aServer, aError );
+
     if( aSpec.kind == DOCUMENT_SPEC::KIND::CREATE_KIND )
         return handleCreatePcb( aSpec.path, aServer, aError );
 
@@ -1098,24 +1122,36 @@ bool IFACE::handleOpenFootprint( const wxString& aProjectPath, const wxString& a
         return false;
     }
 
-    wxFileName projectPath( aProjectPath );
-    projectPath.MakeAbsolute();
-
-    SETTINGS_MANAGER& settingsManager = Pgm().GetSettingsManager();
-
-    if( !settingsManager.LoadProject( projectPath.GetFullPath(), true ) )
-    {
-        wxLogTrace( traceApi, "Warning: no project file found for %s", aProjectPath );
-    }
-
-    PROJECT* project = settingsManager.GetProject( projectPath.GetFullPath() );
-
-    if( !project )
+    if( m_openFpContext && m_openFpContext->IsContentModified() )
     {
         if( aError )
-            *aError = wxString::Format( wxS( "Error loading project for %s" ), aProjectPath );
+            *aError = wxS( "The current footprint has unsaved changes; save or revert it first" );
 
         return false;
+    }
+
+    SETTINGS_MANAGER& settingsManager = Pgm().GetSettingsManager();
+    PROJECT* project = &settingsManager.Prj();
+
+    if( !aProjectPath.IsEmpty() )
+    {
+        wxFileName projectPath( aProjectPath );
+        projectPath.MakeAbsolute();
+
+        if( !settingsManager.LoadProject( projectPath.GetFullPath(), true ) )
+        {
+            wxLogTrace( traceApi, "Warning: no project file found for %s", aProjectPath );
+        }
+
+        project = settingsManager.GetProject( projectPath.GetFullPath() );
+
+        if( !project )
+        {
+            if( aError )
+                *aError = wxString::Format( wxS( "Error loading project for %s" ), aProjectPath );
+
+            return false;
+        }
     }
 
     std::shared_ptr<HEADLESS_FOOTPRINT_CONTEXT> newContext;
@@ -1263,6 +1299,101 @@ bool IFACE::handleOpenPcb( const wxString& aPath, KICAD_API_SERVER* aServer, wxS
 
     m_openHandler = std::make_unique<API_HANDLER_PCB>( m_openContext, nullptr );
     aServer->RegisterHandler( m_openHandler.get() );
+
+    return true;
+}
+
+
+bool IFACE::handleCreateFootprint( const wxString& aProjectPath, const LIB_ID& aFpid, KICAD_API_SERVER* aServer,
+                                   wxString* aError )
+{
+    wxString nickname = aFpid.GetUniStringLibNickname();
+    wxString fpName = aFpid.GetUniStringLibItemName();
+
+    if( !aFpid.IsValid() || nickname.IsEmpty() || fpName.IsEmpty() )
+    {
+        if( aError )
+            *aError = wxS( "A valid library identifier is required to create a footprint" );
+
+        return false;
+    }
+
+    if( m_openFpContext && m_openFpContext->IsContentModified() )
+    {
+        if( aError )
+            *aError = wxS( "The current footprint has unsaved changes; save or revert it first" );
+
+        return false;
+    }
+
+    SETTINGS_MANAGER& settingsManager = Pgm().GetSettingsManager();
+    PROJECT* project = &settingsManager.Prj();
+
+    if( !aProjectPath.IsEmpty() )
+    {
+        wxFileName projectPath( aProjectPath );
+        projectPath.MakeAbsolute();
+
+        if( !settingsManager.LoadProject( projectPath.GetFullPath(), true ) )
+            wxLogTrace( traceApi, "Warning: no project file found for %s", aProjectPath );
+
+        project = settingsManager.GetProject( projectPath.GetFullPath() );
+
+        if( !project )
+        {
+            if( aError )
+                *aError = wxString::Format( wxS( "Error loading project for %s" ), aProjectPath );
+
+            return false;
+        }
+    }
+
+    FOOTPRINT_LIBRARY_ADAPTER* adapter = PROJECT_PCB::FootprintLibAdapter( project );
+    std::optional<LIBRARY_TABLE_ROW*> row = adapter->GetRow( nickname );
+
+    if( !row.has_value() )
+    {
+        if( aError )
+            *aError = wxString::Format( wxS( "Library not found: %s" ), nickname );
+
+        return false;
+    }
+
+    if( ( *row )->Disabled() )
+    {
+        if( aError )
+            *aError = wxString::Format( wxS( "Library is disabled: %s" ), nickname );
+
+        return false;
+    }
+
+    adapter->LoadLibraryEntry( nickname );
+
+    if( !adapter->IsWritable( nickname ) )
+    {
+        if( aError )
+            *aError = wxString::Format( wxS( "Library is not writable: %s" ), nickname );
+
+        return false;
+    }
+
+    auto footprint = std::make_unique<FOOTPRINT>( nullptr );
+    footprint->SetFPID( aFpid );
+
+    std::shared_ptr<HEADLESS_FOOTPRINT_CONTEXT> newContext = std::make_shared<HEADLESS_FOOTPRINT_CONTEXT>(
+            std::move( footprint ), aFpid, project, GetAppSettings<FOOTPRINT_EDITOR_SETTINGS>( "fpedit" ), m_kiway );
+
+    closeFootprint( aServer );
+
+    if( !m_apiHandlerFpLibs )
+    {
+        m_apiHandlerFpLibs = std::make_unique<API_HANDLER_FP_LIBRARIES>();
+        aServer->RegisterHandler( m_apiHandlerFpLibs.get() );
+    }
+
+    m_openFpContext = std::move( newContext );
+    m_openFpHandler = std::make_unique<API_HANDLER_FOOTPRINT>( m_openFpContext, nullptr );
+    aServer->RegisterHandler( m_openFpHandler.get() );
 
     return true;
 }
@@ -1472,25 +1603,14 @@ void IFACE::PreloadLibraries( KIWAY* aKiway )
 
 void IFACE::ProjectChanged()
 {
-    if( m_libraryPreloadGate.IsRunning() )
-        m_libraryPreloadAbort.store( true );
+    CancelPreload( false );
 }
 
 
 void IFACE::CancelPreload( bool aBlock )
 {
-    if( m_libraryPreloadGate.IsRunning() )
-    {
-        m_libraryPreloadAbort.store( true );
-
-        if( aBlock )
-        {
-            m_libraryPreloadReturn.wait();
-
-            // The preload has ended, so a flag it never read can only stop the next one
-            m_libraryPreloadAbort.store( false );
-        }
-    }
+    if( m_libraryPreloadGate.RequestCancel( m_libraryPreloadAbort ) && aBlock )
+        m_libraryPreloadReturn.wait();
 }
 
 

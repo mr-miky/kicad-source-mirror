@@ -21,8 +21,10 @@
 
 #include "mdw_runtime_internal.h"
 
+#include <picosha2.h>
+
 #include <algorithm>
-#include <fstream>
+#include <cstdio>
 #include <random>
 
 #if defined( _WIN32 )
@@ -222,17 +224,53 @@ std::error_code replaceFile( const fs::path& aPath, const std::string& aData, co
 
 std::optional<std::string> MDW_ReadFile( const fs::path& aPath )
 {
-    std::ifstream in( aPath, std::ios::binary );
+#if defined( _WIN32 )
+    std::unique_ptr<FILE, int ( * )( FILE* )> file( _wfopen( aPath.c_str(), L"rb" ), &std::fclose );
+#else
+    std::unique_ptr<FILE, int ( * )( FILE* )> file( std::fopen( aPath.c_str(), "rb" ), &std::fclose );
+#endif
 
-    if( !in )
+    if( !file )
         return std::nullopt;
 
-    std::string bytes( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+    std::string bytes;
+    char        buffer[64 * 1024];
 
-    if( in.bad() )
+    // Not a stream iterator, which throws or ends quietly on a read error such as a folder's
+    while( std::size_t count = std::fread( buffer, 1, sizeof( buffer ), file.get() ) )
+        bytes.append( buffer, count );
+
+    if( std::ferror( file.get() ) )
         return std::nullopt;
 
     return bytes;
+}
+
+
+bool MDW_FileHolds( const fs::path& aPath, const std::optional<std::string>& aBytes )
+{
+    if( aBytes )
+        return MDW_ReadFile( aPath ) == aBytes;
+
+    std::error_code ec;
+    const fs::path  path = fs::absolute( aPath, ec );
+
+    // Absent only when the lookup finds nothing below a real folder. An unsearchable folder, a missing drive or a
+    // link to an unmounted one hides what may be there
+    for( fs::path at = path; !ec; at = at.parent_path() )
+    {
+        const fs::file_type type = fs::symlink_status( at, ec ).type();
+
+        if( type != fs::file_type::not_found || ( ec && ec != std::errc::no_such_file_or_directory ) )
+            return at != path && !ec && fs::is_directory( fs::status( at, ec ) ) && !ec;
+
+        if( !at.has_relative_path() || at == at.parent_path() )
+            return false;
+
+        ec.clear();
+    }
+
+    return false;
 }
 
 
@@ -332,4 +370,22 @@ MDW_FILE_LOCK::~MDW_FILE_LOCK()
     if( m_impl->fd >= 0 )
         ::close( m_impl->fd );
 #endif
+}
+
+
+std::string MdwFileDigest( std::string_view aBytes )
+{
+    picosha2::hash256_one_by_one hash;
+
+    // picosha2 counts one call's length in an unsigned long, 32 bits on Win64, and copies what it is given
+    while( !aBytes.empty() )
+    {
+        const std::string_view chunk = aBytes.substr( 0, 64 * 1024 );
+
+        hash.process( chunk.begin(), chunk.end() );
+        aBytes.remove_prefix( chunk.size() );
+    }
+
+    hash.finish();
+    return "sha256:" + picosha2::get_hash_hex_string( hash );
 }

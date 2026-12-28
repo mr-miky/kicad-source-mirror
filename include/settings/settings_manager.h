@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <mutex>
 #include <typeinfo>
+#include <unordered_set>
 #include <core/wx_stl_compat.h> // for wxString hash
 #include <settings/json_settings.h>
 #include <pgm_base.h>
@@ -216,9 +217,10 @@ public:
      * If the given settings file cannot be found, returns the default settings.
      *
      * @param aName is the name of the color scheme to load.
+     * @param aFound if given, reports whether a scheme of that name exists.
      * @return a loaded COLOR_SETTINGS object.
      */
-    COLOR_SETTINGS* GetColorSettings( const wxString& aName );
+    COLOR_SETTINGS* GetColorSettings( const wxString& aName, bool* aFound = nullptr );
 
     std::vector<COLOR_SETTINGS*> GetColorSettingsList();
 
@@ -537,7 +539,8 @@ private:
      */
     COLOR_SETTINGS* loadColorSettingsByName( const wxString& aName );
 
-    COLOR_SETTINGS* registerColorSettings( const wxString& aFilename, bool aAbsolutePath = false );
+    COLOR_SETTINGS* registerColorSettings( const wxString& aFilename, bool aAbsolutePath = false,
+                                           bool aReadOnly = false );
 
     void loadAllColorSettings();
 
@@ -585,6 +588,12 @@ private:
 
     std::unordered_map<wxString, COLOR_SETTINGS*> m_color_settings;
 
+    /// Read-only stand-ins for missing theme names, kept out of the theme list
+    std::unordered_map<wxString, std::unique_ptr<COLOR_SETTINGS>> m_missingColorSettings;
+
+    /// Names whose theme file was absent at the last probe; cleared when themes reload
+    std::unordered_set<wxString> m_knownMissingColorThemes;
+
     /// Cache for app settings
     std::unordered_map<size_t, JSON_SETTINGS*> m_app_settings_cache;
     std::mutex m_app_settings_mutex;
@@ -631,9 +640,9 @@ T* GetToolbarSettings( const wxString& aFilename )
 }
 
 
-inline COLOR_SETTINGS* GetColorSettings( const wxString& aName )
+inline COLOR_SETTINGS* GetColorSettings( const wxString& aName, bool* aFound = nullptr )
 {
-    return Pgm().GetSettingsManager().GetColorSettings( aName );
+    return Pgm().GetSettingsManager().GetColorSettings( aName, aFound );
 }
 
 #endif

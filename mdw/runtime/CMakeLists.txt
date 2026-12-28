@@ -15,7 +15,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# The runtime links kiapi and nng only, never kicommon or wxWidgets, so wxString stays out of the protocol
+# The runtime links kimdwproto and nng only, never kicommon or wxWidgets, so wxString stays out of the protocol
 
 set( MDW_RUNTIME_SRCS
     src/mdw_backend_server.cpp
@@ -27,6 +27,7 @@ set( MDW_RUNTIME_SRCS
     src/mdw_poller.cpp
     src/mdw_run_backend.cpp
     src/mdw_staged_folder.cpp
+    src/mdw_strings.cpp
     )
 
 add_library( mdw_runtime STATIC
@@ -35,8 +36,10 @@ add_library( mdw_runtime STATIC
 
 target_link_libraries( mdw_runtime
     PUBLIC
-        kiapi
+        kimdwproto
         ${NNG_LIBRARY}
+    PRIVATE
+        picosha2
     )
 
 target_include_directories( mdw_runtime
@@ -44,4 +47,14 @@ target_include_directories( mdw_runtime
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE
         ${NNG_INCLUDE_DIR}
+        ${PROJECT_SOURCE_DIR}/libs/kinng/include
     )
+
+# The archive's own install rule is in the top-level CMakeLists.txt
+if( KICAD_INSTALL_DEV )
+    install( DIRECTORY include/mdw_runtime
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/kicad
+        COMPONENT dev
+        FILES_MATCHING PATTERN "*.h"
+        )
+endif()

@@ -29,9 +29,9 @@ class COLLECTOR;
 class KIID;
 
 
-enum class SELECTION_MODE
+enum class SELECTION_MODE : int
 {
-    INSIDE_RECTANGLE,
+    INSIDE_RECTANGLE = 0,
     TOUCHING_RECTANGLE,
     INSIDE_LASSO,
     TOUCHING_LASSO
@@ -91,6 +91,10 @@ public:
 
     virtual void EnterGroup() {}
     virtual void ExitGroup( bool aSelectGroup = false ) {}
+
+    SELECTION_MODE GetSelectionMode() const { return m_selectionMode; }
+
+    void SetSelectionMode( SELECTION_MODE aMode );
 
 protected:
     /**
@@ -169,4 +173,6 @@ protected:
     wxTimer         m_disambiguateTimer; ///< Timer to show the disambiguate menu.
 
     VECTOR2I        m_originalCursor;    ///< Location of original cursor when starting click.
+
+    SELECTION_MODE m_selectionMode; ///< Shape the selection box is dragged out as.
 };

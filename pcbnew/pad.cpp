@@ -43,6 +43,7 @@
 #include <pad.h>
 #include <pad_utils.h>
 #include <pcb_shape.h>
+#include <zones.h>
 #include <connectivity/connectivity_data.h>
 #include <drc/drc_engine.h>
 #include <eda_units.h>
@@ -302,6 +303,20 @@ VECTOR2I PAD::GetSize( PCB_LAYER_ID aLayer ) const
 }
 
 
+bool PAD::IsRound( PCB_LAYER_ID aLayer ) const
+{
+    return GetShape( aLayer ) == PAD_SHAPE::CIRCLE
+            || ( GetShape( aLayer ) == PAD_SHAPE::OVAL && GetSize( aLayer ).x == GetSize( aLayer ).y );
+}
+
+
+bool PAD::IsRoundDrill() const
+{
+    return GetDrillShape() == PAD_DRILL_SHAPE::CIRCLE
+            || ( GetDrillShape() == PAD_DRILL_SHAPE::OBLONG && GetDrillSize().x == GetDrillSize().y );
+}
+
+
 void PAD::SetSizeXProp( int aX )
 {
     if( aX <= 0 )
@@ -404,8 +419,8 @@ void PAD::Serialize( google::protobuf::Any &aContainer ) const
 
     pad.mutable_id()->set_value( m_Uuid.AsStdString() );
     kiapi::common::PackVector2( *pad.mutable_position(), GetPosition() );
-    pad.set_locked( IsLocked() ? LockedState::LS_LOCKED
-                               : LockedState::LS_UNLOCKED );
+    pad.set_locked( BOARD_ITEM::IsLocked() ? LockedState::LS_LOCKED
+                                           : LockedState::LS_UNLOCKED );
     PackNet( pad.mutable_net() );
     pad.set_number( GetNumber().ToUTF8() );
     pad.set_type( ToProtoEnum<PAD_ATTRIB, PadType>( GetAttribute() ) );
@@ -713,8 +728,7 @@ bool PAD::FlashLayer( int aLayer, bool aOnlyCheckIfPermitted ) const
             if( GetOffset( layer ) == VECTOR2I( 0, 0 ) && GetDrillSize().x >= GetSize( layer ).x )
                 return false;
         }
-        else if( GetShape( layer ) == PAD_SHAPE::OVAL
-                 && GetDrillShape() == PAD_DRILL_SHAPE::OBLONG )
+        else if( GetShape( layer ) == PAD_SHAPE::OVAL && GetDrillShape() == PAD_DRILL_SHAPE::OBLONG )
         {
             if( GetOffset( layer ) == VECTOR2I( 0, 0 )
                     && GetDrillSize().x >= GetSize( layer ).x
@@ -1301,7 +1315,7 @@ void PAD::BuildEffectiveShapes() const
     int      half_width;
     VECTOR2I half_len;
 
-    if( m_padStack.Drill().shape == PAD_DRILL_SHAPE::CIRCLE )
+    if( IsRoundDrill() )
     {
         half_width = half_size.x;
     }
@@ -1318,7 +1332,7 @@ void PAD::BuildEffectiveShapes() const
 
     drawCache.m_effectiveBoundingBox.Merge( drawCache.m_effectiveHoleShape->BBox() );
 
-    if( m_padStack.Drill().shape == PAD_DRILL_SHAPE::CIRCLE )
+    if( IsRoundDrill() )
     {
         int maxHole = m_padStack.GetMaxHoleSize();
         drawCache.m_effectiveBoundingBox.Merge( BOX2I::ByCenter( pos, VECTOR2I( maxHole, maxHole ) ) );
@@ -1350,11 +1364,8 @@ const SHAPE_COMPOUND& PAD::buildEffectiveShape( PCB_LAYER_ID aLayer ) const
     switch( effectiveShape )
     {
     case PAD_SHAPE::CIRCLE:
-        add( new SHAPE_CIRCLE( shapePos, size.x / 2 ) );
-        break;
-
     case PAD_SHAPE::OVAL:
-        if( size.x == size.y ) // the oval pad is in fact a circle
+        if( IsRound( aLayer ) )
         {
             add( new SHAPE_CIRCLE( shapePos, size.x / 2 ) );
         }
@@ -1868,31 +1879,44 @@ bool PAD::IsOnCopperLayer() const
         Padstack().ForEachUniqueLayer(
                 [&]( PCB_LAYER_ID aLayer )
                 {
-                    switch( GetShape( aLayer ) )
+                    if( ( GetShape( aLayer ) == PAD_SHAPE::CIRCLE || GetShape( aLayer ) == PAD_SHAPE::OVAL )
+                        && m_padStack.Offset( aLayer ) == VECTOR2I( 0, 0 ) )
                     {
-                    case PAD_SHAPE::CIRCLE:
-                        if( m_padStack.Offset( aLayer ) == VECTOR2I( 0, 0 )
-                            && m_padStack.Size( aLayer ).x <= m_padStack.Drill().size.x )
+                        // Note: dx == dy is not guaranteed for circle pads (or holes?) in legacy boards
+                        if( IsRound( aLayer ) && IsRoundDrill() )
                         {
-                            hasAnnularRing = false;
+                            if( m_padStack.Size( aLayer ).x <= m_padStack.Drill().size.x )
+                                hasAnnularRing = false;
                         }
-
-                        break;
-
-                    case PAD_SHAPE::OVAL:
-                        if( m_padStack.Offset( aLayer ) == VECTOR2I( 0, 0 )
-                            && m_padStack.Size( aLayer ).x <= m_padStack.Drill().size.x
-                            && m_padStack.Size( aLayer ).y <= m_padStack.Drill().size.y )
+                        else if( IsRoundDrill() )
                         {
-                            hasAnnularRing = false;
+                            if( m_padStack.Size( aLayer ).x <= m_padStack.Drill().size.x
+                                && m_padStack.Size( aLayer ).y <= m_padStack.Drill().size.x )
+                            {
+                                hasAnnularRing = false;
+                            }
                         }
-
-                        break;
-
-                    default:
+                        else if( IsRound( aLayer ) )
+                        {
+                            if( m_padStack.Size( aLayer ).x <= m_padStack.Drill().size.x
+                                && m_padStack.Size( aLayer ).x <= m_padStack.Drill().size.y )
+                            {
+                                hasAnnularRing = false;
+                            }
+                        }
+                        else
+                        {
+                            if( m_padStack.Size( aLayer ).x <= m_padStack.Drill().size.x
+                                && m_padStack.Size( aLayer ).y <= m_padStack.Drill().size.y )
+                            {
+                                hasAnnularRing = false;
+                            }
+                        }
+                    }
+                    else
+                    {
                         // We could subtract the hole polygon from the shape polygon for these, but it
                         // would be expensive and we're probably well out of the common use cases....
-                        break;
                     }
                 } );
 
@@ -2245,13 +2269,10 @@ void PAD::GetMsgPanelInfo( EDA_DRAW_FRAME* aFrame, std::vector<MSG_PANEL_ITEM>& 
     Padstack().ForEachUniqueLayer(
             [&]( PCB_LAYER_ID aLayer )
             {
-                PAD_SHAPE shape = GetShape( aLayer );
-                VECTOR2I  size = GetSize( aLayer );
-
-                circles.insert( shape == PAD_SHAPE::CIRCLE || ( shape == PAD_SHAPE::OVAL && size.x == size.y ) );
-                shapes.insert( shape );
-                widths.insert( size.x );
-                heights.insert( size.y );
+                circles.insert( IsRound( aLayer ) );
+                shapes.insert( GetShape( aLayer ) );
+                widths.insert( GetSize( aLayer ).x );
+                heights.insert( GetSize( aLayer ).y );
             } );
 
     aList.emplace_back( shapes.size() == 1 ? ShowPadShape( *shapes.begin() ) : _( "(mixed shapes)" ), props );
@@ -2970,9 +2991,6 @@ void PAD::ImportSettingsFrom( const PAD& aMasterPad )
 
     // copy also local settings:
     SetLocalClearance( aMasterPad.GetLocalClearance() );
-    SetLocalSolderMaskMargin( aMasterPad.GetLocalSolderMaskMargin() );
-    SetLocalSolderPasteMargin( aMasterPad.GetLocalSolderPasteMargin() );
-    SetLocalSolderPasteMarginRatio( aMasterPad.GetLocalSolderPasteMarginRatio() );
 
     Padstack().ForEachUniqueLayer(
             [&]( PCB_LAYER_ID layer )
@@ -3054,7 +3072,7 @@ void PAD::TransformShapeToPolygon( SHAPE_POLY_SET& aBuffer, PCB_LAYER_ID aLayer,
     case PAD_SHAPE::CIRCLE:
     case PAD_SHAPE::OVAL:
         // Note: dx == dy is not guaranteed for circle pads in legacy boards
-        if( dx == dy || ( shape == PAD_SHAPE::CIRCLE ) )
+        if( IsRound( aLayer ) )
         {
             TransformCircleToPolygon( aBuffer, padShapePos, dx + aClearance, aMaxError, aErrorLoc,
                                       pad_min_seg_per_circle_count );
@@ -3138,6 +3156,79 @@ void PAD::TransformShapeToPolygon( SHAPE_POLY_SET& aBuffer, PCB_LAYER_ID aLayer,
 }
 
 
+void PAD::convertBodyToPrimitive( PCB_LAYER_ID aStorageLayer, int aMaxError )
+{
+    SHAPE_POLY_SET existingOutline;
+    TransformShapeToPolygon( existingOutline, aStorageLayer, 0, aMaxError, ERROR_INSIDE );
+
+    VECTOR2I      origin( ShapePos( aStorageLayer ) );
+    VECTOR2I      nearestPoint, dummyPoint;
+    SHAPE_SEGMENT originSeg( origin, origin );
+    existingOutline.NearestPoints( &originSeg, nearestPoint, dummyPoint );
+    int           radius = ( nearestPoint - origin ).EuclideanNorm();
+
+    SetAnchorPadShape( aStorageLayer, PAD_SHAPE::CIRCLE );
+    SetSize( aStorageLayer, VECTOR2I( radius * 2, radius * 2 ) );
+    SetShape( aStorageLayer, PAD_SHAPE::CUSTOM );
+
+    PCB_SHAPE* shape = new PCB_SHAPE( nullptr, SHAPE_T::POLY );
+    shape->SetFilled( true );
+    shape->SetStroke( STROKE_PARAMS( 0, LINE_STYLE::SOLID ) );
+    shape->SetPolyShape( existingOutline );
+    shape->Move( -origin );
+    shape->Rotate( VECTOR2I( 0, 0 ), -GetOrientation() );
+    AddPrimitive( aStorageLayer, shape );
+}
+
+
+std::vector<PCB_SHAPE*> PAD::Explode( int aMaxError )
+{
+    std::vector<PCB_SHAPE*> exploded;
+
+    for( PCB_LAYER_ID layer : Padstack().UniqueLayers() )
+    {
+        PCB_LAYER_ID boardLayer = Padstack().Mode() == PADSTACK::MODE::NORMAL ? GetPrincipalLayer() : layer;
+        PAD_SHAPE    shape = GetShape( layer );
+
+        // The anchor itself stands in for circle and rectangle bodies
+        if( shape == PAD_SHAPE::CIRCLE || shape == PAD_SHAPE::RECTANGLE )
+            continue;
+
+        if( shape != PAD_SHAPE::CUSTOM )
+        {
+            Padstack().CopperLayer( layer ).explode_original = Padstack().CopperLayer( layer ).shape;
+            convertBodyToPrimitive( layer, aMaxError );
+        }
+
+        for( const std::shared_ptr<PCB_SHAPE>& primitive : GetPrimitives( layer ) )
+        {
+            PCB_SHAPE* copy = static_cast<PCB_SHAPE*>( primitive->Duplicate( false ) );
+
+            // Width and coordinates below need the footprint transform
+            copy->SetParent( GetParentFootprint() );
+            copy->Rotate( VECTOR2I( 0, 0 ), GetOrientation() );
+            copy->Move( ShapePos( layer ) );
+            copy->SetLayer( boardLayer );
+
+            if( copy->IsProxyItem() && copy->GetShape() == SHAPE_T::SEGMENT )
+            {
+                copy->SetWidth( GetLocalThermalSpokeWidthOverride( layer ).value_or(
+                        pcbIUScale.mmToIU( ZONE_THERMAL_RELIEF_COPPER_WIDTH_MM ) ) );
+            }
+
+            exploded.push_back( copy );
+        }
+
+        SetShape( layer, GetAnchorPadShape( layer ) );
+        DeletePrimitivesList( layer );
+    }
+
+    SetFlags( ENTERED );
+
+    return exploded;
+}
+
+
 std::vector<PCB_SHAPE*> PAD::Recombine( bool aIsDryRun, int maxError )
 {
     FOOTPRINT* footprint = GetParentFootprint();
@@ -3146,16 +3237,19 @@ std::vector<PCB_SHAPE*> PAD::Recombine( bool aIsDryRun, int maxError )
         item->ClearFlags( SKIP_STRUCT );
 
     auto findNext =
-            [&]( PCB_LAYER_ID aLayer ) -> PCB_SHAPE*
+            [&]( PCB_LAYER_ID aLayer, const SHAPE_POLY_SET* aBody = nullptr,
+                 const PCB_SHAPE* aSkip = nullptr ) -> PCB_SHAPE*
             {
                 SHAPE_POLY_SET padPoly;
-                TransformShapeToPolygon( padPoly, aLayer, 0, maxError, ERROR_INSIDE );
+
+                if( !aBody )
+                    TransformShapeToPolygon( padPoly, aLayer, 0, maxError, ERROR_INSIDE );
 
                 for( BOARD_ITEM* item : footprint->GraphicalItems() )
                 {
                     PCB_SHAPE* shape = dynamic_cast<PCB_SHAPE*>( item );
 
-                    if( !shape || ( shape->GetFlags() & SKIP_STRUCT ) )
+                    if( !shape || shape == aSkip || ( shape->GetFlags() & SKIP_STRUCT ) )
                         continue;
 
                     if( shape->GetLayer() != aLayer )
@@ -3166,7 +3260,7 @@ std::vector<PCB_SHAPE*> PAD::Recombine( bool aIsDryRun, int maxError )
 
                     SHAPE_POLY_SET drawPoly;
                     shape->TransformShapeToPolygon( drawPoly, aLayer, 0, maxError, ERROR_INSIDE );
-                    drawPoly.BooleanIntersection( padPoly );
+                    drawPoly.BooleanIntersection( aBody ? *aBody : padPoly );
 
                     if( !drawPoly.IsEmpty() )
                         return shape;
@@ -3208,9 +3302,65 @@ std::vector<PCB_SHAPE*> PAD::Recombine( bool aIsDryRun, int maxError )
 
     std::vector<PCB_SHAPE*> mergedShapes;
 
+    // Restore the parametric shape when its exploded body is untouched
+    auto restoreExplodedBody =
+            [&]( PCB_LAYER_ID sourceBoardLayer, PCB_LAYER_ID padstackStorageLayer ) -> bool
+            {
+                PADSTACK::COPPER_LAYER_PROPS& props = Padstack().CopperLayer( padstackStorageLayer );
+
+                if( !props.explode_original )
+                    return false;
+
+                std::unique_ptr<PAD> original( ClonePad() );
+                original->Padstack().CopperLayer( padstackStorageLayer ).shape = *props.explode_original;
+
+                SHAPE_POLY_SET body;
+                original->TransformShapeToPolygon( body, sourceBoardLayer, 0, maxError, ERROR_INSIDE );
+
+                // Search the original body, the anchor alone would miss shapes that only touch its edge
+                PCB_SHAPE* shape = findNext( sourceBoardLayer, &body );
+
+                if( !shape || shape->GetShape() != SHAPE_T::POLY || findNext( sourceBoardLayer, &body, shape ) )
+                    return false;
+
+                SHAPE_POLY_SET current;
+                shape->TransformShapeToPolygon( current, sourceBoardLayer, 0, maxError, ERROR_INSIDE );
+
+                if( body.OutlineCount() != 1 || current.OutlineCount() != 1 )
+                    return false;
+
+                SHAPE_POLY_SET added( current );
+                SHAPE_POLY_SET removed( body );
+
+                added.BooleanSubtract( body );
+                removed.BooleanSubtract( current );
+
+                // Allow for the rounding of the exploded outline, a unit or so along its length
+                if( added.Area() + removed.Area() > 2.0 * body.Outline( 0 ).Length() )
+                    return false;
+
+                shape->SetFlags( SKIP_STRUCT );
+                mergedShapes.push_back( shape );
+
+                if( !aIsDryRun )
+                {
+                    props.shape = *props.explode_original;
+                    props.explode_original.reset();
+                    SetDirty();
+                }
+
+                return true;
+            };
+
     auto recombine =
             [&]( PCB_LAYER_ID sourceBoardLayer, PCB_LAYER_ID padstackStorageLayer )
             {
+                if( restoreExplodedBody( sourceBoardLayer, padstackStorageLayer ) )
+                    return;
+
+                if( !aIsDryRun )
+                    Padstack().CopperLayer( padstackStorageLayer ).explode_original.reset();
+
                 PAD_SHAPE origShape = GetShape( sourceBoardLayer );
 
                 // If there are intersecting items to combine, we need to first make sure the pad is a
@@ -3225,27 +3375,7 @@ std::vector<PCB_SHAPE*> PAD::Recombine( bool aIsDryRun, int maxError )
                     }
                     else
                     {
-                        // Create a new circular anchor and convert existing pad to a polygon primitive
-                        SHAPE_POLY_SET existingOutline;
-                        TransformShapeToPolygon( existingOutline, padstackStorageLayer, 0, maxError, ERROR_INSIDE );
-
-                        VECTOR2I      origin( ShapePos( padstackStorageLayer ) );
-                        VECTOR2I      nearestPoint, dummyPoint;
-                        SHAPE_SEGMENT originSeg( origin, origin );
-                        existingOutline.NearestPoints( &originSeg, nearestPoint, dummyPoint );
-                        int           radius = ( nearestPoint - origin ).EuclideanNorm();
-
-                        SetAnchorPadShape( padstackStorageLayer, PAD_SHAPE::CIRCLE );
-                        SetSize( padstackStorageLayer, VECTOR2I( radius * 2, radius * 2 ) );
-                        SetShape( padstackStorageLayer, PAD_SHAPE::CUSTOM );
-
-                        PCB_SHAPE* shape = new PCB_SHAPE( nullptr, SHAPE_T::POLY );
-                        shape->SetFilled( true );
-                        shape->SetStroke( STROKE_PARAMS( 0, LINE_STYLE::SOLID ) );
-                        shape->SetPolyShape( existingOutline );
-                        shape->Move( - ShapePos( padstackStorageLayer ) );
-                        shape->Rotate( VECTOR2I( 0, 0 ), - GetOrientation() );
-                        AddPrimitive( padstackStorageLayer, shape );
+                        convertBodyToPrimitive( padstackStorageLayer, maxError );
                     }
                 }
 

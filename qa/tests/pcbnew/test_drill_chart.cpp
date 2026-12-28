@@ -32,11 +32,15 @@
 #include <pcb_table.h>
 #include <pcb_tablecell.h>
 #include <pcb_drill_map.h>
+#include <pcb_group.h>
 #include <pcb_shape.h>
 #include <drill/drill_enumerator.h>
 #include <drill/drill_symbol_assigner.h>
 #include <drill/drill_symbol_profile.h>
 #include <pcb_track.h>
+#include <pcb_view.h>
+#include <tool/tool_manager.h>
+#include <tools/pcb_selection_tool.h>
 #include <base_units.h>
 #include <core/kicad_algo.h>
 #include <properties/property_mgr.h>
@@ -125,6 +129,32 @@ int cellCount( const PCB_DRILL_CHART& aChart, const wxString& aText )
     return count;
 }
 
+// Complete the point pick as if the user chose the chart from overlapping items.
+class CHART_SELECTION_TOOL : public PCB_SELECTION_TOOL
+{
+public:
+    CHART_SELECTION_TOOL( PCB_DRILL_CHART& aChart, TOOL_EVENT& aEvent ) :
+            m_chart( aChart ),
+            m_event( aEvent )
+    {
+    }
+
+    using PCB_SELECTION_TOOL::selectOnDoubleClick;
+
+private:
+    bool selectPoint( const VECTOR2I&, bool, bool*, CLIENT_SELECTION_FILTER ) override
+    {
+        // The menu's nested Wait() reuses the same wakeup event as the double-click.
+        m_event = TOOL_EVENT( TC_COMMAND, TA_CHOICE_MENU_CLOSED );
+        m_event.SetHasPosition( false );
+        select( &m_chart );
+        return true;
+    }
+
+    PCB_DRILL_CHART& m_chart;
+    TOOL_EVENT&      m_event;
+};
+
 } // namespace
 
 
@@ -147,6 +177,35 @@ BOOST_AUTO_TEST_CASE( GroupsHolesBySizeAndPlating )
 
     BOOST_CHECK_EQUAL( cellCount( chart, wxT( "Yes" ) ), 2 );
     BOOST_CHECK_EQUAL( cellCount( chart, wxT( "No" ) ), 1 );
+}
+
+
+BOOST_AUTO_TEST_CASE( DoubleClickSelectsOriginalRowAfterDisambiguation )
+{
+    KIGFX::PCB_VIEW view;
+    BOARD           board;
+    buildHoles( board );
+
+    PCB_DRILL_CHART chart( &board );
+    chart.RebuildCells( board );
+
+    constexpr int row = 2;
+    BOOST_REQUIRE( chart.IsDataRow( row ) );
+
+    TOOL_EVENT click( TC_MOUSE, TA_MOUSE_DBLCLICK, BUT_LEFT );
+    click.SetMousePosition( chart.GetCell( row, 0 )->GetBoundingBox().Centre() );
+
+    TOOL_MANAGER mgr;
+    mgr.SetEnvironment( &board, &view, nullptr, nullptr, nullptr );
+    auto* tool = new CHART_SELECTION_TOOL( chart, click );
+    mgr.RegisterTool( tool );
+
+    BOOST_CHECK( tool->selectOnDoubleClick( click ) );
+    BOOST_REQUIRE( !click.HasPosition() );
+    BOOST_CHECK_EQUAL( tool->GetSelection().GetSize(), chart.GetColCount() );
+
+    for( int col = 0; col < chart.GetColCount(); ++col )
+        BOOST_CHECK( tool->GetSelection().Contains( chart.GetCell( row, col ) ) );
 }
 
 
@@ -1089,6 +1148,133 @@ BOOST_AUTO_TEST_CASE( RouterSyncSkipsDrillMaps )
     iface.SetBoard( board.get() );
     router.SetInterface( &iface );
     BOOST_CHECK_NO_THROW( router.SyncWorld() );
+}
+
+
+// A click where both maps' outlines cross makes the selection tool measure each map's shape
+BOOST_AUTO_TEST_CASE( DrillMapShapeMatchesHitTest )
+{
+    SETTINGS_MANAGER       settingsManager;
+    std::unique_ptr<BOARD> board;
+
+    KI_TEST::LoadBoard( settingsManager, "api_kitchen_sink", board );
+
+    const VECTOR2I crossing( pcbIUScale.mmToIU( 148.5586 ), pcbIUScale.mmToIU( 37.1840 ) );
+    int            maps = 0;
+
+    for( BOARD_ITEM* item : board->Drawings() )
+    {
+        if( item->Type() != PCB_DRILL_MAP_T )
+            continue;
+
+        maps++;
+        BOOST_REQUIRE( item->HitTest( crossing, pcbIUScale.mmToIU( 0.01 ) ) );
+        BOOST_CHECK( item->GetEffectiveShape()->Collide( crossing ) );
+        BOOST_CHECK( item->GetBoundingBox().Contains( item->GetEffectiveShape()->BBox() ) );
+
+        SHAPE_POLY_SET merged;
+        item->GetEffectiveShape()->TransformToPolygon( merged, ARC_LOW_DEF, ERROR_OUTSIDE );
+        merged.Simplify();
+
+        BOOST_CHECK_GT( merged.Area(), 0.0 );
+        BOOST_CHECK_CLOSE( item->GetCoverageArea( 0 ), merged.Area(), 0.001 );
+    }
+
+    BOOST_CHECK_EQUAL( maps, 2 );
+}
+
+
+// A copied map would share the original's layer, and a group it empties would save as a dangling reference
+BOOST_AUTO_TEST_CASE( GroupDuplicateSkipsDrillMaps )
+{
+    SETTINGS_MANAGER       settingsManager;
+    std::unique_ptr<BOARD> board;
+
+    KI_TEST::LoadBoard( settingsManager, "api_kitchen_sink", board );
+
+    std::vector<BOARD_ITEM*> maps;
+    BOARD_ITEM*              shape = nullptr;
+
+    for( BOARD_ITEM* item : board->Drawings() )
+    {
+        if( item->Type() == PCB_DRILL_MAP_T )
+            maps.push_back( item );
+        else if( !shape && item->Type() == PCB_SHAPE_T )
+            shape = item;
+    }
+
+    BOOST_REQUIRE( maps.size() == 2 && shape );
+
+    PCB_GROUP* inner = new PCB_GROUP( board.get() );
+    inner->AddItem( maps[1] );
+    board->Add( inner );
+
+    PCB_GROUP* group = new PCB_GROUP( board.get() );
+    group->AddItem( maps[0] );
+    group->AddItem( shape );
+    group->AddItem( inner );
+    board->Add( group );
+
+    std::unique_ptr<PCB_GROUP> dupe( group->DeepDuplicate( IGNORE_PARENT_GROUP ) );
+    BOOST_REQUIRE( dupe );
+
+    std::vector<KICAD_T>     dupeTypes;
+    std::vector<BOARD_ITEM*> descendants;
+
+    for( EDA_ITEM* member : dupe->GetItems() )
+        dupeTypes.push_back( member->Type() );
+
+    dupe->RunOnChildren( [&]( BOARD_ITEM* aItem ) { descendants.push_back( aItem ); }, RECURSE_MODE::RECURSE );
+
+    for( BOARD_ITEM* item : descendants )
+        delete item;
+
+    BOOST_CHECK( dupeTypes == std::vector<KICAD_T>{ PCB_SHAPE_T } );
+}
+
+
+// The parser refuses a map on any other layer, so the properties panel must not put one there
+BOOST_AUTO_TEST_CASE( MapLayerPropertyKeepsTheMapOnADocumentationLayer )
+{
+    SETTINGS_MANAGER       settingsManager;
+    std::unique_ptr<BOARD> board;
+
+    KI_TEST::LoadBoard( settingsManager, "api_kitchen_sink", board );
+
+    auto it = std::find_if( board->Drawings().begin(), board->Drawings().end(),
+                            []( const BOARD_ITEM* aItem )
+                            {
+                                return aItem->Type() == PCB_DRILL_MAP_T;
+                            } );
+    BOOST_REQUIRE( it != board->Drawings().end() );
+
+    BOARD_ITEM*    map = *it;
+    PROPERTY_BASE* layerProp = PROPERTY_MANAGER::Instance().GetProperty( TYPE_HASH( *map ), wxS( "Layer" ) );
+    BOOST_REQUIRE( layerProp && layerProp->HasChoices() );
+
+    const wxPGChoices& choices = layerProp->Choices();
+    bool               offersOwnLayer = false;
+
+    for( unsigned ii = 0; ii < choices.GetCount(); ++ii )
+    {
+        const PCB_LAYER_ID layer = ToLAYER_ID( choices.GetValue( ii ) );
+
+        BOOST_CHECK_MESSAGE( DocumentationLayers().Contains( layer ), LSET::Name( layer ) );
+        offersOwnLayer |= layer == map->GetLayer();
+    }
+
+    BOOST_CHECK( offersOwnLayer );
+
+    // A mixed selection can still offer copper, and the panel sets it on each item in turn
+    map->Set( layerProp, wxVariant( static_cast<int>( F_Cu ) ) );
+    BOOST_CHECK_EQUAL( map->GetLayer(), Dwgs_User );
+
+    map->Set( layerProp, wxVariant( static_cast<int>( F_Fab ) ) );
+    BOOST_CHECK_EQUAL( map->GetLayer(), F_Fab );
+
+    // With no documentation layer enabled the panel's list is empty and falls back to every layer
+    board->SetEnabledLayers( board->GetEnabledLayers() & ~DocumentationLayers() );
+    BOOST_CHECK( !PROPERTY_MANAGER::Instance().IsWriteableFor( TYPE_HASH( *map ), layerProp, map ) );
 }
 
 

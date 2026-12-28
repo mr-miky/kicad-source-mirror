@@ -150,6 +150,43 @@ static size_t ipcPadstackHash( const PAD* aPad )
 }
 
 
+// XML 1.0 cannot carry C0 controls other than tab, LF and CR, even as character references
+// Surrogates pass through because UTF-16 builds iterate them as separate units
+static wxString stripInvalidXmlChars( const wxString& aText )
+{
+    wxString out;
+    out.reserve( aText.length() );
+
+    for( wxUniChar c : aText )
+    {
+        const wxUint32 v = c.GetValue();
+
+        if( v == 0x9 || v == 0xA || v == 0xD || ( v >= 0x20 && v <= 0xFFFD )
+            || ( v >= 0x10000 && v <= 0x10FFFF ) )
+        {
+            out += c;
+        }
+    }
+
+    return out;
+}
+
+
+static void sanitizeXmlTree( wxXmlNode* aNode )
+{
+    for( ; aNode; aNode = aNode->GetNext() )
+    {
+        for( wxXmlAttribute* attr = aNode->GetAttributes(); attr; attr = attr->GetNext() )
+            attr->SetValue( stripInvalidXmlChars( attr->GetValue() ) );
+
+        if( aNode->GetType() == wxXML_TEXT_NODE || aNode->GetType() == wxXML_CDATA_SECTION_NODE )
+            aNode->SetContent( stripInvalidXmlChars( aNode->GetContent() ) );
+
+        sanitizeXmlTree( aNode->GetChildren() );
+    }
+}
+
+
 /**
  * Map KiCad surface finish strings to IPC-6012 surfaceFinishType enum.
  */
@@ -331,7 +368,7 @@ wxString PCB_IO_IPC2581::sanitizeId( const wxString& aStr ) const
 
     if( m_revision == IPC2581::REVISION::C )
     {
-        str = aStr;
+        str = stripInvalidXmlChars( aStr );
         str.Replace( wxT( ":" ), wxT( "_" ) );
     }
     else
@@ -1660,14 +1697,30 @@ void PCB_IO_IPC2581::addShape( wxXmlNode* aContentNode, const PCB_SHAPE& aShape,
 }
 
 
+void PCB_IO_IPC2581::addHoleTolerance( wxXmlNode* aHoleNode, const std::optional<DRILL_TOLERANCE>& aTolerance )
+{
+    const wxString plus = aTolerance ? floatVal( m_scale * aTolerance->m_Plus ) : wxString( "0.0" );
+    const wxString minus = aTolerance ? floatVal( m_scale * aTolerance->m_Minus ) : wxString( "0.0" );
+
+    addAttribute( aHoleNode, "plusTol", plus );
+    addAttribute( aHoleNode, "minusTol", minus );
+}
+
+
+const DRILL_SYMBOL_PROFILE& PCB_IO_IPC2581::drillProfile() const
+{
+    return m_board->GetDesignSettings().GetDrillSymbolProfile();
+}
+
+
 void PCB_IO_IPC2581::addSlotCavity( wxXmlNode* aNode, const PAD& aPad, const wxString& aName )
 {
     wxXmlNode* slotNode = appendNode( aNode, "SlotCavity" );
     addAttribute( slotNode, "name", aName );
     addAttribute( slotNode, "platingStatus", aPad.GetAttribute() == PAD_ATTRIB::PTH ? "PLATED"
                                                                                     : "NONPLATED" );
-    addAttribute( slotNode, "plusTol", "0.0" );
-    addAttribute( slotNode, "minusTol", "0.0" );
+    addHoleTolerance( slotNode, drillProfile().ToleranceFor( aPad.GetAttribute() != PAD_ATTRIB::PTH,
+                                                       std::min( aPad.GetDrillSize().x, aPad.GetDrillSize().y ) ) );
 
     if( m_revision == IPC2581::REVISION::C )
         addLocationNode( slotNode, aPad.GetPosition().x, aPad.GetPosition().y );
@@ -2694,7 +2747,7 @@ void PCB_IO_IPC2581::addPadStack( wxXmlNode* aPadNode, const PAD* aPad )
 
     // Only handle round holes here because IPC2581 does not support non-round holes
     // These will be handled in a slot layer
-    if( aPad->HasHole() && !IsDrillSlot( *aPad ) )
+    if( aPad->HasHole() && aPad->IsRoundDrill() )
     {
         wxXmlNode* padStackHoleNode = appendNode( padStackDefNode, "PadstackHoleDef" );
         padStackHoleNode->AddAttribute( "name", wxString::Format( "%s%d_%d",
@@ -2707,8 +2760,8 @@ void PCB_IO_IPC2581::addPadStack( wxXmlNode* aPadNode, const PAD* aPad )
         addAttribute( padStackHoleNode,  "diameter", floatVal( m_scale * diameter ) );
         addAttribute( padStackHoleNode,  "platingStatus", aPad->GetAttribute() == PAD_ATTRIB::PTH ? "PLATED"
                                                                                                   : "NONPLATED" );
-        addAttribute( padStackHoleNode,  "plusTol", "0.0" );
-        addAttribute( padStackHoleNode,  "minusTol", "0.0" );
+        addHoleTolerance( padStackHoleNode,
+                          drillProfile().ToleranceFor( aPad->GetAttribute() != PAD_ATTRIB::PTH, diameter ) );
         // A padstack has one hole, so it takes the front-side offset
         addXY( padStackHoleNode, aPad->GetOffset( aPad->Padstack().EffectiveLayerFor( F_Cu ) ) );
     }
@@ -2773,8 +2826,7 @@ void PCB_IO_IPC2581::addPadStack( wxXmlNode* aContentNode, const PCB_VIA* aVia )
     addAttribute( padStackHoleNode, "name", wxString::Format( "PH%d", aVia->GetDrillValue() ) );
     padStackHoleNode->AddAttribute( "diameter", floatVal( m_scale * aVia->GetDrillValue() ) );
     addAttribute( padStackHoleNode, "platingStatus", "VIA" );
-    addAttribute( padStackHoleNode, "plusTol", "0.0" );
-    addAttribute( padStackHoleNode, "minusTol", "0.0" );
+    addHoleTolerance( padStackHoleNode, drillProfile().ToleranceFor( false, aVia->GetDrillValue() ) );
     addAttribute( padStackHoleNode, "x", "0.0" );
     addAttribute( padStackHoleNode, "y", "0.0" );
 
@@ -4027,8 +4079,7 @@ void PCB_IO_IPC2581::generateLayerSetDrill( wxXmlNode* aLayerNode )
                 addAttribute( holeNode,  "name", wxString::Format( "H%d", hole_count++ ) );
                 addAttribute( holeNode,  "diameter", floatVal( m_scale * operation->m_Diameter ) );
                 addAttribute( holeNode,  "platingStatus", "VIA" );
-                addAttribute( holeNode,  "plusTol", "0.0" );
-                addAttribute( holeNode,  "minusTol", "0.0" );
+                addHoleTolerance( holeNode, drillProfile().ToleranceFor( *operation ) );
                 addXY( holeNode, via->GetPosition() );
                 addBackdrillSpecRefs( holeNode, it->second );
                 addPostMachiningSpecRefs( holeNode, *operation );
@@ -4061,8 +4112,7 @@ void PCB_IO_IPC2581::generateLayerSetDrill( wxXmlNode* aLayerNode )
                 addAttribute( holeNode, "diameter", floatVal( m_scale * operation->m_Diameter ) );
                 addAttribute( holeNode, "platingStatus", pad->GetAttribute() == PAD_ATTRIB::PTH ? "PLATED"
                                                                                                 : "NONPLATED" );
-                addAttribute( holeNode, "plusTol", "0.0" );
-                addAttribute( holeNode, "minusTol", "0.0" );
+                addHoleTolerance( holeNode, drillProfile().ToleranceFor( *operation ) );
                 addXY( holeNode, pad->GetPosition() );
                 addBackdrillSpecRefs( holeNode, it->second );
                 addPostMachiningSpecRefs( holeNode, *operation );
@@ -4707,6 +4757,9 @@ void PCB_IO_IPC2581::SaveBoard( const wxString& aFileName, BOARD& aBoard,
     if( auto it = aProperties->find( "variant" ); it != aProperties->end() )
         m_variantName = it->second.wx_str();
 
+    // Field and text resolution reads the board's current variant, so make it the exported one
+    SCOPED_BOARD_VARIANT variantScope( aBoard, m_variantName );
+
     if( auto it = aProperties->find( "units" ); it != aProperties->end() )
     {
         if( it->second == "inch" )
@@ -4902,6 +4955,8 @@ void PCB_IO_IPC2581::SaveBoard( const wxString& aFileName, BOARD& aBoard,
     // wxXmlDocument writes a small number of bytes at a time
     // An unbuffered stream then makes millions of small writes
     wxBufferedOutputStream buffered_stream( out_stream, 1 << 20 );
+
+    sanitizeXmlTree( m_xml_doc->GetRoot() );
 
     if( !m_xml_doc->Save( buffered_stream ) )
         THROW_IO_ERROR( _( "Failed to save IPC-2581 data to buffer." ) );

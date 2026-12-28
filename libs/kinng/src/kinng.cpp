@@ -19,15 +19,15 @@
  */
 
 #include <kinng.h>
+#include <kinng_version_shim.h>
 #include <nng/nng.h>
-#include <nng/protocol/reqrep0/rep.h>
-#include <nng/protocol/reqrep0/req.h>
-#include <nng/supplemental/util/platform.h>
 #include <wx/debug.h>
 #include <wx/log.h>
 
 #include <future>
+#include <map>
 #include <utility>
+#include <vector>
 
 
 /**
@@ -64,6 +64,16 @@ bool KINNG_REQUEST_SERVER::Start()
 {
     if( m_thread.joinable() )
         return true;
+
+    wxLogTrace( TraceNng, wxS( "KINNG_REQUEST_SERVER starting" ) );
+
+    int retCode = m_nngInitFiniPair.InitResult();
+
+    if( retCode != 0 )
+    {
+        wxLogTrace( TraceNng, wxString::Format( wxS( "Got error code %d from nng_init!" ), retCode ) );
+        return false;
+    }
 
     m_shutdown.store( false );
     m_pendingReply.clear();
@@ -110,7 +120,7 @@ void KINNG_REQUEST_SERVER::listenThread()
 
     s_endpointOfThisThread = this;
 
-    wxLogTrace( TraceNng, wxS( "KINNG_REQUEST_SERVER starting" ) );
+    wxLogTrace( TraceNng, wxS( "KINNG_REQUEST_SERVER listener starting" ) );
 
     retCode = nng_rep0_open( &socket );
 
@@ -131,7 +141,7 @@ void KINNG_REQUEST_SERVER::listenThread()
         wxLogTrace( TraceNng,
                     wxString::Format( wxS( "Got error code %d from nng_listener_create!" ),
                                       retCode ) );
-        nng_close( socket );
+        KINNG_CloseSocket( socket );
         return;
     }
 
@@ -146,7 +156,7 @@ void KINNG_REQUEST_SERVER::listenThread()
         wxLogTrace( TraceNng,
                     wxString::Format( wxS( "Got error code %d from nng_listener_start!" ),
                                       retCode ) );
-        nng_close( socket );
+        KINNG_CloseSocket( socket );
         return;
     }
 
@@ -154,22 +164,22 @@ void KINNG_REQUEST_SERVER::listenThread()
 
     while( !m_shutdown.load() )
     {
-        char*  buf = nullptr;
-        size_t sz = 0;
+        nng_msg* message = nullptr;
 
-        retCode = nng_recv( socket, &buf, &sz, NNG_FLAG_ALLOC );
+        retCode = nng_recvmsg( socket, &message, 0 );
 
         if( retCode == NNG_ETIMEDOUT )
             continue;
 
         if( retCode != 0 )
         {
-            wxLogTrace( TraceNng, wxString::Format( wxS( "Got error code %d from nng_recv!" ), retCode ) );
+            wxLogTrace( TraceNng, wxString::Format( wxS( "Got error code %d from nng_recvmsg!" ), retCode ) );
             break;
         }
 
-        m_sharedMessage.assign( buf, sz );
-        nng_free( buf, sz );
+        m_sharedMessage.assign( static_cast<const char*>( nng_msg_body( message ) ), nng_msg_len( message ) );
+
+        nng_msg_free( message );
 
         if( m_callback )
             m_callback( &m_sharedMessage );
@@ -195,7 +205,7 @@ void KINNG_REQUEST_SERVER::listenThread()
 
     wxLogTrace( TraceNng, wxS( "KINNG_REQUEST_SERVER shutting down" ) );
 
-    nng_close( socket );
+    KINNG_CloseSocket( socket );
 }
 
 
@@ -229,6 +239,7 @@ struct KINNG_REQUEST_CLIENT::REQUEST
 
 struct KINNG_REQUEST_CLIENT::IMPL
 {
+    KINNG_INIT_FINI_PAIR              nngInitFiniPair;
     nng_socket                        socket = NNG_SOCKET_INITIALIZER;
     std::atomic<bool>                 running{ false };
     std::atomic<std::uint64_t>        nextId{ 0 };
@@ -269,7 +280,15 @@ bool KINNG_REQUEST_CLIENT::Start()
     if( m_impl->running.load() )
         return true;
 
-    int retCode = nng_req0_open( &m_impl->socket );
+    int retCode = m_impl->nngInitFiniPair.InitResult();
+
+    if( retCode != 0 )
+    {
+        wxLogTrace( TraceNng, wxString::Format( wxS( "Got error code %d from nng_init!" ), retCode ) );
+        return false;
+    }
+
+    retCode = nng_req0_open( &m_impl->socket );
 
     if( retCode != 0 )
     {
@@ -298,7 +317,7 @@ bool KINNG_REQUEST_CLIENT::Start()
     {
         wxLogTrace( TraceNng,
                     wxString::Format( wxS( "Got error code %d from nng_dial!" ), retCode ) );
-        nng_close( m_impl->socket );
+        KINNG_CloseSocket( m_impl->socket );
         return false;
     }
 
@@ -340,7 +359,7 @@ void KINNG_REQUEST_CLIENT::Stop()
     if( m_impl->reaper.joinable() )
         m_impl->reaper.join();
 
-    nng_close( m_impl->socket );
+    KINNG_CloseSocket( m_impl->socket );
 }
 
 
@@ -400,7 +419,7 @@ std::uint64_t KINNG_REQUEST_CLIENT::Request( const std::string& aPayload, int aT
     if( aTimeoutMs > 0 )
     {
         req->deadline = nng_clock() + aTimeoutMs;
-        nng_aio_set_expire( req->aio, req->deadline );
+        nng_aio_set_timeout( req->aio, aTimeoutMs );
     }
 
     nng_msg* msg = nullptr;
@@ -492,9 +511,16 @@ void KINNG_REQUEST_CLIENT::aioCallback( void* aArg )
 
             if( !withdrawn && req->client->m_impl->running.load() )
             {
-                // Each operation consumes the expiry, so the receive gets whatever the send left
+                // Each operation consumes its timeout, so give the receive only the time left
                 if( req->deadline )
-                    nng_aio_set_expire( req->aio, req->deadline );
+                {
+                    nng_duration remaining = static_cast<nng_duration>( req->deadline - nng_clock() );
+
+                    if( remaining < 0 )
+                        remaining = 0;
+
+                    nng_aio_set_timeout( req->aio, remaining );
+                }
 
                 nng_ctx_recv( req->ctx, req->aio );
                 return;

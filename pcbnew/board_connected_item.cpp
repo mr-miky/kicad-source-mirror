@@ -36,6 +36,22 @@
 
 using namespace std::placeholders;
 
+static thread_local bool s_allowNetCreation = true;
+
+
+BOARD_CONNECTED_ITEM::NET_CREATION_BLOCKER::NET_CREATION_BLOCKER() :
+        m_previous( s_allowNetCreation )
+{
+    s_allowNetCreation = false;
+}
+
+
+BOARD_CONNECTED_ITEM::NET_CREATION_BLOCKER::~NET_CREATION_BLOCKER()
+{
+    s_allowNetCreation = m_previous;
+}
+
+
 BOARD_CONNECTED_ITEM::BOARD_CONNECTED_ITEM( BOARD_ITEM* aParent, KICAD_T idtype ) :
     BOARD_ITEM( aParent, idtype ),
     m_netinfo( NETINFO_LIST::OrphanedItem() )
@@ -66,7 +82,7 @@ void BOARD_CONNECTED_ITEM::UnpackNet( const kiapi::board::types::Net& aProto )
         {
             SetNet( net );
         }
-        else
+        else if( s_allowNetCreation )
         {
             NETINFO_ITEM* newnet = new NETINFO_ITEM( board, name, 0 );
             board->Add( newnet );
@@ -97,13 +113,21 @@ bool BOARD_CONNECTED_ITEM::SetNetCode( int aNetCode, bool aNoAssert )
     else
         m_netinfo = NETINFO_LIST::OrphanedItem();
 
-    if( !aNoAssert )
-        wxASSERT( m_netinfo );
+    const bool found = m_netinfo != nullptr;
+
+    wxASSERT_MSG( found || aNoAssert, wxString::Format( wxS( "Net code %d is not on the board" ), aNetCode ) );
+
+    // GetNet() callers do not expect null, so a missing net falls back to unconnected
+    if( !found && board )
+        m_netinfo = board->FindNet( NETINFO_LIST::UNCONNECTED );
+
+    if( !m_netinfo )
+        m_netinfo = NETINFO_LIST::OrphanedItem();
 
     if( board && !( GetFlags() & ROUTER_TRANSIENT ) )
         board->InvalidateClearanceCache( m_Uuid );
 
-    return ( m_netinfo != nullptr );
+    return found;
 }
 
 

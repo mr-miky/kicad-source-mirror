@@ -129,7 +129,8 @@ public:
      *
      * @param aShapes the shapes referenced by the constraints (resolved by the caller).
      * @param aConstraints the constraints relating those shapes.
-     * @param aFixedShapes shapes to treat as immovable references (their whole span is frozen).
+     * @param aFixedShapes shapes and dimensions to treat as immovable references (their whole span
+     *                  is frozen).
      * @param aDimensions dimensions referenced by the constraints; each contributes its two feature
      *                  points, so a coincident constraint can drag a dimension along with a shape.
      * @param aPads pads referenced by the constraints; each contributes its centre point.
@@ -260,6 +261,16 @@ public:
      * constraints beside it that do hold. Returns how many were removed.
      */
     int DropStaleRelations();
+
+    /**
+     * Move each unlocked dimension endpoint bound by a coincident to a shape point onto that point.
+     *
+     * A dimension only measures, so an endpoint a little off its binding is stale rather than a
+     * contradiction.  Dimension to dimension bindings inherit the position through the chain.
+     *
+     * @param aConstraints the constraints the adapter was built from.
+     */
+    void SeedBoundDimensions( const std::vector<PCB_CONSTRAINT*>& aConstraints );
 
 private:
     enum class SHAPE_KIND
@@ -506,6 +517,10 @@ protected:
     /// Rewind to the state the next speculative solve starts from.
     bool rewind() { return m_adapter && m_adapter->Restore( m_baseline ); }
 
+    /// Write the geometry as the board held it before seeding, then rewind, so a refused solve
+    /// leaves every item as the user had it
+    void applyBoardBaseline( const std::function<void( BOARD_ITEM* )>& aBeforeModify );
+
     /// Seed a snap result at the cursor, rejecting a cluster that was already broken.
     SNAP_RESULT startResult( const SNAP_SOURCE_CONTEXT& aContext ) const;
 
@@ -521,6 +536,7 @@ protected:
     BOARD*                                    m_board = nullptr;
     std::unique_ptr<BOARD_CONSTRAINT_ADAPTER> m_adapter;
     BOARD_CONSTRAINT_ADAPTER::SNAPSHOT        m_baseline;
+    BOARD_CONSTRAINT_ADAPTER::SNAPSHOT        m_boardBaseline;
     bool                                      m_baseConflict = false;
 };
 
@@ -549,7 +565,8 @@ private:
 class BOARD_CONSTRAINT_MOVE_SESSION : public BOARD_CONSTRAINT_SESSION
 {
 public:
-    bool Build( BOARD* aBoard, const std::vector<PCB_SHAPE*>& aEditedShapes,
+    /// False when nothing edited is constrained or a bound non-shape such as a dimension is edited
+    bool Build( BOARD* aBoard, const std::vector<BOARD_ITEM*>& aEditedItems,
                 const VECTOR2I& aReference );
     SNAP_RESULT ResolveCandidates( const SNAP_SOURCE_CONTEXT& aContext,
                                    const std::vector<SNAP_CANDIDATE>& aCandidates );
@@ -695,11 +712,21 @@ void ReSolveShapeClusters( BOARD* aBoard, const std::vector<PCB_SHAPE*>& aShapes
                            const std::function<void( BOARD_ITEM* )>& aBeforeModify = {} );
 
 
-/// Re-solve clusters whose new geometry is authoritative holding every edited shape fully fixed
+/// Follow arcs whose start and end were exchanged by a mirror or flip: that reverses winding and
+/// KiCad arcs are always counter-clockwise, so the endpoint a START or END member named is now the
+/// other one. Swaps those anchors on every constraint naming a shape in @p aShapes, staging each
+/// constraint through @p aBeforeModify first. Call right after the transform, before re-solving.
+void SwapReversedArcAnchors( BOARD* aBoard, const std::vector<PCB_SHAPE*>& aShapes,
+                             const std::function<void( BOARD_ITEM* )>& aBeforeModify = {} );
+
+
+/// Re-solve clusters whose new geometry is authoritative holding every edited item fully fixed
 /// so only constrained neighbors move a failed solve leaves that cluster untouched
-bool ReSolveShapeClustersHoldingEdited( BOARD* aBoard, const std::vector<PCB_SHAPE*>& aEditedShapes,
+/// @p aTranslated means every edited item moved by one offset so a cluster moved whole is left as is
+bool ReSolveShapeClustersHoldingEdited( BOARD* aBoard, const std::vector<BOARD_ITEM*>& aEditedItems,
                                         std::vector<PCB_SHAPE*>*                  aModified = nullptr,
-                                        const std::function<void( BOARD_ITEM* )>& aBeforeModify = {} );
+                                        const std::function<void( BOARD_ITEM* )>& aBeforeModify = {},
+                                        bool                                      aTranslated = false );
 
 
 /// Re-solve after a resize, e.g. a circle radius edit. Holds aShape fixed so its neighbors adjust.

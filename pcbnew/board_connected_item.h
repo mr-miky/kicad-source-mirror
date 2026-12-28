@@ -96,11 +96,30 @@ public:
     }
 
     /**
-     * Assigns a net to this item from an API message.  If the net does not yet exist, it will be created.
+     * Assigns a net to this item from an API message.  If the net does not yet exist, it will be
+     * created unless net creation is blocked by a NET_CREATION_BLOCKER.
      * @param aProto is the protobuf message to unpack a net from
      */
     void UnpackNet( const kiapi::board::types::Net& aProto );
     void PackNet( kiapi::board::types::Net* aProto ) const;
+
+    /**
+     * RAII guard that stops UnpackNet() from adding missing nets to the board while active.
+     * Used when deserializing proposed items that must not modify the document. Necessary because
+     * many different call sites can potentially call UnpackNet.
+     */
+    class NET_CREATION_BLOCKER
+    {
+    public:
+        NET_CREATION_BLOCKER();
+        ~NET_CREATION_BLOCKER();
+
+        NET_CREATION_BLOCKER( const NET_CREATION_BLOCKER& ) = delete;
+        NET_CREATION_BLOCKER& operator=( const NET_CREATION_BLOCKER& ) = delete;
+
+    private:
+        bool m_previous;
+    };
 
     /**
      * @return the net code.
@@ -119,8 +138,8 @@ public:
      *
      * @param aNetCode is a net code for the new net. It has to exist in #NETINFO_LIST held
      *                 by #BOARD.
-     * @param aNoAssert if true, do not assert that the net exists.  Otherwise, item is assigned
-     *                  to the unconnected net.
+     * @param aNoAssert if true, do not assert that the net exists.  Either way, a net that does
+     *                  not exist leaves the item on the unconnected net.
      * @return true on success, false if the net did not exist
      */
     virtual bool SetNetCode( int aNetCode, bool aNoAssert );

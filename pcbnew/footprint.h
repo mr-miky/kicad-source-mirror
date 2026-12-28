@@ -88,7 +88,6 @@ enum FOOTPRINT_ATTR_T
     FP_EXCLUDE_FROM_POS_FILES   = 0x0004,
     FP_EXCLUDE_FROM_BOM         = 0x0008,
     FP_BOARD_ONLY               = 0x0010,   // Footprint has no corresponding symbol
-    FP_JUST_ADDED               = 0x0020,   // Footprint just added by netlist update
     FP_DNP                      = 0x0040,
     FP_EXCLUDE_FROM_SIM         = 0x0080
 };
@@ -280,6 +279,13 @@ public:
 
     void Serialize( google::protobuf::Any &aContainer ) const override;
     bool Deserialize( const google::protobuf::Any &aContainer ) override;
+
+    /**
+     * Serialize or deserialize this footprint, optionally using footprint-local coordinates for
+     * the definition children and mandatory fields.
+     */
+    void Serialize( google::protobuf::Any &aContainer, bool aLocalCoordinates ) const;
+    bool Deserialize( const google::protobuf::Any &aContainer, bool aLocalCoordinates );
 
     void SerializeDefinition( kiapi::board::types::Footprint* aOutput ) const;
     bool DeserializeDefinition( const kiapi::board::types::Footprint& aInput );
@@ -577,6 +583,13 @@ public:
     }
 
     /**
+     * Split a net-tie pad group into its pad numbers.
+     *
+     * Commas separate the numbers.  A comma that is part of a pad number is backslash-escaped.
+     */
+    static std::vector<wxString> ParseNetTiePadGroup( const wxString& aGroup );
+
+    /**
      * @return a map from pad numbers to net-tie group indices.  If a pad is not a member of
      *         a net-tie group its index will be -1.
      */
@@ -722,12 +735,14 @@ public:
      * @param aIncludeText set to true to transform text shapes.
      * @param aIncludeShapes set to true to transform footprint shapes.
      * @param aIncludePrivateItems set to true to include private items.
+     * @param aItemFilter returns false for texts, fields and graphics to leave out; ignored if empty.
      */
     void TransformFPShapesToPolySet( SHAPE_POLY_SET& aBuffer, PCB_LAYER_ID aLayer, int aClearance,
                                      int aError, ERROR_LOC aErrorLoc,
                                      bool aIncludeText = true,
                                      bool aIncludeShapes = true,
-                                     bool aIncludePrivateItems = false ) const;
+                                     bool aIncludePrivateItems = false,
+                                     const std::function<bool( const BOARD_ITEM& )>& aItemFilter = {} ) const;
 
     /**
      * This function is the same as TransformFPShapesToPolySet but only generates text.
@@ -1199,26 +1214,6 @@ public:
     virtual const BOX2I ViewBBox() const override;
 
     /**
-     * Test for validity of a name of a footprint to be used in a footprint library
-     * ( no spaces, dir separators ... ).
-     *
-     * @param aName is the name in library to validate.
-     * @return true if the given name is valid
-     */
-    static bool IsLibNameValid( const wxString& aName );
-
-    /**
-     * Test for validity of the name in a library of the footprint ( no spaces, dir
-     * separators ... ).
-     *
-     * @param aUserReadable set to false to get the list of invalid characters or  true to get
-     *                      a readable form (i.e ' ' = 'space' '\\t'= 'tab').
-     *
-     * @return the list of invalid chars in the library name.
-     */
-    static const wxChar* StringLibNameInvalidChars( bool aUserReadable );
-
-    /**
      * Return true if a board footprint differs from the library version.
      */
     bool FootprintNeedsUpdate( const FOOTPRINT* aLibFP, int aCompareFlags = 0, REPORTER* aReporter = nullptr );
@@ -1370,10 +1365,6 @@ public:
         bool operator()( const PAD* aFirst, const PAD* aSecond ) const;
     };
 #endif
-    struct cmp_zones
-    {
-        bool operator()( const ZONE* aFirst, const ZONE* aSecond ) const;
-    };
 
 protected:
     virtual void swapData( BOARD_ITEM* aImage ) override;

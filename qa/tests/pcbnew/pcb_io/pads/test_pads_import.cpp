@@ -2191,4 +2191,41 @@ BOOST_AUTO_TEST_CASE( Issue26036_TestPointViaKept )
 }
 
 
+// Imported zones inherit the netclass clearance instead of the board default zone clearance
+BOOST_AUTO_TEST_CASE( Issue26319_ZoneInheritsNetclassClearance )
+{
+    PCB_IO_PADS plugin;
+
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue26319.asc";
+
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
+
+    BOOST_REQUIRE( board != nullptr );
+    BOOST_REQUIRE( !board->Zones().empty() );
+
+    for( ZONE* zone : board->Zones() )
+        BOOST_CHECK_EQUAL( zone->GetLocalClearance().value_or( 0 ), 0 );
+}
+
+
+BOOST_AUTO_TEST_CASE( Issue26035_ThermalSpokeAngle )
+{
+    PCB_IO_PADS plugin;
+    wxString filename = KI_TEST::GetPcbnewTestDataDir() + "plugins/pads/issue26035/DummyTest.asc";
+
+    std::unique_ptr<BOARD> board = plugin.LoadBoard( filename, nullptr, nullptr );
+    BOOST_REQUIRE( board != nullptr );
+
+    FOOTPRINT* e1 = board->FindFootprintByReference( wxT( "E1" ) );
+    BOOST_REQUIRE( e1 );
+
+    PAD* pad = e1->FindPadByNumber( wxT( "1" ) );
+    BOOST_REQUIRE( pad );
+    BOOST_REQUIRE( pad->GetShape( F_Cu ) == PAD_SHAPE::CIRCLE );
+
+    // RT orientation 0 must not leave the 45 degree round pad default
+    BOOST_CHECK_EQUAL( pad->GetThermalSpokeAngle( F_Cu ).AsDegrees(), 0.0 );
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

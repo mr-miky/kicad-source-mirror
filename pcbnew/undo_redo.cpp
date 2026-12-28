@@ -46,6 +46,7 @@ using namespace std::placeholders;
 #include <wx/msgdlg.h>
 #include <pcb_board_outline.h>
 #include <pcb_drill_map.h>
+#include <undo_connectivity.h>
 #include <undo_group_state.h>
 #include <embedded_files_undo_item.h>
 
@@ -204,7 +205,7 @@ static bool undoListContainsShapesOrFootprints( const PICKED_ITEMS_LIST* aList )
 {
     for( unsigned ii = 0; ii < aList->GetCount(); ++ii )
     {
-        switch( aList->GetPickedItem( ii )->Type() )
+        switch( aList->GetItemWrapper( ii ).GetItemType() )
         {
         case PCB_SHAPE_T:
         case PCB_FOOTPRINT_T:
@@ -226,11 +227,8 @@ static bool undoListContainsDrillMap( const PICKED_ITEMS_LIST* aList )
 {
     for( unsigned ii = 0; ii < aList->GetCount(); ++ii )
     {
-        if( EDA_ITEM* item = aList->GetPickedItem( ii ) )
-        {
-            if( item->Type() == PCB_DRILL_MAP_T )
-                return true;
-        }
+        if( aList->GetItemWrapper( ii ).GetItemType() == PCB_DRILL_MAP_T )
+            return true;
     }
 
     return false;
@@ -329,11 +327,53 @@ void PCB_BASE_EDIT_FRAME::RestoreCopyFromRedoList( wxCommandEvent& aEvent )
 }
 
 
+void UNDO_CONNECTIVITY::NoteItem( const EDA_ITEM* aItem )
+{
+    switch( aItem->Type() )
+    {
+    // Net codes key the connectivity tables, and a footprint swaps pads in and out without them
+    case PCB_NETINFO_T:
+    case PCB_PAD_T:
+        m_fullRebuild = true;
+        KI_FALLTHROUGH;
+
+    case PCB_FOOTPRINT_T:
+    case PCB_TRACE_T:
+    case PCB_ARC_T:
+    case PCB_VIA_T:
+    case PCB_ZONE_T:
+        m_dirty = true;
+        break;
+
+    default:
+        break;
+    }
+}
+
+
+void UNDO_CONNECTIVITY::Update( BOARD& aBoard ) const
+{
+    if( !m_dirty )
+        return;
+
+    // An incremental update only searches what changed, so after a cancelled build the rest stays unconnected
+    if( m_fullRebuild || aBoard.GetConnectivity()->IsBuildCancelled() )
+    {
+        aBoard.BuildConnectivity();
+    }
+    else
+    {
+        // Create Net in the track dialog adds a net with no picker of its own
+        aBoard.GetConnectivity()->RefreshNetcodeMap( &aBoard );
+    }
+
+    aBoard.CompileRatsnest();
+}
+
+
 void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool aRehatchShapes )
 {
     bool not_found = false;
-    bool reBuild_ratsnest = false;
-    bool deep_reBuild_ratsnest = false;  // true later if pointers must be rebuilt
     bool solder_mask_dirty = false;
     bool current_show_ratsnest = GetPcbNewSettings()->m_Display.m_ShowGlobalRatsnest;
     std::vector<BOX2I> dirty_rule_areas;
@@ -434,7 +474,8 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
                 }
             };
 
-    UNDO_GROUP_STATE groupState( *GetBoard(), *aList );
+    UNDO_GROUP_STATE  groupState( *GetBoard(), *aList );
+    UNDO_CONNECTIVITY connectivityUpdate;
 
     // Undo in the reverse order of list creation: (this can allow stacked changes
     // like the same item can be changes and deleted in the same complex command
@@ -442,7 +483,7 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
     // Restore changes in reverse order
     for( int ii = (int) aList->GetCount() - 1; ii >= 0 ; ii-- )
     {
-        EDA_ITEM* eda_item = aList->GetPickedItem( (unsigned) ii );
+        ITEM_PICKER& picker = aList->GetItemWrapper( (unsigned) ii );
 
         /* Test for existence of item on board.
          * It could be deleted, and no more on board:
@@ -451,7 +492,7 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
          * This test avoids a Pcbnew crash
          * Obviously, this test is not made for deleted items
          */
-        UNDO_REDO status = aList->GetPickedItemStatus( ii );
+        UNDO_REDO status = picker.GetStatus();
 
         if( status != UNDO_REDO::DELETED
                 && status != UNDO_REDO::DRILLORIGIN     // origin markers never on board
@@ -459,7 +500,12 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
                 && status != UNDO_REDO::PAGESETTINGS     // nor are page settings proxy items
                 && status != UNDO_REDO::EMBEDDED_FILES )
         {
-            if( !GetBoard()->ResolveItem( eda_item->m_Uuid, true ) )
+            // Undoing a footprint change swaps its children with the image's, which can since be deleted
+            if( BOARD_ITEM* item = GetBoard()->ResolveItem( picker.GetItemId(), true ) )
+            {
+                picker.RebindItem( item );
+            }
+            else
             {
                 // Remove this non existent item
                 aList->RemovePicker( ii );
@@ -472,29 +518,9 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
             }
         }
 
-        // see if we must rebuild ratsnets and pointers lists
-        switch( eda_item->Type() )
-        {
-        case PCB_FOOTPRINT_T:
-            deep_reBuild_ratsnest = true;   // Pointers on pads can be invalid
-            KI_FALLTHROUGH;
+        EDA_ITEM* eda_item = picker.GetItem();
 
-        case PCB_ZONE_T:
-        case PCB_TRACE_T:
-        case PCB_ARC_T:
-        case PCB_VIA_T:
-        case PCB_PAD_T:
-            reBuild_ratsnest = true;
-            break;
-
-        case PCB_NETINFO_T:
-            reBuild_ratsnest = true;
-            deep_reBuild_ratsnest = true;
-            break;
-
-        default:
-            break;
-        }
+        connectivityUpdate.NoteItem( eda_item );
 
         switch( eda_item->Type() )
         {
@@ -532,11 +558,6 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
                 BOARD_ITEM*           item = static_cast<BOARD_ITEM*>( eda_item );
                 BOARD_ITEM*           image = static_cast<BOARD_ITEM*>( aList->GetPickedItemLink( ii ) );
                 BOARD_ITEM_CONTAINER* parent = GetBoard();
-
-                // The stored pointer can be stale if a swap (e.g. ExchangeFootprint)
-                // replaced the live item earlier. Resolve by UUID to find the current one.
-                if( BOARD_ITEM* resolved = GetBoard()->ResolveItem( item->m_Uuid, true ) )
-                    item = resolved;
 
                 if( item->GetParentFootprint() )
                     parent = item->GetParentFootprint();
@@ -672,6 +693,9 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
 
     groupState.Restore( *aList );
 
+    // An item restored onto a net deleted since would otherwise get an airline from the update below
+    GetBoard()->SanitizeNetcodes();
+
     if( IsType( FRAME_PCB_EDITOR ) )
     {
         if( !dirty_rule_areas.empty()
@@ -681,12 +705,7 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
             view->UpdateCollidingItems( dirty_rule_areas, { PCB_TRACE_T, PCB_ARC_T, PCB_VIA_T, PCB_PAD_T } );
         }
 
-        if( reBuild_ratsnest || deep_reBuild_ratsnest )
-        {
-            // Connectivity may have changed; rebuild internal caches to remove stale items
-            GetBoard()->BuildConnectivity();
-            GetBoard()->CompileRatsnest();
-        }
+        connectivityUpdate.Update( *GetBoard() );
 
         if( solder_mask_dirty )
             HideSolderMask();
@@ -696,8 +715,6 @@ void PCB_BASE_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList, bool
 
     PCB_SELECTION_TOOL* selTool = m_toolManager->GetTool<PCB_SELECTION_TOOL>();
     selTool->RebuildSelection();
-
-    GetBoard()->SanitizeNetcodes();
 
     // Invoke bulk BOARD_LISTENER callbacks
     std::vector<BOARD_ITEM*> added_items, deleted_items, changed_items;

@@ -21,11 +21,15 @@
 
 #include <libraries/library_table.h>
 #include <mdw/client/mdw_library_sources.h>
+#include <mdw_runtime/mdw_strings.h>
 
 #include <qa_utils/file_utils.h>
 #include <qa_utils/wx_utils/unit_test_utils.h>
 
+#include <json_common.h>
+
 #include <filesystem>
+#include <fstream>
 #include <set>
 
 namespace fs = std::filesystem;
@@ -54,6 +58,20 @@ std::vector<wxString> acmeLibraryNames()
     }
 
     return names;
+}
+
+
+void writeText( const fs::path& aFile, const std::string& aText )
+{
+    std::ofstream out( aFile, std::ios::binary );
+    out << aText;
+}
+
+
+nlohmann::json readJson( const fs::path& aFile )
+{
+    std::ifstream in( aFile, std::ios::binary );
+    return nlohmann::json::parse( in, nullptr, false );
 }
 
 
@@ -128,6 +146,30 @@ BOOST_AUTO_TEST_CASE( LocatorDropsEmbeddedCredentials )
 }
 
 
+// A setup that matched a saved source on another server would send its login there
+BOOST_AUTO_TEST_CASE( LocatorsOnOtherServersDiffer )
+{
+    BOOST_CHECK( !MDW_LIBRARY_SOURCES::SameLocator( wxS( "git@a:team@archive/board.git" ),
+                                                    wxS( "git@b:team@archive/board.git" ) ) );
+}
+
+
+// kicad-mdw-git stores the address a copy was cloned from, which a caller bypassing the client may hand it raw
+BOOST_AUTO_TEST_CASE( StoredUrlDropsUserAndSecretQuery )
+{
+    BOOST_CHECK_EQUAL( MdwUrlWithoutSecrets( "https://user:tok@h/a.git" ), "https://h/a.git" );
+    BOOST_CHECK_EQUAL( MdwUrlWithoutSecrets( " https://tok@h/a.git" ), " https://h/a.git" );
+    BOOST_CHECK_EQUAL( MdwUrlWithoutSecrets( "https://h/acme.git?private_token=abc&ref=main" ),
+                       "https://h/acme.git?ref=main" );
+    BOOST_CHECK_EQUAL( MdwUrlWithoutSecrets( "https://h/acme.git?access%5Ftoken=abc&ref=a%2Fb" ),
+                       "https://h/acme.git?ref=a%2Fb" );
+
+    // A locator names a copy by its exact text
+    BOOST_CHECK_EQUAL( MdwUrlWithoutSecrets( "https://h/acme.git?ref=main&" ), "https://h/acme.git?ref=main&" );
+    BOOST_CHECK_EQUAL( MdwUrlWithoutSecrets( "file:///srv/git/parts?key=lab" ), "file:///srv/git/parts?key=lab" );
+}
+
+
 // Set Up from a project's record names the copy as the project did, so every teammate's descriptions match
 BOOST_AUTO_TEST_CASE( SetUpNamesTheCopyAsRecorded )
 {
@@ -159,6 +201,35 @@ BOOST_AUTO_TEST_CASE( UnpinnedRowsUseTeamLibrariesVariable )
         BOOST_CHECK_MESSAGE( row.URI().StartsWith( wxS( "${KICAD_TEAM_LIBRARIES}/acme-library/" ) ), row.URI() );
         BOOST_CHECK_EQUAL( row.Description(), wxS( "acme-library (team library)" ) );
     }
+}
+
+
+// An index that cannot be read says nothing about its copy, so the copy's rows stay
+BOOST_AUTO_TEST_CASE( UnreadableIndexKeepsItsRows )
+{
+    ACME_COPY acme;
+
+    LIBRARY_TABLE         table( false, wxS( "(sym_lib_table (version 7))" ), LIBRARY_TABLE_SCOPE::GLOBAL );
+    std::vector<wxString> conflicts;
+
+    BOOST_REQUIRE( MDW_SETUP::SyncLibraryRows( table, MDW_LIBRARY_TYPE::SYMBOL, { acme.config }, conflicts, {},
+                                               acme.sources ) );
+
+    const size_t   rows = table.Rows().size();
+    const fs::path index = acme.temp.Path() / "copies" / ".kicad" / ( acme.config.name.utf8_string() + ".json" );
+
+    BOOST_REQUIRE( rows > 0 );
+    BOOST_REQUIRE( fs::exists( index ) );
+
+    // Cut short, as a read that fails partway leaves it
+    const std::uintmax_t half = fs::file_size( index ) / 2;
+
+    fs::resize_file( index, half );
+    BOOST_REQUIRE_EQUAL( fs::file_size( index ), half );
+
+    BOOST_CHECK( !MDW_SETUP::SyncLibraryRows( table, MDW_LIBRARY_TYPE::SYMBOL, { acme.config }, conflicts, {},
+                                              acme.sources ) );
+    BOOST_CHECK_EQUAL( table.Rows().size(), rows );
 }
 
 
@@ -232,6 +303,64 @@ BOOST_AUTO_TEST_CASE( BackupRootIsBesideCopy )
     BOOST_CHECK( backups.lexically_relative( root ).begin()->string() != ".." );
     BOOST_CHECK_EQUAL( backups.parent_path().parent_path().filename().string(), ".kicad" );
     BOOST_CHECK_EQUAL( backups.filename().string(), "acme-library" );
+}
+
+
+// A later build's keys and the entries this one skips belong to someone, so an edit writes them back
+BOOST_AUTO_TEST_CASE( EditKeepsUnknownKeysAndEntries )
+{
+    KI_TEST::SCOPED_TEMP_DIR temp( wxS( "mdw-library-rows" ) );
+    const fs::path           userFile = temp.Path() / "sources.json";
+
+    writeText( userFile, R"({ "version": 7, "site_hint": "x", "sources": [
+                 { "id": "good", "backend": "org.kicad.mdw.git", "locator": "https://git.example.com/acme-library.git",
+                   "name": "acme-library", "future": 1 },
+                 { "id": "../bad", "backend_id": "org.kicad.mdw.git", "locator": "https://git.example.com/bad.git",
+                   "name": "../bad" } ] })" );
+
+    MDW_LIBRARY_SOURCES sources( temp.ChildPathStr( wxS( "sources.json" ) ), temp.ChildPathStr( wxS( "site.json" ) ),
+                                 temp.CreateChildDirStr( wxS( "copies" ) ) );
+
+    BOOST_REQUIRE( sources.SetAccount( wxS( "good" ), wxS( "alice" ) ).IsOk() );
+
+    nlohmann::json after = readJson( userFile );
+    BOOST_CHECK_EQUAL( after["site_hint"], "x" );
+    BOOST_REQUIRE_EQUAL( after["sources"].size(), 2u );
+    BOOST_CHECK_EQUAL( after["sources"][0]["future"], 1 );
+    BOOST_CHECK_EQUAL( after["sources"][0]["backend_id"], "org.kicad.mdw.git" );
+    BOOST_CHECK_EQUAL( after["sources"][0]["backend"], "org.kicad.mdw.git" );
+    BOOST_CHECK_EQUAL( after["sources"][1]["id"], "../bad" );
+}
+
+
+// A copy synced by an earlier build keeps the revisions its check-ins made
+BOOST_AUTO_TEST_CASE( LegacyCheckedInKeyStillReads )
+{
+    ACME_COPY acme;
+
+    acme.copy.members.push_back( { wxS( "m1" ), acme.copy.libraries.front().library_id, wxS( "R" ),
+                                   wxS( "passives.kicad_sym#R" ), wxS( "rev-1" ) } );
+    BOOST_REQUIRE( acme.sources.WriteCopy( acme.copy ).IsOk() );
+
+    const fs::path index = acme.temp.Path() / "copies" / ".kicad" / "acme-library.json";
+    nlohmann::json json = readJson( index );
+
+    // An older build reads only the legacy keys
+    BOOST_REQUIRE_EQUAL( json["members"][0]["checkedIn"], "rev-1" );
+
+    json.erase( "backend_id" );
+    json["members"][0].erase( "checked_in" );
+    writeText( index, json.dump() );
+
+    MDW_LIBRARY_SOURCES reread( acme.temp.ChildPathStr( wxS( "sources.json" ) ),
+                                acme.temp.ChildPathStr( wxS( "site.json" ) ),
+                                acme.temp.ChildPathStr( wxS( "copies" ) ) );
+
+    std::optional<MDW_LIBRARY_COPY> copy = reread.Copy( acme.config.id );
+
+    BOOST_REQUIRE( copy );
+    BOOST_REQUIRE_EQUAL( copy->members.size(), 1u );
+    BOOST_CHECK_EQUAL( copy->members[0].checked_in, wxS( "rev-1" ) );
 }
 
 

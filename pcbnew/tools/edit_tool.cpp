@@ -2415,9 +2415,9 @@ int EDIT_TOOL::Properties( const TOOL_EVENT& aEvent )
     {
         if( CONSTRAINT_EDIT_TOOL* constraintTool = m_toolMgr->GetTool<CONSTRAINT_EDIT_TOOL>() )
         {
-            std::vector<PCB_SHAPE*> shapes;
-            collectConstraintShapes( selection, shapes );
-            constraintTool->SolveAfterEdit( shapes );
+            std::vector<BOARD_ITEM*> items;
+            collectConstraintItems( selection, items );
+            constraintTool->SolveAfterEdit( items );
         }
     }
 
@@ -2483,7 +2483,7 @@ int EDIT_TOOL::EditVertices( const TOOL_EVENT& aEvent )
 }
 
 
-void EDIT_TOOL::collectConstraintShapes( const SELECTION& aSelection, std::vector<PCB_SHAPE*>& aShapes )
+void EDIT_TOOL::collectConstraintItems( const SELECTION& aSelection, std::vector<BOARD_ITEM*>& aItems )
 {
     // Recurse so constrained shapes carried inside a transformed footprint or group seed their
     // clusters too; a top-level-only walk would leave those constraints silently violated.
@@ -2497,8 +2497,8 @@ void EDIT_TOOL::collectConstraintShapes( const SELECTION& aSelection, std::vecto
                 if( !aItem || !visited.insert( aItem ).second )
                     return;
 
-                if( aItem->Type() == PCB_SHAPE_T )
-                    aShapes.push_back( static_cast<PCB_SHAPE*>( aItem ) );
+                if( aItem->Type() == PCB_SHAPE_T || BaseType( aItem->Type() ) == PCB_DIMENSION_T )
+                    aItems.push_back( aItem );
 
                 aItem->RunOnChildren( collect, RECURSE_MODE::NO_RECURSE );
             };
@@ -2518,8 +2518,17 @@ void EDIT_TOOL::reSolveConstraintsAfterEdit( const PCB_SELECTION& aSelection )
     if( !constraintTool )
         return;
 
+    std::vector<BOARD_ITEM*> items;
+    collectConstraintItems( aSelection, items );
+
+    // Transforms re-anchor shapes only
     std::vector<PCB_SHAPE*> shapes;
-    collectConstraintShapes( aSelection, shapes );
+
+    for( BOARD_ITEM* item : items )
+    {
+        if( item->Type() == PCB_SHAPE_T )
+            shapes.push_back( static_cast<PCB_SHAPE*>( item ) );
+    }
 
     constraintTool->SolveAfterMove( shapes );
 }
@@ -2767,6 +2776,31 @@ static std::vector<BOARD_ITEM*> mirrorTargets( const SELECTION& aSelection )
 }
 
 
+static void collectShapes( BOARD_ITEM* aItem, std::vector<PCB_SHAPE*>& aShapes )
+{
+    if( aItem->Type() == PCB_SHAPE_T )
+        aShapes.push_back( static_cast<PCB_SHAPE*>( aItem ) );
+
+    aItem->RunOnChildren( [&]( BOARD_ITEM* aChild )
+                          {
+                              if( aChild->Type() == PCB_SHAPE_T )
+                                  aShapes.push_back( static_cast<PCB_SHAPE*>( aChild ) );
+                          },
+                          RECURSE_MODE::RECURSE );
+}
+
+
+// Anchor rebinding goes in the transform commit so undo restores it
+static void followReversedArcs( BOARD_COMMIT& aCommit, const std::vector<PCB_SHAPE*>& aShapes )
+{
+    SwapReversedArcAnchors( aCommit.GetBoard(), aShapes,
+                            [&]( BOARD_ITEM* aConstraint )
+                            {
+                                aCommit.Modify( aConstraint );
+                            } );
+}
+
+
 /**
  * What a mirror operation could not move, so the caller can say why.
  */
@@ -2784,11 +2818,14 @@ struct MIRROR_SKIPS
  * Items without an arbitrary-axis mirror, are skipped for an oblique axis and mirrored
  * the axis-aligned way otherwise.
  */
-static MIRROR_SKIPS mirrorSelection( BOARD_COMMIT& aCommit, const SELECTION& aSelection, const SEG& aAxis )
+static MIRROR_SKIPS mirrorSelection( BOARD_COMMIT& aCommit, BOARD_COMMIT& aAnchorCommit, const SELECTION& aSelection,
+                                     const SEG& aAxis )
 {
     MIRROR_SKIPS skips;
 
     const bool axisAligned = ( aAxis.A.x == aAxis.B.x ) || ( aAxis.A.y == aAxis.B.y );
+
+    std::vector<PCB_SHAPE*> mirrored;
 
     for( BOARD_ITEM* item : mirrorTargets( aSelection ) )
     {
@@ -2832,10 +2869,20 @@ static MIRROR_SKIPS mirrorSelection( BOARD_COMMIT& aCommit, const SELECTION& aSe
         else
         {
             item->Mirror( aAxis );
+            collectShapes( item, mirrored );
         }
     }
 
+    followReversedArcs( aAnchorCommit, mirrored );
+
     return skips;
+}
+
+
+BOARD_COMMIT& EDIT_TOOL::anchorCommit( BOARD_COMMIT& aFallback )
+{
+    // A transform during a move is undone with the move, so its anchor changes must join the move commit
+    return m_dragging && m_moveCommit ? *m_moveCommit : aFallback;
 }
 
 
@@ -2874,7 +2921,7 @@ int EDIT_TOOL::Mirror( const TOOL_EVENT& aEvent )
             aEvent.IsAction( &PCB_ACTIONS::mirrorV ) ? FLIP_DIRECTION::TOP_BOTTOM : FLIP_DIRECTION::LEFT_RIGHT;
 
     const SEG          mirrorAxis = MIRROR_AXIS( mirrorPoint, flipDirection );
-    const MIRROR_SKIPS skips = mirrorSelection( *commit, selection, mirrorAxis );
+    const MIRROR_SKIPS skips = mirrorSelection( *commit, anchorCommit( *commit ), selection, mirrorAxis );
 
     // Don't push a separate undo entry when we're in the middle of a move operation.
     // The parent move will handle the commit.
@@ -2948,60 +2995,64 @@ int EDIT_TOOL::MirrorInteractive( const TOOL_EVENT& aEvent )
     view->Add( &axisPreview );
     view->SetVisible( &axisPreview, false );
 
-    const auto setCursor = [&]()
-    {
-        frame()->GetCanvas()->SetCurrentCursor( KICURSOR::PENCIL );
-    };
+    const auto setCursor =
+            [&]()
+            {
+                frame()->GetCanvas()->SetCurrentCursor( KICURSOR::PENCIL );
+            };
 
-    const auto setMsg = [&]( const wxString& aMsg )
-    {
-        m_statusPopup->SetText( aMsg );
-        m_statusPopup->Move( KIPLATFORM::UI::GetMousePosition() + wxPoint( 20, -50 ) );
-    };
+    const auto setMsg =
+            [&]( const wxString& aMsg )
+            {
+                m_statusPopup->SetText( aMsg );
+                m_statusPopup->Move( KIPLATFORM::UI::GetMousePosition() + wxPoint( 20, -50 ) );
+            };
 
-    const auto cancelAxis = [&]()
-    {
-        axisGeom.Reset();
-        view->SetVisible( &axisPreview, false );
-        view->Update( &axisPreview, KIGFX::GEOMETRY );
-        controls->SetAutoPan( false );
-        controls->CaptureCursor( false );
-        setMsg( _( "Select the first point of the mirror axis..." ) );
-    };
+    const auto cancelAxis =
+            [&]()
+            {
+                axisGeom.Reset();
+                view->SetVisible( &axisPreview, false );
+                view->Update( &axisPreview, KIGFX::GEOMETRY );
+                controls->SetAutoPan( false );
+                controls->CaptureCursor( false );
+                setMsg( _( "Select the first point of the mirror axis..." ) );
+            };
 
-    const auto applyMirror = [&]( const SEG& aAxis )
-    {
-        BOARD_COMMIT commit( this );
+    const auto applyMirror =
+            [&]( const SEG& aAxis )
+            {
+                BOARD_COMMIT commit( this );
 
-        const MIRROR_SKIPS skips = mirrorSelection( commit, selection, aAxis );
+                const MIRROR_SKIPS skips = mirrorSelection( commit, commit, selection, aAxis );
 
-        if( !commit.Empty() )
-        {
-            commit.Push( _( "Mirror" ) );
-            reSolveConstraintsAfterEdit( selection );
-        }
+                if( !commit.Empty() )
+                {
+                    commit.Push( _( "Mirror" ) );
+                    reSolveConstraintsAfterEdit( selection );
+                }
 
-        if( skips.footprints > 0 )
-        {
-            frame()->ShowInfoBarMsg( _( "Footprints cannot be mirrored. Use Flip to move them to "
-                                        "the other side of the board." ) );
-        }
-        else if( skips.groups > 0 )
-        {
-            frame()->ShowInfoBarMsg( _( "Groups containing footprints or other items that cannot be "
-                                        "mirrored were skipped." ) );
-        }
-        else if( skips.items > 0 )
-        {
-            frame()->ShowInfoBarMsg( _( "Items that cannot be mirrored about an arbitrary axis were "
-                                        "skipped." ) );
-        }
+                if( skips.footprints > 0 )
+                {
+                    frame()->ShowInfoBarMsg( _( "Footprints cannot be mirrored. Use Flip to move them to "
+                                                "the other side of the board." ) );
+                }
+                else if( skips.groups > 0 )
+                {
+                    frame()->ShowInfoBarMsg( _( "Groups containing footprints or other items that cannot be "
+                                                "mirrored were skipped." ) );
+                }
+                else if( skips.items > 0 )
+                {
+                    frame()->ShowInfoBarMsg( _( "Items that cannot be mirrored about an arbitrary axis were "
+                                                "skipped." ) );
+                }
 
-        if( selection.IsHover() )
-            m_toolMgr->RunAction( ACTIONS::selectionClear );
+                if( selection.IsHover() )
+                    m_toolMgr->RunAction( ACTIONS::selectionClear );
 
-        m_toolMgr->ProcessEvent( EVENTS::SelectedItemsModified );
-    };
+                m_toolMgr->ProcessEvent( EVENTS::SelectedItemsModified );
+            };
 
     Activate();
     // Must be done after Activate() so that it gets set into the correct context
@@ -3256,6 +3307,8 @@ int EDIT_TOOL::Flip( const TOOL_EVENT& aEvent )
 
     const FLIP_DIRECTION flipDirection = frame()->GetPcbNewSettings()->m_FlipDirection;
 
+    std::vector<PCB_SHAPE*> flipped;
+
     for( EDA_ITEM* item : selection )
     {
         if( !item->IsBOARD_ITEM() )
@@ -3267,10 +3320,13 @@ int EDIT_TOOL::Flip( const TOOL_EVENT& aEvent )
 
         boardItem->Flip( refPt, flipDirection );
         boardItem->Normalize();
+        collectShapes( boardItem, flipped );
 
         if( boardItem->Type() == PCB_FOOTPRINT_T )
             static_cast<FOOTPRINT*>( boardItem )->InvalidateComponentClassCache();
     }
+
+    followReversedArcs( anchorCommit( *commit ), flipped );
 
     // Don't push a separate undo entry when we're in the middle of a move operation.
     // The parent move will handle the commit.
@@ -3861,6 +3917,9 @@ int EDIT_TOOL::Duplicate( const TOOL_EVENT& aEvent )
                 // DeepDuplicate maps original to duplicate KIID per descendant while cloning the group
                 // so grouped constraints can be repointed unordered iteration blocks a later pairing
                 dupe_item = static_cast<PCB_GROUP*>( orig_item )->DeepDuplicate( true, &commit, &idMap );
+
+                if( !dupe_item )
+                    break;
 
                 dupe_item->RunOnChildren(
                         [&]( BOARD_ITEM* aItem )

@@ -207,6 +207,12 @@ SCH_PROPERTIES_PANEL::SCH_PROPERTIES_PANEL( wxWindow* aParent, SCH_BASE_FRAME* a
         m_urlEditorInstance = static_cast<PG_URL_EDITOR*>( wxPropertyGrid::RegisterEditorClass( urlEditor ) );
     }
 
+    m_urlEditorInstance->SetUriResolver(
+            [this]( const wxString& aUri )
+            {
+                return resolveUri( aUri );
+            } );
+
     Bind( wxEVT_MENU, &SCH_PROPERTIES_PANEL::onContextMenu, this, ID_CTX_ADD_FIELD );
     Bind( wxEVT_MENU, &SCH_PROPERTIES_PANEL::onContextMenu, this, ID_CTX_ADD_CUSTOM_PROPERTY );
     Bind( wxEVT_MENU, &SCH_PROPERTIES_PANEL::onContextMenu, this, ID_CTX_REMOVE_FIELD );
@@ -220,6 +226,24 @@ SCH_PROPERTIES_PANEL::~SCH_PROPERTIES_PANEL()
     m_unitEditorInstance->UpdateFrame( nullptr );
     m_fpEditorInstance->UpdateFrame( nullptr );
     m_urlEditorInstance->UpdateFrame( nullptr );
+}
+
+
+wxString SCH_PROPERTIES_PANEL::resolveUri( const wxString& aUri )
+{
+    SCH_SELECTION    fallbackSelection;
+    const SELECTION& selection = getSelection( fallbackSelection );
+
+    if( selection.Size() != 1 )
+        return aUri;
+
+    if( SCH_SYMBOL* symbol = dynamic_cast<SCH_SYMBOL*>( selection.Front() ) )
+    {
+        if( const SCH_FIELD* field = symbol->GetField( FIELD_T::DATASHEET ) )
+            return field->ResolveUri( aUri );
+    }
+
+    return aUri;
 }
 
 
@@ -571,6 +595,24 @@ bool SCH_PROPERTIES_PANEL::handleSheetFilenameChange( SCH_EDIT_FRAME* aFrame, SC
                                                        SCH_COMMIT& aChanges,
                                                        const wxString& aNewFilename )
 {
+    bool wasFileless = !aSheet->HasSchematicFile();
+
+    if( aNewFilename.IsEmpty() )
+    {
+        if( aSheet->HasSchematicFile() && !aSheet->GetFileName().IsEmpty() )
+        {
+            // If we end up needing to handle this, we would want to ask the user whether or not
+            // to delete the stale schematic file from disk
+            DisplayError( aFrame, _( "Cannot clear the filename for a sheet that has one set." ) );
+            return false;
+        }
+
+        SCH_SCREEN* currentScreen = aFrame->GetCurrentSheet().LastScreen();
+        aChanges.Modify( aSheet, currentScreen, RECURSE_MODE::NO_RECURSE );
+        aSheet->SetFileName( wxEmptyString );
+        return true;
+    }
+
     wxString newFilename = EnsureFileExtension( aNewFilename, FILEEXT::KiCadSchematicFileExtension );
 
     if( newFilename.IsEmpty() || !IsFullFileNameValid( newFilename ) )
@@ -588,12 +630,35 @@ bool SCH_PROPERTIES_PANEL::handleSheetFilenameChange( SCH_EDIT_FRAME* aFrame, SC
     if( newFilename == oldFilename )
         return true;
 
-    if( !aFrame->ChangeSheetFile( aSheet, newFilename ) )
+    bool undoable = true;
+
+    if( !aFrame->ChangeSheetFile( aSheet, newFilename, nullptr, &undoable ) )
         return false;
 
-    SCH_SCREEN* currentScreen = aFrame->GetCurrentSheet().LastScreen();
-    aChanges.Modify( aSheet, currentScreen, RECURSE_MODE::NO_RECURSE );
-    aSheet->SetFileName( newFilename );
+    if( undoable )
+    {
+        SCH_SCREEN* currentScreen = aFrame->GetCurrentSheet().LastScreen();
+        aChanges.Modify( aSheet, currentScreen, RECURSE_MODE::NO_RECURSE );
+        aSheet->SetFileName( newFilename );
+    }
+    else
+    {
+        // The file change replaced the sheet's screen, which is not part of SCH_SHEET's undo
+        // data, so the change cannot be undone.  Match the dialog's non-undoable flow.
+        aSheet->SetFileName( newFilename );
+        aFrame->ClearUndoRedoList();
+
+        std::vector<SCH_ITEM*> items{ aSheet };
+        aFrame->Schematic().OnItemsRemoved( items );
+        aFrame->Schematic().OnItemsAdded( items );
+        aFrame->OnModify();
+    }
+
+    if( wasFileless || !undoable )
+    {
+        aFrame->Schematic().RefreshHierarchy();
+        aFrame->UpdateHierarchyNavigator();
+    }
 
     return true;
 }

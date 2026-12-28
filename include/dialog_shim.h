@@ -25,6 +25,7 @@
 #include <eda_units.h>
 #include <kiway_holder.h>
 #include <wx/dialog.h>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
@@ -43,6 +44,7 @@ class wxSpinDoubleEvent;
 class wxStyledTextEvent;
 class wxPropertyGridEvent;
 class wxDataViewEvent;
+class wxTextCtrl;
 
 
 /**
@@ -192,6 +194,24 @@ public:
     void ExcludeFromControlUndoRedo( wxWindow* aWindow );
 
     /**
+     * Drop a control's undo/redo steps and take its current value as the starting point.
+     *
+     * For a control that has been switched to showing a different object, whose earlier steps
+     * would otherwise be applied to the new one.
+     */
+    void ResetControlHistory( wxWindow* aCtrl );
+
+    /**
+     * Record the changes made to a set of controls since their last undo step as a single step.
+     */
+    void RecordControlChanges( std::initializer_list<wxWindow*> aControls );
+
+    /**
+     * Make aCtrl's current text the one Escape restores, so the text it held when it took focus cannot come back.
+     */
+    void ResetEscapeText( wxTextCtrl* aCtrl );
+
+    /**
      * Register a UNIT_BINDER so that it can handle units in control-state save/restore
      *
      * @param aUnitBinder
@@ -243,6 +263,8 @@ protected:
      * wxInitDialogEvent handler.
      */
     void finishDialogSettings();
+
+    void DoCentre( int aDir ) override;
 
     /**
      * Constrain the dialog's minimum size, size and position to the work area of the display
@@ -330,6 +352,21 @@ private:
 
     void onChildSetFocus( wxFocusEvent& aEvent );
 
+    void onParentActivate( wxActivateEvent& aEvent );
+
+    /**
+     * Start listening for activation on the disabled quasi-modal parent, if not already bound.
+     */
+    void bindParentActivate();
+
+    /**
+     * Stop listening for activation on the disabled parent, if currently bound.
+     *
+     * @param aForget also drops the stored parent so the binding cannot be restored; pass false
+     *                to only suspend the binding across a true-modal sub-dialog.
+     */
+    void unbindParentActivate( bool aForget = true );
+
     void onInitDialog( wxInitDialogEvent& aEvent );
 
     /**
@@ -388,6 +425,8 @@ protected:
     wxGUIEventLoop*        m_qmodal_loop;  // points to nested event_loop, NULL means not qmodal
                                            // and dismissed
     bool                   m_qmodal_showing;
+    wxWindow*              m_qmodal_parent;
+    bool                   m_qmodal_parent_activate_bound;
     WINDOW_DISABLER*       m_qmodal_parent_disabler;
 
     EDA_BASE_FRAME*        m_parentFrame;
@@ -396,6 +435,7 @@ protected:
 
     // The size asked by the caller, used the first time the dialog is created
     wxSize                 m_initialSize;
+    int                    m_centreDirection;   ///< Last Centre() request, 0 if none
     bool                   m_userPositioned;
     bool                   m_userResized;
 

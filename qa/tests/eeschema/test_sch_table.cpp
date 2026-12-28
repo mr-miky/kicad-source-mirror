@@ -18,8 +18,12 @@
  */
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
+#include <eeschema_test_utils.h>
+#include <sch_group.h>
+#include <sch_screen.h>
 #include <sch_table.h>
 #include <sch_tablecell.h>
+#include <trigo.h>
 
 
 BOOST_AUTO_TEST_SUITE( SchTable )
@@ -120,6 +124,77 @@ BOOST_AUTO_TEST_CASE( TableCompareByCellCount )
     // Smaller table should be < larger table
     BOOST_CHECK( *smallTable < *largeTable );
     BOOST_CHECK( !( *largeTable < *smallTable ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( CellAddrCarriesPastZ )
+{
+    // Issue 25799: column 26 was named "A" again.
+
+    std::unique_ptr<SCH_TABLE> table( createTable( 703, 1406, 0, 0 ) );
+
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 0 )->GetAddr(), "A0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 25 )->GetAddr(), "Z0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 26 )->GetAddr(), "AA0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 27 )->GetAddr(), "AB0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 51 )->GetAddr(), "AZ0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 52 )->GetAddr(), "BA0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 701 )->GetAddr(), "ZZ0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 0, 702 )->GetAddr(), "AAA0" );
+    BOOST_CHECK_EQUAL( table->GetCell( 1, 26 )->GetAddr(), "AA1" );
+}
+
+
+BOOST_AUTO_TEST_CASE( CellAddrResolvesThroughCellFunction )
+{
+    // A reference built from a cell's own address has to reach that cell.
+
+    std::unique_ptr<SCH_TABLE> table( createTable( 30, 30, 0, 0 ) );
+
+    SCH_TABLECELL* target = table->GetCell( 0, 26 );
+    SCH_TABLECELL* source = table->GetCell( 0, 0 );
+
+    target->SetText( wxT( "target" ) );
+    source->SetText( wxString::Format( wxT( "${CELL(\"%s\")}" ), target->GetAddr() ) );
+
+    BOOST_CHECK_EQUAL( source->GetShownText( nullptr, nullptr, INTERNAL ), "target" );
+}
+
+
+BOOST_AUTO_TEST_CASE( LockedTableLocksItsCells )
+{
+    // Locking a table has to reach the cells, or Delete still clears them.
+
+    std::unique_ptr<SCH_TABLE> table( createTable( 2, 4, 0, 0 ) );
+
+    table->SetLocked( true );
+
+    BOOST_CHECK( table->GetCell( 0, 0 )->IsLocked() );
+}
+
+
+// Issue 26357, a group rotates its members directly, so a table must keep its own place
+BOOST_FIXTURE_TEST_CASE( GroupedTableRotatesInPlace, KI_TEST::SCHEMATIC_TEST_FIXTURE )
+{
+    LoadSchematic( wxFileName( KI_TEST::GetEeschemaTestDataDir(), wxS( "api_kitchen_sink.kicad_sch" ) ) );
+
+    SCH_TABLE* table = nullptr;
+
+    for( SCH_ITEM* item : m_schematic->RootScreen()->Items().OfType( SCH_TABLE_T ) )
+        table = static_cast<SCH_TABLE*>( item );
+
+    BOOST_REQUIRE( table );
+
+    VECTOR2I pivot = table->GetPosition();
+    VECTOR2I expected = table->GetCenter();
+    RotatePoint( expected, pivot, ANGLE_270 );
+
+    SCH_GROUP group;
+    group.AddItem( table );
+    group.Rotate( pivot, false );
+    group.RemoveAll();
+
+    BOOST_CHECK_EQUAL( table->GetCenter(), expected );
 }
 
 

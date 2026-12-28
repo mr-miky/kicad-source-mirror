@@ -24,9 +24,14 @@
 #include <connection_graph.h>
 #include <erc/erc.h>
 #include <lib_id.h>
+#include <netclass.h>
+#include <project.h>
+#include <project/net_settings.h>
+#include <project/project_file.h>
 #include <reporter.h>
 #include <schematic.h>
 #include <sch_io/altium/sch_io_altium.h>
+#include <sch_field.h>
 #include <sch_label.h>
 #include <sch_no_connect.h>
 #include <sch_line.h>
@@ -90,6 +95,13 @@ struct ALTIUM_SCH_IMPORT_FIXTURE
     {
         return wxString::FromUTF8( KI_TEST::GetEeschemaTestDataDir()
                                    + "/plugins/altium/issue16903/" )
+               + aName;
+    }
+
+    wxString issue26009DataFile( const wxString& aName ) const
+    {
+        return wxString::FromUTF8( KI_TEST::GetEeschemaTestDataDir()
+                                   + "/plugins/altium/issue26009/" )
                + aName;
     }
 
@@ -488,6 +500,80 @@ BOOST_AUTO_TEST_CASE( Issue24843_SymbolOrientationMatchesAltium )
 }
 
 
+// https://gitlab.com/kicad/code/kicad/-/issues/26126
+// Bottom left designators must sit above and right of their anchor on every symbol orientation
+BOOST_AUTO_TEST_CASE( Issue26126_FieldJustificationSurvivesSymbolOrientation )
+{
+    SCH_IO_ALTIUM plugin;
+
+    plugin.SetReporter( &NULL_REPORTER::GetInstance() );
+
+    SCH_SHEET* rootSheet = plugin.LoadSchematicFile( eDPAdapterDataFile( "power.SchDoc" ), &m_schematic );
+    BOOST_REQUIRE( rootSheet );
+
+    m_schematic.RefreshHierarchy();
+
+    // Altium ORIENTATION 0, 1, 2 and 3 in turn
+    std::set<wxString> refs = { wxT( "L10P" ), wxT( "C10P" ), wxT( "R10P" ), wxT( "C13P" ) };
+    std::set<wxString> seen;
+
+    for( const SCH_SHEET_PATH& sheetPath : m_schematic.Hierarchy() )
+    {
+        for( SCH_ITEM* item : sheetPath.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
+        {
+            SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
+            wxString    ref = symbol->GetRef( &sheetPath );
+
+            if( !refs.count( ref ) )
+                continue;
+
+            seen.insert( ref );
+
+            SCH_FIELD* field = symbol->GetField( FIELD_T::REFERENCE );
+            VECTOR2I   centre = field->GetBoundingBox().Centre();
+
+            BOOST_CHECK_MESSAGE( centre.x > field->GetPosition().x,
+                                 ref << " designator is not right of its anchor" );
+            BOOST_CHECK_MESSAGE( centre.y < field->GetPosition().y,
+                                 ref << " designator is not above its anchor" );
+        }
+    }
+
+    BOOST_CHECK_EQUAL( seen.size(), refs.size() );
+
+    // The downward comment of C44C is bottom left justified and extends right and down
+    m_schematic.Reset();
+
+    SCH_IO_ALTIUM corePlugin;
+
+    corePlugin.SetReporter( &NULL_REPORTER::GetInstance() );
+    BOOST_REQUIRE( corePlugin.LoadSchematicFile( eDPAdapterDataFile( "it6251_core.SchDoc" ), &m_schematic ) );
+
+    m_schematic.RefreshHierarchy();
+
+    SCH_FIELD* comment = nullptr;
+
+    for( const SCH_SHEET_PATH& sheetPath : m_schematic.Hierarchy() )
+    {
+        for( SCH_ITEM* item : sheetPath.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
+        {
+            SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
+
+            if( symbol->GetRef( &sheetPath ) == wxT( "C44C" ) )
+                comment = symbol->GetField( FIELD_T::VALUE );
+        }
+    }
+
+    BOOST_REQUIRE( comment );
+
+    VECTOR2I offset = comment->GetBoundingBox().Centre() - comment->GetPosition();
+
+    BOOST_CHECK( comment->GetDrawRotation().IsVertical() );
+    BOOST_CHECK_GT( offset.x, 0 );
+    BOOST_CHECK_GT( offset.y, 0 );
+}
+
+
 // https://gitlab.com/kicad/code/kicad/-/issues/16903
 // Every connectable coordinate in this design sits on a 50 mil grid in Altium's own frame, so the
 // importer's Y flip must preserve that grid phase rather than shift the sheet off grid.
@@ -504,6 +590,114 @@ BOOST_AUTO_TEST_CASE( Issue16903_ImportKeepsGeometryOnGrid )
 
     ERC_TESTER tester( &m_schematic );
     BOOST_CHECK_EQUAL( tester.TestOffGridEndpoints(), 0 );
+}
+
+
+// https://gitlab.com/kicad/code/kicad/-/issues/26131
+// Automatic scope without sheet entries or ports joins same-named labels across sheets
+BOOST_AUTO_TEST_CASE( Issue26131_AutomaticScopeJoinsLabelsAcrossSheets )
+{
+    SCH_IO_ALTIUM plugin;
+    plugin.SetReporter( &NULL_REPORTER::GetInstance() );
+
+    std::map<std::string, UTF8> properties;
+    properties.emplace( "project_file", UTF8( eDPAdapterDataFile( wxT( "eDP_adapter_dvt1.PrjPcb" ) ) ) );
+    properties.emplace( "sch0", UTF8( eDPAdapterDataFile( wxT( "it6251_core.SchDoc" ) ) ) );
+    properties.emplace( "sch1", UTF8( eDPAdapterDataFile( wxT( "power.SchDoc" ) ) ) );
+
+    SCH_SHEET* rootSheet = plugin.LoadSchematicFile( wxEmptyString, &m_schematic, nullptr, &properties );
+    BOOST_REQUIRE( rootSheet );
+
+    m_schematic.RefreshHierarchy();
+    m_schematic.ConnectionGraph()->Recalculate( m_schematic.Hierarchy(), true );
+
+    std::set<wxString> netNames;
+    int                labelCount = 0;
+
+    for( const SCH_SHEET_PATH& sheetPath : m_schematic.Hierarchy() )
+    {
+        for( SCH_ITEM* item : sheetPath.LastScreen()->Items() )
+        {
+            if( item->Type() != SCH_LABEL_T && item->Type() != SCH_GLOBAL_LABEL_T )
+                continue;
+
+            if( static_cast<SCH_LABEL_BASE*>( item )->GetText() != wxT( "LCD_XM" ) )
+                continue;
+
+            labelCount++;
+            netNames.insert( item->Connection( &sheetPath )->Name() );
+        }
+    }
+
+    BOOST_CHECK_EQUAL( labelCount, 2 );
+    BOOST_CHECK_EQUAL( netNames.size(), 1 );
+}
+
+
+// https://gitlab.com/kicad/code/kicad/-/issues/26009
+// A ClassName directive becomes a directive label that assigns its netclass, flagged the way Altium draws it
+BOOST_AUTO_TEST_CASE( Issue26009_DirectiveAssignsNetclass )
+{
+    SCH_IO_ALTIUM plugin;
+    plugin.SetReporter( &NULL_REPORTER::GetInstance() );
+
+    SCH_SHEET* rootSheet = plugin.LoadSchematicFile( issue26009DataFile( wxT( "EXAMPLE.SchDoc" ) ), &m_schematic );
+    BOOST_REQUIRE( rootSheet );
+
+    m_schematic.RefreshHierarchy();
+    m_schematic.ConnectionGraph()->Recalculate( m_schematic.Hierarchy(), true );
+
+    int classedNets = 0;
+    int checkedFlags = 0;
+
+    for( const SCH_SHEET_PATH& sheetPath : m_schematic.Hierarchy() )
+    {
+        for( SCH_ITEM* item : sheetPath.LastScreen()->Items().OfType( SCH_DIRECTIVE_LABEL_T ) )
+        {
+            SCH_DIRECTIVE_LABEL*  label = static_cast<SCH_DIRECTIVE_LABEL*>( item );
+            std::vector<VECTOR2I> shape;
+
+            if( label->GetEffectiveNetClass( &sheetPath )->ContainsNetclassWithName( wxS( "50_OHM" ) ) )
+                classedNets++;
+
+            label->CreateGraphicShape( nullptr, shape, label->GetPosition() );
+
+            const VECTOR2I flag = shape[2] - label->GetPosition();
+
+            // Differential pairs sit at Altium orientation 0, flag right; the netclass ones at 1, flag up
+            if( label->GetFields().front().GetText() == wxS( "DIFFPAIR_90" ) )
+                BOOST_CHECK( flag.x > 0 && flag.y == 0 );
+            else
+                BOOST_CHECK( flag.x == 0 && flag.y < 0 );
+
+            checkedFlags++;
+        }
+    }
+
+    BOOST_CHECK_EQUAL( classedNets, 1 );
+    BOOST_CHECK_EQUAL( checkedFlags, 4 );
+
+    // HV touches no net in the reporter's sheet but must still be defined
+    BOOST_CHECK( m_schematic.Project().GetProjectFile().NetSettings()->HasNetclass( wxS( "HV" ) ) );
+}
+
+
+// A reused importer must not free the previous schematic's root sheet
+BOOST_AUTO_TEST_CASE( ReusedImporterLeavesPreviousRootAlone )
+{
+    SCH_IO_ALTIUM plugin;
+    plugin.SetReporter( &NULL_REPORTER::GetInstance() );
+
+    BOOST_REQUIRE( plugin.LoadSchematicFile( eDPAdapterDataFile( "power.SchDoc" ), &m_schematic ) );
+
+    SCHEMATIC second( nullptr );
+    second.SetProject( &m_settingsManager.Prj() );
+    second.Reset();
+
+    BOOST_REQUIRE( plugin.LoadSchematicFile( eDPAdapterDataFile( "it6251_core.SchDoc" ), &second ) );
+
+    m_schematic.Reset();
+    second.Reset();
 }
 
 

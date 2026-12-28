@@ -119,6 +119,9 @@ public:
     /// fetch and its push cannot split them across two remotes.
     MDW_GIT_CHECKOUTS( git_repository* aRepo, MDW_GIT_REMOTE& aRemote, const std::string& aRemoteName );
 
+    /// Whether a fetch or push of the claims would be let through to their remote as it is now configured
+    kicad::mdw::WorkspaceError Admitted() const { return m_remote.Admit( m_repo, m_remoteName ); }
+
     /// Mirror the remote's claims into the tracking namespace, and in the same transfer each of aMirrors' refspecs.
     RESULT Refresh( const std::vector<std::string>& aMirrors = {} );
 
@@ -139,13 +142,13 @@ public:
 
     /// Download what aStage needs through aRepo, a handle of the caller's own, and read the remote refs in the same
     /// connection. Writes no ref, so it needs none of the locks the other calls share.
-    kiapi::workspace::WorkspaceError Fetch( git_repository* aRepo, STAGE& aStage );
+    kicad::mdw::WorkspaceError Fetch( git_repository* aRepo, STAGE& aStage );
 
     /**
      * Set the tracking refs to what aStage found and tell the observer what changed. A stage that another call's
      * ref writes overtook is dropped, as that call read the remote later. Call where Refresh() would be called.
      */
-    RESULT Apply( const kiapi::workspace::WorkspaceError& aFetched, const STAGE& aStage );
+    RESULT Apply( const kicad::mdw::WorkspaceError& aFetched, const STAGE& aStage );
 
     /// The claim on aItemId as of the last Refresh().
     std::optional<MDW_GIT_CLAIM> Find( const std::string& aItemId );
@@ -154,8 +157,9 @@ public:
     std::vector<MDW_GIT_CLAIM> All();
 
     /// Claim aItemId. aCreated gets the claim when this call took it fresh, and stays empty when it was already
-    /// ours.
-    RESULT Take( const std::string& aItemId, const MDW_GIT_HOLDER& aHolder, std::string* aCreated = nullptr );
+    /// ours. aTaken gets the claim now held, read under the claims lock, so no later write can change it.
+    RESULT Take( const std::string& aItemId, const MDW_GIT_HOLDER& aHolder, std::string* aCreated = nullptr,
+                 std::optional<MDW_GIT_CLAIM>* aTaken = nullptr );
 
     /// Who removed someone else's claim, and why
     struct RELEASE
@@ -204,7 +208,7 @@ public:
     const std::string& Error() const { return m_error; }
 
     /// The error the client acts on when the last transfer needed credentials or a trusted host key, else none
-    std::optional<kiapi::workspace::WorkspaceError> CredentialFailure() const;
+    std::optional<kicad::mdw::WorkspaceError> CredentialFailure() const;
 
     /// The ref name for aItemId below refs/kicad/checkouts/, readable and valid for any path.
     static std::string RefComponent( const std::string& aItemId );
@@ -213,19 +217,20 @@ private:
     /// The refspecs that mirror the claims and aMirrors into the tracking namespace
     std::vector<std::string> refspecs( const std::vector<std::string>& aMirrors ) const;
 
-    kiapi::workspace::WorkspaceError transfer( git_repository* aRepo, const std::vector<std::string>& aRefspecs );
+    kicad::mdw::WorkspaceError transfer( git_repository* aRepo, const std::vector<std::string>& aRefspecs );
 
     /// Every claim the tracking refs hold, by item. Empty without an observer, which nothing would tell
     std::map<std::string, MDW_GIT_CLAIM> snapshot();
 
     /// Take aFetched as the last transfer and tell the observer how the claims moved since aBefore
-    RESULT adopt( const kiapi::workspace::WorkspaceError&     aFetched,
+    RESULT adopt( const kicad::mdw::WorkspaceError&     aFetched,
                   const std::map<std::string, MDW_GIT_CLAIM>& aBefore );
 
     std::string localRef( const std::string& aItemId ) const;
     std::string trackingRef( const std::string& aItemId ) const;
 
-    RESULT take( const std::string& aItemId, const MDW_GIT_HOLDER& aHolder, std::string* aCreated );
+    RESULT take( const std::string& aItemId, const MDW_GIT_HOLDER& aHolder, std::string* aCreated,
+                 std::optional<MDW_GIT_CLAIM>* aTaken );
     std::string releasedRef( const std::string& aItemId ) const;
 
     /// Release from aClaimId, or from our recorded claim when null
@@ -251,7 +256,7 @@ private:
     MDW_GIT_REMOTE&                  m_remote;
     std::string                      m_remoteName;
     std::uint64_t                    m_moves = 0; ///< Ref writes by every call but Apply()
-    kiapi::workspace::WorkspaceError m_last; ///< The last transfer's outcome
+    kicad::mdw::WorkspaceError m_last; ///< The last transfer's outcome
     std::optional<MDW_GIT_CLAIM>     m_holder;
     std::string                      m_error;
 

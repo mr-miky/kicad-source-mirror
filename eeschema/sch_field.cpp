@@ -345,6 +345,21 @@ wxString SCH_FIELD::GetShownText( const SCH_SHEET_PATH* aPath, RESOLUTION_CONTEX
 }
 
 
+wxString SCH_FIELD::ResolveUri( const wxString& aUri ) const
+{
+    const SCH_SHEET_PATH* sheetPath = nullptr;
+
+    if( SCHEMATIC* schematic = Schematic() )
+        sheetPath = &schematic->CurrentSheet();
+
+    wxString uri = ResolveText( aUri, sheetPath );
+
+    FinalizeTextVarExpansion( uri, FOR_URI );
+
+    return uri;
+}
+
+
 wxString SCH_FIELD::GetShownText( RESOLUTION_CONTEXT aContext, int aDepth ) const
 {
     if( SCHEMATIC* schematic = Schematic() )
@@ -832,6 +847,8 @@ void SCH_FIELD::OnScintillaCharAdded( SCINTILLA_TRICKS* aScintillaTricks, wxStyl
     else if( textVarRef( start ) )
     {
         partial = scintilla->GetTextRange( start, pos );
+
+        AppendCustomPropertyTextVars( &autocompleteTokens );
 
         SCH_SYMBOL*     symbol = dynamic_cast<SCH_SYMBOL*>( parent );
         SCH_SHEET*      sheet = dynamic_cast<SCH_SHEET*>( parent );
@@ -1357,16 +1374,18 @@ bool SCH_FIELD::HitTest( const BOX2I& aRect, bool aContained, int aAccuracy ) co
 
     rect.Inflate( aAccuracy );
 
+    BOX2I bbox = GetBoundingBox();
+
     if( GetParent() && GetParent()->Type() == SCH_GLOBAL_LABEL_T )
     {
         SCH_GLOBALLABEL* label = static_cast<SCH_GLOBALLABEL*>( GetParent() );
-        rect.Offset( label->GetSchematicTextOffset( nullptr ) );
+        bbox.Offset( label->GetSchematicTextOffset( nullptr ) );
     }
 
     if( aContained )
-        return rect.Contains( GetBoundingBox() );
+        return rect.Contains( bbox );
 
-    return rect.Intersects( GetBoundingBox() );
+    return rect.Intersects( bbox );
 }
 
 

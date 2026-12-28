@@ -265,12 +265,12 @@ void PCB_IO_PADS::loadNets()
 
 void PCB_IO_PADS::loadFootprints()
 {
-    const auto& decals = m_parser->GetPartDecals();
-    const auto& part_types = m_parser->GetPartTypes();
-    const auto& partInstanceAttrs = m_parser->GetPartInstanceAttrs();
-    const auto& parts = m_parser->GetParts();
+    const std::map<std::string, PADS_IO::PART_DECAL>&                decals = m_parser->GetPartDecals();
+    const std::map<std::string, PADS_IO::PART_TYPE>&                 part_types = m_parser->GetPartTypes();
+    const std::map<std::string, std::map<std::string, std::string>>& part_attrs = m_parser->GetPartInstanceAttrs();
+    const std::vector<PADS_IO::PART>&                                parts = m_parser->GetParts();
 
-    for( const auto& pads_part : parts )
+    for( const PADS_IO::PART& pads_part : parts )
     {
         FOOTPRINT* footprint = new FOOTPRINT( m_loadBoard );
         footprint->SetReference( pads_part.name );
@@ -342,7 +342,7 @@ void PCB_IO_PADS::loadFootprints()
         }
 
         LIB_ID fpid;
-        fpid.SetLibItemName( PADS_COMMON::ConvertText( decal_name ) );
+        fpid.SetLibItemName( LIB_ID::FixIllegalLibItemChars( PADS_COMMON::ConvertText( decal_name ) ) );
         footprint->SetFPID( fpid );
 
         footprint->SetValue( pads_part.decal );
@@ -394,7 +394,7 @@ void PCB_IO_PADS::loadFootprints()
                 };
 
         footprint->SetPosition( VECTOR2I( partCoordScaler( pads_part.location.x, true ),
-                                           partCoordScaler( pads_part.location.y, false ) ) );
+                                          partCoordScaler( pads_part.location.y, false ) ) );
 
         // Both PADS and KiCad use counter-clockwise positive rotation convention.
         // The Y-axis flip (PADS Y-up vs KiCad Y-down) does not affect rotation direction,
@@ -414,9 +414,9 @@ void PCB_IO_PADS::loadFootprints()
             partType = &ptIt->second;
 
         const std::map<std::string, std::string>* instanceAttrs = nullptr;
-        auto iaIt = partInstanceAttrs.find( pads_part.name );
+        auto iaIt = part_attrs.find( pads_part.name );
 
-        if( iaIt != partInstanceAttrs.end() )
+        if( iaIt != part_attrs.end() )
             instanceAttrs = &iaIt->second;
 
         std::map<std::string, PCB_FIELD*> customFieldsByName;
@@ -1016,11 +1016,9 @@ void PCB_IO_PADS::loadFootprints()
                                                 pad->Padstack().ThermalGap( layer ) = scaledGap;
                                         }
 
-                                        if( layer_def.thermal_spoke_orientation != 0.0 )
-                                        {
-                                            EDA_ANGLE orientation( layer_def.thermal_spoke_orientation, DEGREES_T );
-                                            pad->Padstack().ThermalSpokeAngle( layer ) = orientation;
-                                        }
+                                        // Zero is axis-aligned, not the 45 degree round pad default
+                                        EDA_ANGLE orientation( layer_def.thermal_spoke_orientation, DEGREES_T );
+                                        pad->SetThermalSpokeAngle( layer, orientation );
                                     } );
 
                             continue;
@@ -1816,6 +1814,11 @@ void PCB_IO_PADS::loadCopperShapes()
 
             if( net )
                 zone->SetNet( net );
+
+            m_converter->InheritZoneClearance( zone );
+
+            // PADS copper is solid, spokes cannot reach a pad in a narrow shape
+            zone->SetPadConnection( ZONE_CONNECTION::FULL );
 
             SHAPE_LINE_CHAIN outline;
             m_converter->AppendArcPoints( outline, copper.outline );

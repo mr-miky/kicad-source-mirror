@@ -26,6 +26,8 @@
 #include <unordered_set>
 #include <map>
 #include <set>
+#include <vector>
+#include <wx/arrstr.h>
 
 #include <eda_item.h>
 #include <properties/property.h>
@@ -299,6 +301,23 @@ public:
     wxString ResolveText( const wxString& aText, const SCH_SHEET_PATH* aPath, int aDepth = 0 ) const;
     wxString ResolveText( const wxString& aText, const SCH_SHEET_PATH* aPath, int aDepth,
                           const wxString& aVariantName ) const;
+
+    /**
+     * Append autocomplete tokens for this item's custom properties.
+     *
+     * Property names are referenced as ${PROPERTY.<name>}; spaces are encoded as underscores.
+     */
+    void AppendCustomPropertyTextVars( wxArrayString* aVars ) const;
+
+    /**
+     * Find a property for ${PROPERTY.<name>} resolution.
+     *
+     * Registered properties are checked first, then the supplied dynamic properties.
+     * The name is matched case-insensitively.
+     */
+    static PROPERTY_BASE* FindPropertyForTextVar( size_t aType,
+                                                  const std::vector<PROPERTY_BASE*>& aDynamicProperties,
+                                                  const wxString& aName );
 
     /**
      * Check if object is movable from the anchor point.
@@ -815,7 +834,7 @@ protected:
      *         zero if the object is equal to \a aOther object, or greater than 0 if the
      *         object is greater than \a aOther object.
      */
-    virtual int compare( const SCH_ITEM& aOther, int aCompareFlags = ~COMPARE_FLAGS::UNIT ) const;
+    virtual int compare( const SCH_ITEM& aOther, int aCompareFlags ) const;
 
 private:
     friend class CONNECTION_GRAPH;

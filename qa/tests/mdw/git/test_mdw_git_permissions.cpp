@@ -26,10 +26,10 @@
 #include <widgets/mdw_part_controller.h>
 #include <widgets/mdw_part_state.h>
 
-#include <api/mdw/backend_base.pb.h>
-#include <api/mdw/backend_lifecycle.pb.h>
-#include <api/mdw/backend_revisions.pb.h>
-#include <api/mdw/backend_shared_libs.pb.h>
+#include <kicad/mdw/backend_base.pb.h>
+#include <kicad/mdw/backend_lifecycle.pb.h>
+#include <kicad/mdw/backend_revisions.pb.h>
+#include <kicad/mdw/backend_shared_libs.pb.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -38,8 +38,8 @@
 #include <string>
 
 namespace fs = std::filesystem;
-namespace mdw = kiapi::mdw;
-namespace ws = kiapi::workspace;
+namespace mdw = kicad::mdw;
+namespace ws = kicad::mdw;
 
 
 namespace
@@ -84,6 +84,24 @@ BOOST_AUTO_TEST_CASE( OnlyForbiddenPushesAreRecorded )
     BOOST_REQUIRE( refused == KIGIT_FAILURE::SERVER_REFUSED );
     BOOST_CHECK( !MDW_GIT_REMOTE::RecordsDenial( refused ) );
     BOOST_CHECK( MDW_GIT_REMOTE::RecordsDenial( KIGIT_FAILURE::PUSH_FORBIDDEN ) );
+}
+
+
+// A login held back from a redirect names its server, as asking to sign in again would loop
+BOOST_AUTO_TEST_CASE( LoginStaysWithItsServer )
+{
+    MDW_GIT_REMOTE        remote;
+    MDW_GIT_FAILURE_FACTS facts;
+    KIGIT_ERROR_INFO      error;
+
+    facts.withheldFor = wxS( "ssh://a.example" );
+    facts.withheldAt = wxS( "https://b.example" );
+    error.code = GIT_EAUTH;
+
+    ws::WorkspaceError refused = remote.Describe( error, facts, "https://c.example/team/board.git" );
+
+    BOOST_CHECK_EQUAL( refused.code(), ws::WE_PERMISSION_DENIED );
+    BOOST_CHECK_MESSAGE( refused.message().find( "https://b.example" ) != std::string::npos, refused.message() );
 }
 
 

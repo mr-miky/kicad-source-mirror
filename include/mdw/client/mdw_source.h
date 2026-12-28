@@ -74,7 +74,7 @@ struct MDW_LOCAL_CHANGE
     wxString base_format;
 
     /// Whether the member may be checked in. DENIED disables its row with the reason; UNKNOWN leaves it to the call
-    kiapi::workspace::Permission checkin;
+    kicad::mdw::Permission checkin;
 
     /// Moved unchanged from base_relative_path to relative_path, which checks in and keeps the member's release
     bool moved = false;
@@ -158,9 +158,6 @@ public:
                    const wxString& aReason = wxEmptyString,
                    const std::optional<MDW_LOCK_INFO>& aExpected = std::nullopt );
 
-    /// The backend's view of aItem's lock, which also refreshes the session's lock tracker
-    MDW_OP LockInfo( const MDW_ITEM_REF& aItem, MDW_DONE<MDW_LOCK_INFO> aDone );
-
     /**
      * The lock on aItem as the session's lock tracker holds it, without asking the backend. The tracker is
      * filled when the session comes online and kept by events, and outlives the backend.
@@ -179,7 +176,7 @@ public:
 
     /// An empty aItem asks for workspace-level permissions
     MDW_OP Permissions( const MDW_ITEM_REF& aItem, const wxString& aRevisionId,
-                        MDW_DONE<std::vector<kiapi::workspace::Permission>> aDone );
+                        MDW_DONE<std::vector<kicad::mdw::Permission>> aDone );
 
     MDW_PART         Part( const MDW_ITEM_REF& aItem );
     MDW_PART_CATALOG Parts();

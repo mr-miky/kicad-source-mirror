@@ -30,15 +30,19 @@
 #include "ki_exception.h"
 #include "pcm_task_manager.h"
 #include "pgm_base.h"
+#include "settings/common_settings.h"
 #include "settings/kicad_settings.h"
 #include "settings/settings_manager.h"
 #include "thread"
 #include "widgets/wx_grid.h"
 
+#include <api/api_plugin_manager.h>
 #include <fstream>
 #include <kiplatform/ui.h>
 #include <launch_ext.h>
+#include <reporter.h>
 #include <sstream>
+#include <widgets/kistatusbar.h>
 #include <wx/filedlg.h>
 #include <wx/msgdlg.h>
 
@@ -58,6 +62,21 @@ static std::vector<std::pair<PCM_PACKAGE_TYPE, wxString>> PACKAGE_TYPE_LIST = {
 };
 
 
+static void reloadApiPluginsIfNeeded( const std::unordered_set<PCM_PACKAGE_TYPE>& aChangedTypes, bool aApiWasEnabled,
+                                      EDA_BASE_FRAME* aParentFrame )
+{
+    if( !aApiWasEnabled || !Pgm().GetCommonSettings()->m_Api.enable_server )
+        return;
+
+    if( !aChangedTypes.contains( PT_PLUGIN ) && !aChangedTypes.contains( PT_FAB ) )
+        return;
+
+    KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( aParentFrame->GetStatusBar() );
+    std::shared_ptr<REPORTER> reporter = std::make_shared<STATUSBAR_WARNING_REPORTER>( statusBar, wxS( "plugin" ) );
+    Pgm().GetPluginManager().ReloadPlugins( std::nullopt, reporter );
+}
+
+
 DIALOG_PCM::DIALOG_PCM( EDA_BASE_FRAME* parent, std::shared_ptr<PLUGIN_CONTENT_MANAGER> pcm ) :
         DIALOG_PCM_BASE( parent ),
         m_parentFrame( parent ),
@@ -70,8 +89,9 @@ DIALOG_PCM::DIALOG_PCM( EDA_BASE_FRAME* parent, std::shared_ptr<PLUGIN_CONTENT_M
 
     m_defaultBitmap = KiBitmap( BITMAPS::icon_pcm );
 
-    m_pcm->SetDialogWindow( this );
+    // The update thread must be gone before it can see the dialog and build UI on its own thread
     m_pcm->StopBackgroundUpdate();
+    m_pcm->SetDialogWindow( this );
 
     m_gridPendingActions->PushEventHandler( new GRID_TRICKS( m_gridPendingActions ) );
 
@@ -87,7 +107,7 @@ DIALOG_PCM::DIALOG_PCM( EDA_BASE_FRAME* parent, std::shared_ptr<PLUGIN_CONTENT_M
                                                    "from version %s to %s?" ),
                                                 aData.current_version, aVersion ),
                               _( "Confirm update" ), wxICON_QUESTION | wxYES_NO, this )
-                    == wxNO )
+                    != wxYES )
             {
                 return;
             }
@@ -171,6 +191,7 @@ DIALOG_PCM::DIALOG_PCM( EDA_BASE_FRAME* parent, std::shared_ptr<PLUGIN_CONTENT_M
                             { wxID_CANCEL, _( "Discard Pending Changes" ) } } );
 
     Bind( wxEVT_CLOSE_WINDOW, &DIALOG_PCM::OnCloseWindow, this );
+    Bind( wxEVT_NOTEBOOK_PAGE_CHANGED, &DIALOG_PCM::onNotebookPageChanged, this );
     m_sdbSizer1Cancel->Bind( wxEVT_UPDATE_UI, &DIALOG_PCM::OnUpdateEventButtons, this );
     m_sdbSizer1Apply->Bind( wxEVT_UPDATE_UI, &DIALOG_PCM::OnUpdateEventButtons, this );
 
@@ -198,6 +219,7 @@ DIALOG_PCM::DIALOG_PCM( EDA_BASE_FRAME* parent, std::shared_ptr<PLUGIN_CONTENT_M
 DIALOG_PCM::~DIALOG_PCM()
 {
     Unbind( wxEVT_CLOSE_WINDOW, &DIALOG_PCM::OnCloseWindow, this );
+    Unbind( wxEVT_NOTEBOOK_PAGE_CHANGED, &DIALOG_PCM::onNotebookPageChanged, this );
     m_sdbSizer1Cancel->Unbind( wxEVT_UPDATE_UI, &DIALOG_PCM::OnUpdateEventButtons, this );
     m_sdbSizer1Apply->Unbind( wxEVT_UPDATE_UI, &DIALOG_PCM::OnUpdateEventButtons, this );
 
@@ -324,6 +346,7 @@ void DIALOG_PCM::setRepositoryListFromPcm()
     else
     {
         m_selectedRepositoryId = "";
+        renderPackageGrids( {}, {}, {} );
     }
 
     if( cfg )
@@ -358,10 +381,14 @@ void DIALOG_PCM::OnInstallFromFileClicked( wxCommandEvent& event )
     if( open_file_dialog.ShowModal() == wxID_CANCEL )
         return;
 
+    const bool apiWasEnabled = Pgm().GetCommonSettings()->m_Api.enable_server;
+
     PCM_TASK_MANAGER task_manager( m_pcm );
     task_manager.InstallFromFile( this, open_file_dialog.GetPath() );
 
-    m_changed_package_types.merge( task_manager.GetChangedPackageTypes() );
+    std::unordered_set<PCM_PACKAGE_TYPE>& changed = task_manager.GetChangedPackageTypes();
+    reloadApiPluginsIfNeeded( changed, apiWasEnabled, m_parentFrame );
+    m_changed_package_types.merge( changed );
 
     setInstalledPackages();
 
@@ -521,20 +548,7 @@ void DIALOG_PCM::renderPackageGrids( const std::unordered_map<wxString, PCM_PACK
         if( package_data.state == PPS_UPDATE_AVAILABLE )
             package_data.update_version = m_pcm->GetPackageUpdateVersion( best_pkg );
 
-        for( const PENDING_ACTION& action : m_pendingActions )
-        {
-            if( action.package.identifier != pkg_id )
-                continue;
-
-            switch( action.action )
-            {
-            case PPA_INSTALL: package_data.state = PPS_PENDING_INSTALL; break;
-            case PPA_UPDATE: package_data.state = PPS_PENDING_UPDATE; break;
-            case PPA_UNINSTALL: package_data.state = PPS_PENDING_UNINSTALL; break;
-            }
-
-            break;
-        }
+        applyPendingState( package_data );
 
         package_data.repository_id = repo_id;
         package_data.repository_name = repo_name;
@@ -554,6 +568,26 @@ void DIALOG_PCM::renderPackageGrids( const std::unordered_map<wxString, PCM_PACK
     }
 
     m_dialogNotebook->SetPageText( 0, wxString::Format( _( "Repository (%d)" ), totalPackages ) );
+    showSelectedPackages();
+}
+
+
+void DIALOG_PCM::applyPendingState( PACKAGE_VIEW_DATA& aData ) const
+{
+    for( const PENDING_ACTION& action : m_pendingActions )
+    {
+        if( action.package.identifier != aData.package.identifier )
+            continue;
+
+        switch( action.action )
+        {
+        case PPA_INSTALL: aData.state = PPS_PENDING_INSTALL; break;
+        case PPA_UPDATE: aData.state = PPS_PENDING_UPDATE; break;
+        case PPA_UNINSTALL: aData.state = PPS_PENDING_UNINSTALL; break;
+        }
+
+        break;
+    }
 }
 
 
@@ -607,6 +641,7 @@ void DIALOG_PCM::setInstalledPackages()
         if( package_data.state == PPS_UPDATE_AVAILABLE )
             package_data.update_version = m_pcm->GetPackageUpdateVersion( entry.package );
 
+        applyPendingState( package_data );
         package_list.emplace_back( package_data );
     }
 
@@ -614,6 +649,26 @@ void DIALOG_PCM::setInstalledPackages()
 
     m_dialogNotebook->SetPageText( 1, wxString::Format( _( "Installed (%d)" ),
                                                         (int) package_list.size() ) );
+    showSelectedPackages();
+}
+
+
+void DIALOG_PCM::showSelectedPackages()
+{
+    wxWindow* page = m_dialogNotebook->GetCurrentPage();
+
+    // Every package needs several native windows, so hidden tabs wait until they are selected
+    if( page == m_panelInstalledHolder )
+        m_installedPanel->ShowPackages();
+    else if( page == m_panelRepository && m_contentNotebook->GetCurrentPage() )
+        static_cast<PANEL_PACKAGES_VIEW*>( m_contentNotebook->GetCurrentPage() )->ShowPackages();
+}
+
+
+void DIALOG_PCM::onNotebookPageChanged( wxBookCtrlEvent& aEvent )
+{
+    showSelectedPackages();
+    aEvent.Skip();
 }
 
 
@@ -625,6 +680,8 @@ void DIALOG_PCM::OnApplyChangesClicked( wxCommandEvent& event )
     m_sdbSizer1OK->Disable();
     m_sdbSizer1Apply->Disable();
     m_sdbSizer1Cancel->Disable();
+
+    const bool apiWasEnabled = Pgm().GetCommonSettings()->m_Api.enable_server;
 
     PCM_TASK_MANAGER task_manager( m_pcm );
 
@@ -643,7 +700,9 @@ void DIALOG_PCM::OnApplyChangesClicked( wxCommandEvent& event )
 
     task_manager.RunQueue( this );
 
-    m_changed_package_types.merge( task_manager.GetChangedPackageTypes() );
+    std::unordered_set<PCM_PACKAGE_TYPE>& changed = task_manager.GetChangedPackageTypes();
+    reloadApiPluginsIfNeeded( changed, apiWasEnabled, m_parentFrame );
+    m_changed_package_types.merge( changed );
 
     m_sdbSizer1OK->Enable();
     m_sdbSizer1Apply->Enable();

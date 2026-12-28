@@ -39,7 +39,7 @@
 #include <refdes_utils.h>
 
 
-FOOTPRINT_NAME_VALIDATOR::FOOTPRINT_NAME_VALIDATOR( wxString* aValue ) :
+LIB_ITEM_NAME_VALIDATOR::LIB_ITEM_NAME_VALIDATOR( wxString* aValue ) :
     wxTextValidator( wxFILTER_EXCLUDE_CHAR_LIST, aValue )
 {
     SetCharExcludes( GetLibFilenameForbiddenChars() );
@@ -250,10 +250,11 @@ FIELD_VALIDATOR::FIELD_VALIDATOR( FIELD_T aFieldId, wxString* aValue ) :
 
     long style = GetStyle();
 
-    // The reference, sheetname and sheetfilename fields cannot be empty.
-    if( aFieldId == FIELD_T::REFERENCE
-        || aFieldId == FIELD_T::SHEET_NAME
-        || aFieldId == FIELD_T::SHEET_FILENAME )
+    // The reference and sheetname fields cannot be empty.
+    // We used to require SHEET_FILENAME to be non-empty but now we allow this in all
+    // circumstances except when changing the filename of an existing file-backed sheet,
+    // so that validation logic has moved elsewhere.
+    if( aFieldId == FIELD_T::REFERENCE || aFieldId == FIELD_T::SHEET_NAME )
     {
         style |= wxFILTER_EMPTY;
     }

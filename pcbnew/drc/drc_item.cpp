@@ -192,9 +192,8 @@ DRC_ITEM DRC_ITEM::padstackInvalid( DRCE_PADSTACK_INVALID,
         _HKI( "Padstack is not valid" ),
         wxT( "padstack_invalid" ) );
 
-DRC_ITEM DRC_ITEM::microviaDrillTooSmall( DRCE_MICROVIA_DRILL_OUT_OF_RANGE,
-        _HKI( "Micro via hole size out of range" ),
-        wxT( "microvia_drill_out_of_range" ) );
+DRC_ITEM DRC_ITEM::microviaDrillTooSmall( DRCE_MICROVIA_DRILL_OUT_OF_RANGE, _HKI( "Microvia hole size out of range" ),
+                                          wxT( "microvia_drill_out_of_range" ) );
 
 DRC_ITEM DRC_ITEM::malformedMicroviaStackSpan( DRCE_MALFORMED_MICROVIA_STACK_SPAN,
         _HKI( "Microvia stack has malformed span" ),
@@ -627,6 +626,15 @@ KIID DRC_ITEM::GetAuxItem3ID() const
     }
 
     return m_ids.size() > 3 ? m_ids[3] : niluuid;
+}
+
+
+void DRC_ITEM::SetViolatingRule( DRC_RULE* aRule )
+{
+    // Markers outlive recompiles in the board and the undo list, so they must share the engine's ownership
+    m_violatingRule = aRule ? aRule->weak_from_this().lock() : nullptr;
+
+    wxASSERT_MSG( m_violatingRule || !aRule, wxT( "Violating rule is not owned by a shared_ptr" ) );
 }
 
 

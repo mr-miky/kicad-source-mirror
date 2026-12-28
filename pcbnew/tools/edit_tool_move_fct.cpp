@@ -46,6 +46,7 @@
 #include <tools/drc_tool.h>
 #include <tools/generator_tool.h>
 #include <tools/zone_filler_tool.h>
+#include <tools/board_editor_control.h>
 #include <router/router_tool.h>
 #include <dialogs/dialog_move_exact.h>
 #include <zone_filler.h>
@@ -853,18 +854,18 @@ int EDIT_TOOL::Move( const TOOL_EVENT& aEvent )
 
         // doMoveSelection captures these from live selection before it is cleared
         // so they stay valid even for a hover move whose selection does not survive the drag
-        std::vector<PCB_SHAPE*> constraintShapes;
+        std::vector<BOARD_ITEM*> constraintItems;
 
-        if( doMoveSelection( aEvent, &localCommit, false, &constraintShapes ) )
+        if( doMoveSelection( aEvent, &localCommit, false, &constraintItems ) )
         {
             // The last painted motion frame already contains the validated constrained cluster.
             // Mouse-up must commit that exact state, including when a newer motion event is pending.
             localCommit.Push( _( "Move" ) );
 
-            if( !constraintShapes.empty() && BoardHasConstraints( board() ) )
+            if( !constraintItems.empty() && BoardHasConstraints( board() ) )
             {
                 if( CONSTRAINT_EDIT_TOOL* constraintTool = m_toolMgr->GetTool<CONSTRAINT_EDIT_TOOL>() )
-                    constraintTool->DiagnoseAfterMove( constraintShapes );
+                    constraintTool->DiagnoseAfterMove( constraintItems );
             }
         }
         else
@@ -919,7 +920,7 @@ VECTOR2I EDIT_TOOL::getSafeMovement( const VECTOR2I& aMovement, const BOX2I& aSo
 
 
 bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit, bool aAutoStart,
-                                 std::vector<PCB_SHAPE*>* aConstraintShapes )
+                                 std::vector<BOARD_ITEM*>* aConstraintItems )
 {
     const bool moveWithReference = aEvent.IsAction( &PCB_ACTIONS::moveWithReference );
     const bool moveIndividually = aEvent.IsAction( &PCB_ACTIONS::moveIndividually );
@@ -1044,17 +1045,42 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
 
             for( PAD* pad : footprint->Pads() )
                 sel_items.push_back( pad );
-
-            // Clear this flag here; it will be set by the netlist updater if the footprint is new
-            // so that it was skipped in the initial connectivity update in OnNetlistChanged
-            footprint->SetAttributes( footprint->GetAttributes() & ~FP_JUST_ADDED );
         }
     }
 
-    // Selection stays stable for whole drag so gather constrainable shapes once here and reuse them
+    // Selection stays stable for whole drag so gather constrainable items once here and reuse them
     // each tick and for final settle solve hover moves clear selection before returning so capture now
-    if( aConstraintShapes )
-        collectConstraintShapes( selection, *aConstraintShapes );
+    if( aConstraintItems )
+    {
+        collectConstraintItems( selection, *aConstraintItems );
+
+        // Skip cannot undo the neighbours a moved dimension drives, so seed shapes only here
+        if( moveIndividually )
+        {
+            std::erase_if( *aConstraintItems,
+                           []( const BOARD_ITEM* aItem ) { return aItem->Type() != PCB_SHAPE_T; } );
+        }
+    }
+
+    bool movesPinnedItem = false;
+
+    const auto updatePinnedMove =
+            [&]()
+            {
+                std::set<KIID>                     ids;
+                std::function<void( BOARD_ITEM* )> collectIds =
+                        [&]( BOARD_ITEM* aItem )
+                        {
+                            if( ids.insert( aItem->m_Uuid ).second )
+                                aItem->RunOnChildren( collectIds, RECURSE_MODE::NO_RECURSE );
+                        };
+
+                for( BOARD_ITEM* item : sel_items )
+                    collectIds( item );
+
+                // The held fallback would ground a pin at its moved position so it refuses to carry one
+                movesPinnedItem = aConstraintItems && !ConstraintPinnedPositions( board, ids ).empty();
+            };
 
     VECTOR2I pickedReferencePoint;
 
@@ -1093,6 +1119,8 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
         moved_items.clear();
         moved_items.insert( orig_items[itemIdx] );
     }
+
+    updatePinnedMove();
 
     bool            restore_state = false;
     VECTOR2I        originalPos = originalCursorPos;  // Initialize to current cursor position
@@ -1210,7 +1238,7 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
                 grid.SetFeasibilityCallback( {} );
                 constraintMoveSession.reset();
 
-                if( moveIndividually || !aConstraintShapes || aConstraintShapes->empty()
+                if( moveIndividually || !aConstraintItems || aConstraintItems->empty()
                     || !boardHasConstraints )
                 {
                     return;
@@ -1218,7 +1246,7 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
 
                 auto session = std::make_shared<BOARD_CONSTRAINT_MOVE_SESSION>();
 
-                if( session->Build( board, *aConstraintShapes, aReference ) )
+                if( session->Build( board, *aConstraintItems, aReference ) )
                 {
                     constraintMoveSession = session;
                     grid.SetFeasibilityCallback(
@@ -1437,7 +1465,7 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
 
                 // Constrained neighbors sit unselected with no IS_MOVING flag outside the move overlay
                 // only local commit drag previews them stage touched neighbors so cancel Revert restores them
-                if( aConstraintShapes && !aConstraintShapes->empty() && movement != VECTOR2I()
+                if( aConstraintItems && !aConstraintItems->empty() && movement != VECTOR2I()
                     && boardHasConstraints )
                 {
                     std::vector<PCB_SHAPE*>  solved;
@@ -1457,8 +1485,10 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
                     bool solvedConstraints =
                             constraintMoveSession
                                     ? constraintMoveSession->Solve( m_cursor, &solved, beforeConstraintModify )
-                                    : ReSolveShapeClustersHoldingEdited( board, *aConstraintShapes, &solved,
-                                                                         beforeConstraintModify );
+                                    : !movesPinnedItem
+                                              && ReSolveShapeClustersHoldingEdited( board, *aConstraintItems,
+                                                                                    &solved, beforeConstraintModify,
+                                                                                    !moveIndividually );
 
                     if( solvedConstraints )
                     {
@@ -1507,6 +1537,7 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
                 editFrame->HideSolderMask();
 
                 m_dragging = true;
+                m_moveCommit = aCommit;
 
                 for( BOARD_ITEM* item : sel_items )
                 {
@@ -1544,6 +1575,30 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
                     }
                 }
 
+                // Set up the courtyard collision and creepage checks.  This must happen
+                // whether or not the selection already has a reference point (e.g. Get and Move
+                // Footprint sets one before starting the move).
+                if( showCourtyardConflicts )
+                {
+                    std::vector<FOOTPRINT*>& FPs = drc_on_move->m_FpInMove;
+
+                    for( BOARD_ITEM* item : sel_items )
+                    {
+                        if( item->Type() == PCB_FOOTPRINT_T )
+                            FPs.push_back( static_cast<FOOTPRINT*>( item ) );
+
+                        item->RunOnChildren(
+                                [&]( BOARD_ITEM* child )
+                                {
+                                    if( child->Type() == PCB_FOOTPRINT_T )
+                                        FPs.push_back( static_cast<FOOTPRINT*>( child ) );
+                                },
+                                RECURSE_MODE::RECURSE );
+                    }
+                }
+
+                creepage_on_move->Start( sel_items );
+
                 m_cursor = controls->GetCursorPosition();
 
                 if( selection.HasReferencePoint() )
@@ -1578,27 +1633,6 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
                 }
                 else
                 {
-                    if( showCourtyardConflicts )
-                    {
-                        std::vector<FOOTPRINT*>& FPs = drc_on_move->m_FpInMove;
-
-                        for( BOARD_ITEM* item : sel_items )
-                        {
-                            if( item->Type() == PCB_FOOTPRINT_T )
-                                FPs.push_back( static_cast<FOOTPRINT*>( item ) );
-
-                            item->RunOnChildren(
-                                    [&]( BOARD_ITEM* child )
-                                    {
-                                        if( child->Type() == PCB_FOOTPRINT_T )
-                                            FPs.push_back( static_cast<FOOTPRINT*>( child ) );
-                                    },
-                                    RECURSE_MODE::RECURSE );
-                        }
-                    }
-
-                    creepage_on_move->Start( sel_items );
-
                     // Use the mouse position over cursor, as otherwise large grids will allow only
                     // snapping to items that are closest to grid points
                     m_cursor = grid.BestDragOrigin( originalMousePos, sel_items, grid.GetSelectionGrid( selection ),
@@ -1670,6 +1704,14 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
             restore_state = true; // Perform undo locally
             break;                // Finish
         }
+        else if( aEvent.SynchronousState()
+                 && ( evt->IsAction( &ACTIONS::doDelete ) || evt->IsAction( &PCB_ACTIONS::deleteFull ) ) )
+        {
+            // The caller pushes its commit after we return, so a Delete commit here would land first
+            // and own items the caller still adds. Cancel the placement instead
+            restore_state = true;
+            break;
+        }
         else if( evt->IsAction( &ACTIONS::doDelete ) )
         {
             evt->SetPassEvent();
@@ -1730,6 +1772,7 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
                     moved_items.clear();
                     moved_items.insert( nextItem );
                     updateStatusPopup( nextItem, itemIdx + 1, orig_items.size() );
+                    updatePinnedMove();
 
                     // Re-capture the frame angle at the new item's pick-up position.
                     frameFp = findSingleFp();
@@ -1779,14 +1822,8 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
                 m_toolMgr->RunSynchronousAction( ACTIONS::increment, aCommit, ACTIONS::INCREMENT { 1, 0 } );
         }
         else if( ZONE_FILLER_TOOL::IsZoneFillAction( evt )
-                 || evt->IsAction( &PCB_ACTIONS::moveExact )
-                 || evt->IsAction( &PCB_ACTIONS::moveWithReference )
-                 || evt->IsAction( &PCB_ACTIONS::copyWithReference )
-                 || evt->IsAction( &PCB_ACTIONS::positionRelative )
-                 || evt->IsAction( &PCB_ACTIONS::interactiveOffsetTool )
-                 || evt->IsAction( &ACTIONS::find )
-                 || evt->IsAction( &ACTIONS::findNext )
-                 || evt->IsAction( &ACTIONS::findPrevious )
+                 || IsMoveAction( evt )
+                 || BOARD_EDITOR_CONTROL::IsFindAction( evt )
                  || evt->IsAction( &ACTIONS::redo ) )
         {
             wxBell();
@@ -1813,6 +1850,7 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
     controls->SetAutoPan( false );
 
     m_dragging = false;
+    m_moveCommit = nullptr;
 
     // Discard reference point when selection is "dropped" onto the board
     selection.ClearReferencePoint();
@@ -1879,3 +1917,15 @@ bool EDIT_TOOL::doMoveSelection( const TOOL_EVENT& aEvent, BOARD_COMMIT* aCommit
     m_inMoveWithReference = false;
     return !restore_state;
 }
+
+
+bool EDIT_TOOL::IsMoveAction( const TOOL_EVENT* aEvent )
+{
+    return aEvent->IsAction( &PCB_ACTIONS::moveExact )
+            || aEvent->IsAction( &PCB_ACTIONS::moveWithReference )
+            || aEvent->IsAction( &PCB_ACTIONS::copyWithReference )
+            || aEvent->IsAction( &PCB_ACTIONS::positionRelative )
+            || aEvent->IsAction( &PCB_ACTIONS::interactiveOffsetTool );
+}
+
+

@@ -98,7 +98,7 @@ wxString LTSPICE_SCHEMATIC::GetSymbolName( const wxString& aSymbolName ) const
 {
     wxString name = getShortestKey( m_asyNamesMap, aSymbolName );
 
-    return LIB_ID::FixIllegalChars( name, false ).wx_str();
+    return LIB_ID::FixIllegalLibItemChars( name ).wx_str();
 }
 
 
@@ -939,6 +939,7 @@ LTSPICE_SCHEMATIC::ParseAscFiles( const std::map<wxString, wxString>& aAscFilesC
         LT_ASC                 ascFile;
         std::vector<LT_SYMBOL> symbolArray;
 
+        ascFile.FileName = fileName;
         ascFile.SheetSize = VECTOR2I( 0, 0 );
         ascFile.Symbols = symbolArray;
         ascFile.Version = 0;

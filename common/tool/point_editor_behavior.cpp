@@ -63,6 +63,10 @@ void POLYGON_POINT_EDIT_BEHAVIOR::BuildForPolyOutline( EDIT_POINTS&          aPo
     aPoints.Line( aPoints.LinesSize() - 1 )
             .SetDragPolicy( std::make_unique<POLYGON_EDGE_DRAG_POLICY>(
                     aPoints.Line( aPoints.LinesSize() - 1 ), aPoints ) );
+
+    // Rebuilt from the point list in one pass, so an edge can be placed next to its corners
+    for( unsigned ii = 0; ii < aPoints.LinesSize(); ++ii )
+        aPoints.Line( ii ).SetRole( POINT_ROLE::GEOMETRY );
 }
 
 
@@ -90,8 +94,14 @@ void POLYGON_POINT_EDIT_BEHAVIOR::UpdateOutlineFromPoints( SHAPE_POLY_SET&   aOu
 {
     CHECK_POINT_COUNT_GE( aPoints, (unsigned) aOutline.TotalVertices() );
 
+    // SetVertex flattens the arcs on either side even when the point did not move
     for( int i = 0; i < aOutline.TotalVertices(); ++i )
-        aOutline.SetVertex( i, aPoints.Point( i ).GetPosition() );
+    {
+        const VECTOR2I& pos = aPoints.Point( i ).GetPosition();
+
+        if( aOutline.CVertex( i ) != pos )
+            aOutline.SetVertex( i, pos );
+    }
 
     for( unsigned i = 0; i < aPoints.LinesSize(); ++i )
     {
@@ -174,7 +184,7 @@ void EDA_ELLIPSE_POINT_EDIT_BEHAVIOR::MakePoints( EDIT_POINTS& aPoints )
 
     // The centre is not a point on the ellipse. Dragging it moves the whole shape, and the
     // radius handles read the centre back, so the two compound if both are placed at once
-    aPoints.Point( ELLIPSE_CENTER ).SetDrivesWholeShape();
+    aPoints.Point( ELLIPSE_CENTER ).SetRole( POINT_ROLE::WHOLE_SHAPE );
 
     if( m_ellipse.GetShape() == SHAPE_T::ELLIPSE_ARC )
     {

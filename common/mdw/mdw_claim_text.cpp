@@ -23,8 +23,7 @@
 
 #include <mdw/mdw_claim_text.h>
 #include <mdw/client/mdw_events.h>
-
-#include <nlohmann/json.hpp>
+#include <mdw/client/mdw_types.h>
 
 #include <algorithm>
 
@@ -37,7 +36,7 @@ wxString MdwClaimHolder( const MDW_LOCK_INFO& aLock )
     if( !aLock.owner_display_name.IsEmpty() )
         return aLock.owner_display_name;
 
-    return aLock.owner_id.IsEmpty() ? _( "another user" ) : aLock.owner_id;
+    return aLock.owner_id.IsEmpty() ? _( "another user" ) : MdwScrubBackendText( aLock.owner_id );
 }
 
 
@@ -127,46 +126,33 @@ std::optional<wxString> MdwClaimNotice( const MDW_EVENT& aEvent )
     if( aEvent.type != MDW_EVENT_TYPE::ITEM_UNLOCKED )
         return std::nullopt;
 
-    nlohmann::json payload = nlohmann::json::parse( aEvent.payload.utf8_string(), nullptr, false );
-
-    if( !payload.is_object() )
-        return std::nullopt;
-
-    auto flag = [&]( const char* aKey )
-    {
-        auto it = payload.find( aKey );
-        return it != payload.end() && it->is_boolean() && it->get<bool>();
-    };
-
-    auto text = [&]( const char* aKey )
-    {
-        auto it = payload.find( aKey );
-        return it != payload.end() && it->is_string() ? wxString::FromUTF8( it->get<std::string>() ) : wxString();
-    };
-
     // The backend judges both by user, so a release from this user's other client is no news
-    if( !flag( "locked_by_me" ) || flag( "released_by_me" ) )
+    if( !aEvent.lock || !aEvent.lock->locked_by_me || ( aEvent.release && aEvent.release->released_by_me ) )
         return std::nullopt;
 
-    wxString name = aEvent.path_hint.IsEmpty() ? aEvent.item_id : aEvent.path_hint;
-    wxString by = text( "released_by" );
-    wxString reason = text( "reason" );
+    wxString name = MdwScrubBackendText( aEvent.path_hint.IsEmpty() ? aEvent.item_id : aEvent.path_hint );
+    wxString by = aEvent.release ? aEvent.release->released_by : wxString();
+    wxString reason = aEvent.release ? aEvent.release->reason : wxString();
 
     // A backend that cannot tell who released it may be reporting this user's own release, so nobody is blamed
     if( by.IsEmpty() )
     {
-        auto advisory = payload.find( "advisory" );
-
-        if( advisory != payload.end() && advisory->is_boolean() && !advisory->get<bool>() )
+        if( !aEvent.lock->advisory )
             return wxString::Format( _( "Your check out of %s is no longer held." ), name );
 
         return wxString::Format( _( "Your editing claim on %s is no longer held." ), name );
     }
 
-    if( reason.IsEmpty() )
-        return wxString::Format( _( "%s released your editing claim on %s." ), by, name );
+    if( !aEvent.lock->advisory )
+    {
+        return reason.IsEmpty() ? wxString::Format( _( "%s broke your lock on %s." ), by, name )
+                                : wxString::Format( _( "%s broke your lock on %s: %s" ), by, name, reason );
+    }
 
-    return wxString::Format( _( "%s released your editing claim on %s: %s" ), by, name, reason );
+    if( reason.IsEmpty() )
+        return wxString::Format( _( "%s cleared your editing claim on %s." ), by, name );
+
+    return wxString::Format( _( "%s cleared your editing claim on %s: %s" ), by, name, reason );
 }
 
 
@@ -197,9 +183,9 @@ std::vector<MDW_CLAIM_ACTION> MdwClaimActions( const MDW_LOCK_INFO& aLock )
 
     if( aLock.advisory )
     {
-        release.label = wxString::Format( _( "Release %s's Claim..." ), who );
+        release.label = wxString::Format( _( "Clear %s's Claim..." ), who );
         release.confirm =
-                wxString::Format( _( "Release %s's editing claim? %s will be told, with your reason." ), who, who );
+                wxString::Format( _( "Clear %s's editing claim? %s will be told, with your reason." ), who, who );
     }
     else
     {

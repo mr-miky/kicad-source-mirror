@@ -504,8 +504,12 @@ int BOARD_EDITOR_CONTROL::ExportForOlderVersion( const TOOL_EVENT& aEvent )
                 if( !aPass.m_dryRun )
                     job.m_outputFile = wxFileName( aPass.m_folder, wxFileName( board ).GetFullName() ).GetFullPath();
 
-                return RunDowngradeJob( m_frame->Kiway(), KIWAY::FACE_PCB, job, aPass, aResult );
-            } );
+                if( !RunDowngradeJob( m_frame->Kiway(), KIWAY::FACE_PCB, job, aPass, aResult ) )
+                    return false;
+
+                aResult.m_variantsFound = job.m_foundVariants;
+                return true;
+} );
 
     return 0;
 }
@@ -961,6 +965,12 @@ int BOARD_EDITOR_CONTROL::ShowEeschema( const TOOL_EVENT& aEvent )
     PROJECT&        project = boardFrame->Prj();
     wxFileName      schematic( project.GetProjectPath(), project.GetProjectName(),
                                FILEEXT::KiCadSchematicFileExtension );
+
+    // A project need not name a sheet after itself, so its list says which file to open
+    wxString firstSheet = project.GetProjectFile().FirstExistingTopLevelSheetFile();
+
+    if( !firstSheet.IsEmpty() )
+        schematic = firstSheet;
 
     if( !schematic.FileExists() )
     {
@@ -1589,6 +1599,8 @@ int BOARD_EDITOR_CONTROL::PlaceFootprint( const TOOL_EVENT& aEvent )
             reselect = true;
         }
         else if( fp && (   ZONE_FILLER_TOOL::IsZoneFillAction( evt )
+                        || EDIT_TOOL::IsMoveAction( evt )
+                        || IsFindAction( evt )
                         || evt->IsAction( &ACTIONS::redo ) ) )
         {
             wxBell();
@@ -2371,6 +2383,14 @@ int BOARD_EDITOR_CONTROL::DrillOrigin( const TOOL_EVENT& aEvent )
     m_toolMgr->RunAction( ACTIONS::pickerTool, &aEvent );
 
     return 0;
+}
+
+
+bool BOARD_EDITOR_CONTROL::IsFindAction( const TOOL_EVENT* aEvent )
+{
+    return aEvent->IsAction( &ACTIONS::find )
+            || aEvent->IsAction( &ACTIONS::findNext )
+            || aEvent->IsAction( &ACTIONS::findPrevious );
 }
 
 

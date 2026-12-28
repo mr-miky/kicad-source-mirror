@@ -28,6 +28,7 @@
 #include <footprint.h>
 #include <lset.h>
 #include <pad.h>
+#include <pcb_generator.h>
 #include <pcb_group.h>
 #include <pcb_track.h>
 #include <pcb_shape.h>
@@ -58,6 +59,24 @@ static bool isNoGeometryItem( const BOARD_ITEM* aItem )
 {
     return aItem->Type() == PCB_NETINFO_T || aItem->Type() == PCB_CONSTRAINT_T
            || aItem->Type() == PCB_3D_BODY_T;
+}
+
+
+// Tools edit footprint polygons in place, but footprint transforms rebuild them from the library copy
+static void syncLibPolys( BOARD_ITEM* aItem )
+{
+    if( aItem->Type() == PCB_SHAPE_T )
+    {
+        static_cast<PCB_SHAPE*>( aItem )->SyncLibPolyFromBoard();
+    }
+    else if( aItem->Type() == PCB_FOOTPRINT_T )
+    {
+        for( BOARD_ITEM* drawing : static_cast<FOOTPRINT*>( aItem )->GraphicalItems() )
+        {
+            if( drawing->Type() == PCB_SHAPE_T )
+                static_cast<PCB_SHAPE*>( drawing )->SyncLibPolyFromBoard();
+        }
+    }
 }
 
 
@@ -506,7 +525,8 @@ void BOARD_COMMIT::Push( const wxString& aMessage, int aCommitFlags )
 
         case CHT_REMOVE:
         {
-            EDA_GROUP* parentGroup = boardItem->GetParentGroup();
+            EDA_GROUP*  parentGroup = boardItem->GetParentGroup();
+            BOARD_ITEM* preEditImage = entry.m_copyIsPreEdit ? static_cast<BOARD_ITEM*>( entry.m_copy ) : nullptr;
 
             if( !( aCommitFlags & SKIP_UNDO ) )
             {
@@ -653,6 +673,15 @@ void BOARD_COMMIT::Push( const wxString& aMessage, int aCommitFlags )
                 break;
             }
 
+            if( preEditImage )
+            {
+                restorePreEditState( boardItem, preEditImage );
+
+                // The board held the item in its pre-edit state before this commit
+                if( boardItem->Type() != PCB_MARKER_T )
+                    propagateDamage( boardItem, staleZones, staleRuleAreas );
+            }
+
             // Removed items are owned by undo/redo, but a hidden field still belongs to its footprint
             if( boardItem->Type() != PCB_FIELD_T )
                 boardItem->SetFlags( UR_TRANSIENT );
@@ -663,6 +692,8 @@ void BOARD_COMMIT::Push( const wxString& aMessage, int aCommitFlags )
         case CHT_MODIFY:
         {
             BOARD_ITEM* boardItemCopy = static_cast<BOARD_ITEM*>( entry.m_copy );
+
+            syncLibPolys( boardItem );
 
             if( !( aCommitFlags & SKIP_UNDO ) )
             {
@@ -737,6 +768,31 @@ void BOARD_COMMIT::Push( const wxString& aMessage, int aCommitFlags )
     if( m_isBoardEditor )
     {
         size_t originalCount = m_entries.size();
+
+        std::vector<PCB_GENERATOR*> orphanedGenerators;
+
+        for( PCB_GENERATOR* generator : board->Generators() )
+        {
+            if( generator->RequiresMembers() && generator->GetItems().empty() && !generator->HasFlag( IN_EDIT ) )
+            {
+                orphanedGenerators.push_back( generator );
+            }
+        }
+
+        for( PCB_GENERATOR* generator : orphanedGenerators )
+        {
+            if( generator->IsSelected() )
+            {
+                if( selTool )
+                    selTool->RemoveItemFromSel( generator, true );
+
+                generator->SetFlags( SELECTED );
+                itemsDeselected = true;
+            }
+
+            board->Remove( generator );
+            Removed( generator );
+        }
 
         if( aCommitFlags & SKIP_CONNECTIVITY )
         {
@@ -943,9 +999,53 @@ EDA_ITEM* BOARD_COMMIT::MakeImage( EDA_ITEM* aItem )
 }
 
 
+bool BOARD_COMMIT::canRestorePreEditState( EDA_ITEM* aItem ) const
+{
+    // A group emptied by this commit has no members left to count, but would re-adopt them
+    // A marker's report is shared with the DRC dialog, which would lose track of it
+    if( !aItem->IsBOARD_ITEM() || aItem->Type() == PCB_FIELD_T || aItem->Type() == PCB_MARKER_T
+            || dynamic_cast<EDA_GROUP*>( aItem ) )
+    {
+        return false;
+    }
+
+    bool hasChildren = false;
+
+    static_cast<BOARD_ITEM*>( aItem )->RunOnChildren(
+            [&]( BOARD_ITEM* )
+            {
+                hasChildren = true;
+            },
+            RECURSE_MODE::NO_RECURSE );
+
+    return !hasChildren;
+}
+
+
+void BOARD_COMMIT::takeDisplayState( EDA_ITEM* aImage, const EDA_ITEM* aItem ) const
+{
+    COMMIT::takeDisplayState( aImage, aItem );
+
+    if( auto* connected = dynamic_cast<const BOARD_CONNECTED_ITEM*>( aItem ) )
+    {
+        if( auto* image = dynamic_cast<BOARD_CONNECTED_ITEM*>( aImage ) )
+            image->SetLocalRatsnestVisible( connected->GetLocalRatsnestVisible() );
+    }
+}
+
+
+void BOARD_COMMIT::swapImage( EDA_ITEM* aItem, EDA_ITEM* aImage ) const
+{
+    wxCHECK( aItem->IsBOARD_ITEM() && aImage->IsBOARD_ITEM() && aItem->Type() == aImage->Type(), /* void */ );
+
+    static_cast<BOARD_ITEM*>( aItem )->SwapItemData( static_cast<BOARD_ITEM*>( aImage ) );
+}
+
+
 void BOARD_COMMIT::Revert()
 {
     RevertToCheckpoint( 0 );
+    clear();
 
     // A save during the commit may have rebuilt tables from the edits just discarded
     RefreshGeneratedTables( *GetBoard() );
@@ -955,6 +1055,7 @@ void BOARD_COMMIT::Revert()
 void BOARD_COMMIT::RevertToCheckpoint( int aCheckpoint )
 {
     PICKED_ITEMS_LIST                  undoList;
+    std::vector<std::unique_ptr<EDA_ITEM>> revertedImages;
     KIGFX::VIEW*                       view = m_toolMgr->GetView();   // null in headless sessions
     BOARD*                             board = (BOARD*) m_toolMgr->GetModel();
     std::shared_ptr<CONNECTIVITY_DATA> connectivity = board->GetConnectivity();
@@ -992,6 +1093,10 @@ void BOARD_COMMIT::RevertToCheckpoint( int aCheckpoint )
         {
             containsDrillMap |= boardItem->Type() == PCB_DRILL_MAP_T;
         }
+
+        // A pending removal of a modified item is still on the board with its edits
+        if( entry.m_copyIsPreEdit && !( changeFlags & CHT_DONE ) )
+            changeType = CHT_MODIFY;
 
         switch( changeType )
         {
@@ -1074,7 +1179,15 @@ void BOARD_COMMIT::RevertToCheckpoint( int aCheckpoint )
 
             wxASSERT( entry.m_copy && entry.m_copy->IsBOARD_ITEM() );
             BOARD_ITEM* boardItemCopy = static_cast<BOARD_ITEM*>( entry.m_copy );
+
+            // An image held for a removal predates display changes the caller made since
+            if( entry.m_copyIsPreEdit )
+                takeDisplayState( boardItemCopy, boardItem );
+
             boardItem->SwapItemData( boardItemCopy );
+
+            // Some items swap their flags too, and the live item is not owned by undo
+            boardItem->ClearFlags( UR_TRANSIENT );
 
             if( view && !isNoGeometryItem( boardItem ) )
                 view->Add( boardItem );
@@ -1091,9 +1204,8 @@ void BOARD_COMMIT::RevertToCheckpoint( int aCheckpoint )
             break;
         }
 
-        // Delete any copies we still have ownership of
-        delete entry.m_copy;
-        entry.m_copy = nullptr;
+        // A swap can hand a later entry's item, such as a pad, to this copy
+        revertedImages.emplace_back( std::exchange( entry.m_copy, nullptr ) );
 
         boardItem->ClearEditFlags();
     }

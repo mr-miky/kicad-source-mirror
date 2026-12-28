@@ -138,9 +138,8 @@ void PANEL_COLOR_SETTINGS::OnThemeChanged( wxCommandEvent& event )
         if( !saveCurrentTheme( false ) )
             return;
 
-        FOOTPRINT_NAME_VALIDATOR themeNameValidator;
-        wxTextEntryDialog dlg( wxGetTopLevelParent( this ), _( "New theme name:" ),
-                               _( "Add Color Theme" ) );
+        LIB_ITEM_NAME_VALIDATOR themeNameValidator;
+        wxTextEntryDialog dlg( wxGetTopLevelParent( this ), _( "New theme name:" ), _( "Add Color Theme" ) );
         dlg.SetTextValidator( themeNameValidator );
 
         if( dlg.ShowModal() != wxID_OK )

@@ -19,6 +19,7 @@
  */
 
 #include <algorithm>
+#include <optional>
 #include <ranges>
 
 #include <api/api_pcb_utils.h>
@@ -26,6 +27,7 @@
 #include <api/board/board.pb.h>
 #include <api/api_utils.h>
 #include <board.h>
+#include <board_connected_item.h>
 #include <embedded_files.h>
 #include <teardrop/teardrop_parameters.h>
 #include <board_item_container.h>
@@ -54,6 +56,8 @@
 #include <pcb_dimension.h>
 #include <zone.h>
 
+#include <eda_item.h>
+
 
 std::unique_ptr<BOARD_ITEM> CreateGeneratorForType( const wxString& aGeneratorType, BOARD_ITEM_CONTAINER* aContainer )
 {
@@ -66,6 +70,57 @@ std::unique_ptr<BOARD_ITEM> CreateGeneratorForType( const wxString& aGeneratorTy
         generator->SetParent( aContainer );
 
     return std::unique_ptr<BOARD_ITEM>( generator );
+}
+
+
+static bool footprintLocalCoordinatesActive( const kiapi::common::API_CAPABILITY_SET& aActiveCapabilities )
+{
+    return aActiveCapabilities.contains(
+            kiapi::common::capabilities::ApiCapability::AC_FOOTPRINT_DEFINITION_LOCAL_COORDINATES );
+}
+
+
+void SerializeApiItem( const EDA_ITEM& aItem, google::protobuf::Any& aOutput,
+                       const kiapi::common::API_CAPABILITY_SET& aActiveCapabilities )
+{
+    if( const FOOTPRINT* footprint = dynamic_cast<const FOOTPRINT*>( &aItem ) )
+        footprint->Serialize( aOutput, footprintLocalCoordinatesActive( aActiveCapabilities ) );
+    else
+        aItem.Serialize( aOutput );
+}
+
+
+bool DeserializeApiItem( EDA_ITEM& aItem, const google::protobuf::Any& aInput,
+                         const kiapi::common::API_CAPABILITY_SET& aActiveCapabilities,
+                         bool aAllowNetCreation )
+{
+    std::optional<BOARD_CONNECTED_ITEM::NET_CREATION_BLOCKER> netCreationBlocker;
+
+    if( !aAllowNetCreation )
+        netCreationBlocker.emplace();
+
+    if( FOOTPRINT* footprint = dynamic_cast<FOOTPRINT*>( &aItem ) )
+        return footprint->Deserialize( aInput, footprintLocalCoordinatesActive( aActiveCapabilities ) );
+
+    return aItem.Deserialize( aInput );
+}
+
+
+KICAD_T DimensionTypeFromProto( const kiapi::board::types::Dimension& aDimension )
+{
+    using namespace kiapi::board::types;
+
+    switch( aDimension.dimension_style_case() )
+    {
+    case Dimension::kAligned:                return PCB_DIM_ALIGNED_T;
+    case Dimension::kOrthogonal:             return PCB_DIM_ORTHOGONAL_T;
+    case Dimension::kRadial:                 return PCB_DIM_RADIAL_T;
+    case Dimension::kLeader:                 return PCB_DIM_LEADER_T;
+    case Dimension::kCenter:                 return PCB_DIM_CENTER_T;
+    case Dimension::DIMENSION_STYLE_NOT_SET: break;
+    }
+
+    return PCB_DIMENSION_T;
 }
 
 

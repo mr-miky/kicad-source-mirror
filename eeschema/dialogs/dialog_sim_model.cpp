@@ -1152,9 +1152,9 @@ wxPGProperty* DIALOG_SIM_MODEL<T>::newParamProperty( SIM_MODEL* aModel, int aPar
             if( SCH_EDIT_FRAME* schEditFrame = dynamic_cast<SCH_EDIT_FRAME*>( m_frame ) )
             {
                 SPICE_CIRCUIT_MODEL circuit( &schEditFrame->Schematic(), &schEditFrame->Kiway() );
-                NULL_REPORTER       devNul;
+                NULL_REPORTER       devnull;
 
-                circuit.ReadSchematicAndLibraries( NETLIST_EXPORTER_SPICE::OPTION_DEFAULT_FLAGS, devNul );
+                circuit.ReadSchematicAndLibraries( NETLIST_EXPORTER_SPICE::OPTION_DEFAULT_FLAGS, devnull );
 
                 for( const SPICE_ITEM& item : circuit.GetItems() )
                 {
@@ -1387,9 +1387,21 @@ template <typename T>
 void DIALOG_SIM_MODEL<T>::onBrowseButtonClick( wxCommandEvent& aEvent )
 {
     static wxString s_mruPath;
+    wxString        defaultPath;
 
-    wxString                path = s_mruPath.IsEmpty() ? Prj().GetProjectPath() : s_mruPath;
-    wxFileDialog            dlg( this, _( "Browse Models" ), path );
+    if( m_libraryPathText->GetValue().IsEmpty() )
+    {
+        defaultPath = s_mruPath.IsEmpty() ? Prj().GetProjectPath() : s_mruPath;
+    }
+    else
+    {
+        SIM_LIB_MGR   mgr( &Prj() );
+        NULL_REPORTER devnull;
+        wxFileName    currentFn( mgr.ResolveLibraryPath( m_libraryPathText->GetValue(), devnull ) );
+        defaultPath = currentFn.GetPath();
+    }
+
+    wxFileDialog            dlg( this, _( "Browse Models" ), defaultPath );
     FILEDLG_HOOK_EMBED_FILE customize( false, EMBED_FILE_CONTEXT::SIM_MODEL );
 
     dlg.SetCustomizeHook( customize );
@@ -1401,7 +1413,7 @@ void DIALOG_SIM_MODEL<T>::onBrowseButtonClick( wxCommandEvent& aEvent )
 
     m_rbLibraryModel->SetValue( true );
 
-    path = dlg.GetPath();
+    wxString   path = dlg.GetPath();
     wxFileName fn( path );
     s_mruPath = fn.GetPath();
 

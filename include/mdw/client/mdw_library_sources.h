@@ -64,13 +64,14 @@ class PROJECT;
  */
 struct MDW_LIBRARY_SOURCE_CONFIG
 {
-    wxString id;                ///< Minted when the source is set up
-    wxString backend_id;
-    wxString locator;           ///< Credential-free; how a project requirement finds the source
-    wxString name;              ///< Folder under team-libraries
-    wxString prefix;            ///< Prepended to every nickname the source registers
-    wxString account;           ///< The username it signs in as, empty for the server's default account
-    bool     site = false;      ///< Deployed in the site file, which is never written
+    wxString       id;           ///< Minted when the source is set up
+    wxString       backend_id;
+    wxString       locator;      ///< Credential-free; how a project requirement finds the source
+    wxString       name;         ///< Folder under team-libraries
+    wxString       prefix;       ///< Prepended to every nickname the source registers
+    wxString       account;      ///< The username it signs in as, empty for the server's default account
+    bool           site = false; ///< Deployed in the site file, which is never written
+    nlohmann::json extra;        ///< Keys this build does not read, written back unchanged
 
     bool operator==( const MDW_LIBRARY_SOURCE_CONFIG& aOther ) const = default;
 };
@@ -261,8 +262,9 @@ public:
     /// A locator with any password or token removed, the only form stored or compared
     static wxString StripCredentials( const wxString& aLocator );
 
-    /// An id that cannot be mistaken for another source's pinned marker
-    static bool IsSafeId( const wxString& aId );
+    /// aEntry, a source, requirement or bare locator this build keeps without reading, with its locator stripped the
+    /// same way
+    static nlohmann::json WithoutCredentials( const nlohmann::json& aEntry );
 
     /// A folder name under team-libraries that no other source and no pinned copy can share
     static bool IsSafeName( const wxString& aName );
@@ -273,9 +275,14 @@ public:
     /// The name a set-up of aRequirement offers, which is the one the project recorded unless that is unsafe
     static wxString NameFor( const MDW_LIBRARY_REQUIREMENT& aRequirement );
 
-    std::vector<MDW_LIBRARY_SOURCE_CONFIG> Sources() const;
+    /**
+     * aRead, when given, fails when a source file exists but could not be read. The answer then lacks that file's
+     * sources, so a caller about to remove something must not take a source for gone.
+     */
+    std::vector<MDW_LIBRARY_SOURCE_CONFIG> Sources( MDW_RESULT* aRead = nullptr ) const;
 
-    std::optional<MDW_LIBRARY_SOURCE_CONFIG> Find( const wxString& aId ) const;
+    /// aRead works as for Sources()
+    std::optional<MDW_LIBRARY_SOURCE_CONFIG> Find( const wxString& aId, MDW_RESULT* aRead = nullptr ) const;
 
     /**
      * Add a user source, minting its id when empty and stripping credentials from its locator. Fails when
@@ -299,10 +306,15 @@ public:
     wxString SessionKey( const MDW_LIBRARY_SOURCE_CONFIG& aSource ) const;
 
     /// Which configured source serves each requirement
-    std::vector<MDW_REQUIREMENT_STATE> Match( const std::vector<MDW_LIBRARY_REQUIREMENT>& aRequirements ) const;
+    /// aRead works as for Sources()
+    std::vector<MDW_REQUIREMENT_STATE> Match( const std::vector<MDW_LIBRARY_REQUIREMENT>& aRequirements,
+                                              MDW_RESULT*                                 aRead = nullptr ) const;
 
     /// Whether two locators name one location, differing at most in credentials, scheme case or trailing slashes
     static bool SameLocator( const wxString& aA, const wxString& aB );
+
+    /// Whether two locators would share a pinned copy's folder and row marker, as some SameLocator tells apart do
+    static bool SharesKey( const wxString& aA, const wxString& aB );
 
     /**
      * The team source a part with no member came from, from aSources or else from the project's aNeeds; an
@@ -338,18 +350,19 @@ public:
 
     /**
      * The index of the copy whose rows carry aMarker; nullopt when the copy was never written. An index another
-     * configuration wrote for the same backend, location and prefix serves this source too.
+     * configuration wrote for the same backend, location and prefix serves this source too. aRead, when given,
+     * fails when the index or a source file could not be read, and the answer then says nothing about the copy.
      */
-    std::optional<MDW_LIBRARY_COPY> Copy( const wxString& aMarker ) const;
+    std::optional<MDW_LIBRARY_COPY> Copy( const wxString& aMarker, MDW_RESULT* aRead = nullptr ) const;
 
     /// Forget the index of the copy whose rows carry aMarker, leaving its files. Its source must still be set up.
     MDW_RESULT DropCopy( const wxString& aMarker );
 
-    /// True when any copy of aSource, pinned or not, has an index written for it
-    bool HasCopy( const MDW_LIBRARY_SOURCE_CONFIG& aSource ) const;
+    /// True when any copy of aSource, pinned or not, has an index written for it. aRead works as for Copy()
+    bool HasCopy( const MDW_LIBRARY_SOURCE_CONFIG& aSource, MDW_RESULT* aRead = nullptr ) const;
 
     /// The same index shared rather than copied, for readers that keep no copy of their own
-    std::shared_ptr<const MDW_LIBRARY_COPY> SharedCopy( const wxString& aMarker ) const;
+    std::shared_ptr<const MDW_LIBRARY_COPY> SharedCopy( const wxString& aMarker, MDW_RESULT* aRead = nullptr ) const;
 
     /**
      * The copy and library behind a table row. The row's mdw marker names the copy and aRowPath, the row's fully
@@ -409,9 +422,12 @@ private:
     /// A file's identity on disk, so a write by another process within the same second is still seen
     struct STAMP
     {
-        bool                            exists = false;
+        // Keep default construction available to type traits while the enclosing class is incomplete.
+        STAMP() : exists( false ), size( 0 ) {}
+
+        bool                            exists;
         std::filesystem::file_time_type time;
-        std::uintmax_t                  size = 0;
+        std::uintmax_t                  size;
 
         bool operator==( const STAMP& aOther ) const = default;
     };
@@ -443,7 +459,7 @@ private:
     };
 
     /// The cached copy aMarker names, shared so a lookup does not copy its members. Holds m_mutex.
-    std::shared_ptr<const INDEXED_COPY> cachedCopy( const wxString& aMarker ) const;
+    std::shared_ptr<const INDEXED_COPY> cachedCopy( const wxString& aMarker, MDW_RESULT* aRead = nullptr ) const;
 
     std::shared_ptr<const INDEXED_COPY> copyForRow( const wxString& aRowOptions ) const;
 
@@ -459,11 +475,66 @@ private:
     mutable std::vector<MDW_LIBRARY_SOURCE_CONFIG> m_sources;
     mutable std::optional<STAMP>                   m_userStamp;
     mutable std::optional<STAMP>                   m_siteStamp;
+    mutable wxString                               m_unreadSources; ///< A source file the last refresh could not read
 
     /// Copy indexes by index path, each with the stamp it was read at
     mutable std::map<wxString, std::pair<STAMP, std::shared_ptr<const INDEXED_COPY>>> m_copies;
 
     bool m_librarySyncRunning = false;
+};
+
+
+/**
+ * The server a set-up dialog's login fields hold a login for. A login belongs to the server it was typed or filled
+ * for, so a dialog asks for it again rather than send it to another.
+ */
+class MDW_HELD_LOGIN
+{
+public:
+    /// Where a binding signs in, its backend and realm, or its location when no realm is known as over SSH
+    struct DESTINATION
+    {
+        wxString backend_id;
+        wxString realm;
+        wxString locator;
+
+        bool operator==( const DESTINATION& aOther ) const = default;
+    };
+
+    static DESTINATION For( const wxString& aBackendId, const wxString& aRealm, const wxString& aLocator )
+    {
+        return { aBackendId, aRealm, aRealm.IsEmpty() ? aLocator : wxString() };
+    }
+
+    /**
+     * The fields changed while the dialog named aDestination, leaving them aEmpty or not. Empty fields hold no login
+     * yet. A login keeps the server it was first entered for even when emptied, as Escape can bring it back, and an
+     * edit made for another server leaves one that goes to neither.
+     */
+    void Edited( const DESTINATION& aDestination, bool aEmpty )
+    {
+        if( m_destination )
+            m_mixed |= *m_destination != aDestination;
+        else if( !aEmpty )
+            m_destination = aDestination;
+    }
+
+    /// The dialog cleared the fields, so the next login is entered afresh
+    void Forget()
+    {
+        m_destination.reset();
+        m_mixed = false;
+    }
+
+    /// Whether the login held may be sent to aDestination
+    bool Allows( const DESTINATION& aDestination ) const
+    {
+        return !m_destination || ( !m_mixed && *m_destination == aDestination );
+    }
+
+private:
+    std::optional<DESTINATION> m_destination;
+    bool                       m_mixed = false;
 };
 
 
@@ -476,8 +547,16 @@ struct MDW_BACKEND_CHOICE
     /// What the backend's manifest says it needs, or nothing when the manifest does not say
     std::optional<std::vector<MDW_BINDING_FIELD>> binding_fields;
 
-    MDW_BINDING_SOURCE binding_source = MDW_BINDING_SOURCE::NONE;
-    bool               binding_search = false;
+    bool binding_search = false;
+
+    /// The binding is the project's own repository, so there is no locator to type
+    bool binds_project_repository = false;
+
+    /// The login name is kept with each project, not shared by every project on the server
+    bool per_project_login = false;
+
+    /// The sign-in form takes the private key the project's repository is reached with
+    bool asks_key_file = false;
 };
 
 
@@ -491,8 +570,15 @@ public:
     /// Every installed backend, or those whose manifest offers aGroup, whether or not the preference is on
     static std::vector<MDW_BACKEND_CHOICE> Backends( std::optional<MDW_CAPABILITY_GROUP> aGroup = std::nullopt );
 
-    /// The server whose credential a binding signs in with, aLocator's or else that of aProjectPath's open session
-    static wxString Realm( const wxString& aProjectPath, const wxString& aLocator );
+    /// The installed backend aBackendId, or nothing when there is none
+    static std::optional<MDW_BACKEND_CHOICE> Backend( const wxString& aBackendId );
+
+    /// The login aProject keeps for aBackendId, empty unless that backend keeps one per project
+    static wxString ProjectAccount( const PROJECT& aProject, const wxString& aBackendId );
+
+    /// The server whose credential a binding to aBackendId signs in with, aLocator's as that backend reads it, or
+    /// else that of aProjectPath's open session
+    static wxString Realm( const wxString& aProjectPath, const wxString& aBackendId, const wxString& aLocator );
 
     /// Whether a password is saved for aUsername at aRealm, never prompting; a locked keyring reads as none
     static bool HasCredential( const wxString& aRealm, const wxString& aUsername );
@@ -506,13 +592,15 @@ public:
      * server presenting aTrust is trusted and tried again. A passing test hands its running session to aKeep, when
      * given, for the caller to shut down, instead of stopping it. Gives up as TIMEOUT at its own deadline and as
      * CANCELLED when an MDW_CANCEL_SCOPE on the calling thread asks. aKeyFile is the private key to sign in with,
-     * empty for the backend's default. Blocks, so never call it on the UI thread.
+     * empty for the backend's default. aLoginEndpoint is the only server the login may go to, empty for any. Blocks,
+     * so never call it on the UI thread.
      */
     static std::pair<MDW_RESULT, MDW_SOURCE_INFO>
     TestConnection( const wxString& aBackendId, const wxString& aWorkspaceId, const wxString& aLocator,
                     const wxString& aProjectPath, const MDW_TYPED_CREDENTIALS& aTyped,
                     const std::optional<MDW_HOST_KEY>& aTrust = std::nullopt,
-                    std::shared_ptr<MDW_SESSION>* aKeep = nullptr, const wxString& aKeyFile = wxEmptyString );
+                    std::shared_ptr<MDW_SESSION>* aKeep = nullptr, const wxString& aKeyFile = wxEmptyString,
+                    const wxString& aLoginEndpoint = wxEmptyString );
 
     /**
      * What aSession's backend lists to bind to for aText. NOT_SUPPORTED when it lists none, as every backend
@@ -545,9 +633,10 @@ public:
     static bool DisconnectHere( PROJECT& aProject );
 
     /**
-     * Remember that aProject signed in to aBinding as aUsername through its own dialog or prompt. A backend on the
-     * project's git remote records it as the project's git username; any other binding names no account, so the
-     * server's default account follows it. Nothing changes for an empty aUsername.
+     * Remember that aProject signed in to aBinding as aUsername through its own dialog or prompt. A backend that keeps
+     * its login per project records it with the project, as the project's git username when it binds the repository;
+     * any other binding names no account, so the server's default account follows it. Nothing changes for an empty
+     * aUsername.
      */
     static void RememberProjectAccount( PROJECT& aProject, const MDW_PROJECT_BINDING& aBinding,
                                         const wxString& aUsername );
@@ -598,6 +687,12 @@ public:
                                                     const std::vector<MDW_UPDATE_CONFLICT>& aConflicts,
                                                     const wxString&                         aFolder );
 
+    /// ConflictSides() through aSource, as a caller that holds it has it
+    static MDW_CONFLICT_SIDES_RESULT ConflictSides( const std::shared_ptr<MDW_SOURCE>&      aSource,
+                                                    const wxString&                         aLocalRoot,
+                                                    const std::vector<MDW_UPDATE_CONFLICT>& aConflicts,
+                                                    const wxString&                         aFolder );
+
     /// True when the ours and theirs files of aSide hold the same text of its member
     static bool SidesMatch( const MDW_CONFLICT_SIDES& aSide );
 
@@ -638,7 +733,7 @@ public:
      * them in the copy at aLocalRoot. A symbol answer is spliced as is only into a library file of its own format, and
      * only when it does not extend another. Every answer to any other file goes into that whole file instead, which
      * aUpgrade saves in the current format where formats differ, and each such resolution carries the file with
-     * whole_file_of set to the blob id of the file it was built from. Nothing when an answer cannot be placed.
+     * whole_file_of set to the file digest of the file it was built from. Nothing when an answer cannot be placed.
      */
     static std::optional<std::vector<MDW_CONFLICT_RESOLUTION>>
     PlacedAnswers( const wxString& aLocalRoot, const std::vector<MDW_UPDATE_CONFLICT>& aConflicts,
@@ -728,21 +823,27 @@ public:
     /**
      * Make the rows aTable holds for aSources match their unpinned copies, removing the rows of one with no
      * copy. Other sources' rows and rows the user added are never touched, and a nickname of aSources that
-     * one of those holds, or one in aTaken, is returned in aConflicts.
+     * one of those holds, or one in aTaken, is returned in aConflicts. A source whose files cannot be read keeps
+     * its rows, and aRead, when given, is set to that failure.
      *
      * @return true when the table changed and needs saving.
      */
     static bool SyncLibraryRows( LIBRARY_TABLE& aTable, MDW_LIBRARY_TYPE aType,
                                  const std::vector<MDW_LIBRARY_SOURCE_CONFIG>& aSources,
                                  std::vector<wxString>& aConflicts, const std::set<wxString>& aTaken = {},
-                                 const MDW_LIBRARY_SOURCES& aStore = MDW_LIBRARY_SOURCES::Get() );
+                                 const MDW_LIBRARY_SOURCES& aStore = MDW_LIBRARY_SOURCES::Get(),
+                                 MDW_RESULT*                aRead = nullptr );
 
-    /// SyncLibraryRows() for a project table and the pinned copies of aNeeds, reporting conflicts of aReportSources
+    /**
+     * SyncLibraryRows() for a project table and the pinned copies of aNeeds, reporting conflicts of aReportSources.
+     * Any file that cannot be read leaves the table as it is.
+     */
     static bool SyncPinnedRows( LIBRARY_TABLE& aTable, MDW_LIBRARY_TYPE aType,
                                 const std::vector<MDW_LIBRARY_REQUIREMENT>& aNeeds,
                                 const std::set<wxString>& aReportSources, std::vector<wxString>& aConflicts,
                                 const std::set<wxString>&  aTaken = {},
-                                const MDW_LIBRARY_SOURCES& aStore = MDW_LIBRARY_SOURCES::Get() );
+                                const MDW_LIBRARY_SOURCES& aStore = MDW_LIBRARY_SOURCES::Get(),
+                                MDW_RESULT*                aRead = nullptr );
 
     /// MDW_LIBRARY_SOURCES::Status() against the rows of the loaded library tables
     static MDW_LIBRARY_STATUS LibraryStatus( const std::vector<MDW_LIBRARY_REQUIREMENT>& aNeeds, bool aEnabled );

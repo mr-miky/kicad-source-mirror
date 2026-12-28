@@ -30,10 +30,12 @@
 #include <wx/filename.h>
 #include <wx/gdicmn.h>
 #include <case_insensitive_map.h>
+#include <io/altium/altium_project_variants.h>
 
 #include "altium_parser_sch.h"
 
 class SYMBOL;
+class SCH_DIRECTIVE_LABEL;
 class SCH_SYMBOL;
 class SCH_SHEET;
 class TITLE_BLOCK;
@@ -97,6 +99,8 @@ public:
 
     SCH_SHEET* LoadSchematicProject( SCHEMATIC*                         aSchematic,
                                      const std::map<std::string, UTF8>* aProperties );
+
+    std::vector<LIB_SYMBOL*> GetImportedCachedLibrarySymbols() override;
 
     // unimplemented functions. Will trigger a not_implemented IO error.
     //void SaveLibrary( const wxString& aFileName, const PROPERTIES* aProperties = NULL ) override;
@@ -172,6 +176,12 @@ private:
      * wherever that cannot change connectivity.
      */
     void NameNetsAfterNetLabels();
+
+    /**
+     * Make net labels global where the project's net identifier scope joins them across sheets,
+     * which a local label cannot do.
+     */
+    void ApplyNetIdentifierScope( ALTIUM_NET_SCOPE aScope );
     void AddTextBox( const ASCH_TEXT_FRAME* aElem );
     void AddLibTextBox( const ASCH_TEXT_FRAME* aElem, std::vector<LIB_SYMBOL*>& aSymbol = nullsym,
                         std::vector<int>& aFontSize = nullint );
@@ -219,6 +229,7 @@ private:
     void ParseLibDesignator( const std::map<wxString, wxString>& aProperties, std::vector<LIB_SYMBOL*>& aSymbols  = nullsym, std::vector<int>& aFontSize = nullint );
     void ParseBusEntry( const std::map<wxString, wxString>& aProperties );
     void ParseParameter( const std::map<wxString, wxString>& aProperties );
+    void ParseParameterSet( int aIndex, const std::map<wxString, wxString>& aProperties );
     void ParseLibParameter( const std::map<wxString, wxString>& aProperties, std::vector<LIB_SYMBOL*>& aSymbol  = nullsym, std::vector<int>& aFontSize = nullint );
     void ParseImplementationList( int aIndex, const std::map<wxString, wxString>& aProperties );
     void ParseImplementation( const std::map<wxString, wxString>& aProperties, std::vector<LIB_SYMBOL*>& aSymbol  = nullsym );
@@ -231,6 +242,8 @@ private:
                                std::function<void(const wxString&, LIB_SYMBOL*)> aInserter );
 
     void fixupSymbolPinNameNumbers( SYMBOL* aSymbol );
+
+    void retainSourceLibrarySymbol( int aIndex, const LIB_SYMBOL& aSymbol );
 
     // Symbol caching
     void ensureLoadedLibrary( const wxString& aLibraryPath, const std::map<std::string, UTF8>* aProperties );
@@ -258,11 +271,17 @@ private:
     std::map<int, SCH_SHEET*>          m_sheets;
     std::map<int, LIB_SYMBOL*>         m_libSymbols;        // every symbol has its unique lib_symbol
 
+    // Source library definitions, since a same-named library part can replace the placed copy
+    std::map<wxString, std::unique_ptr<LIB_SYMBOL>> m_importedLibSymbols;
+
     std::map<wxString, LIB_SYMBOL*>    m_powerSymbols;
+    std::set<wxString>                 m_powerPortNames;
+    bool                               m_hasSheetEntriesOrPorts = false;
     std::vector<ASCH_STORAGE_FILE>     m_altiumStorage;
     std::vector<ASCH_ADDITIONAL_FILE>  m_altiumAdditional;
 
     std::map<int, ASCH_SYMBOL>         m_altiumComponents;
+    std::map<int, SCH_DIRECTIVE_LABEL*> m_altiumParameterSets;
     std::map<int, ASCH_TEMPLATE>       m_altiumTemplates;
     std::map<int, int>                 m_altiumImplementationList;
     std::vector<ASCH_PORT>             m_altiumPortsCurrentSheet; // we require all connections first

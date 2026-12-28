@@ -53,9 +53,11 @@
 /// What a backend is told about its project when it launches
 struct MDW_BACKEND_CONTEXT
 {
-    wxString projectPath;
-    wxString workspaceId;     ///< What Hello.workspace tells the backend
-    wxString locator;
+    wxString                projectPath;
+    wxString                workspaceId; ///< What Hello.workspace tells the backend
+    wxString                locator;
+    kicad::mdw::BindingRole role = kicad::mdw::BR_PROJECT;
+    wxString                loginEndpoint; ///< The server a project's login was entered for, empty for any
 };
 
 class KICOMMON_API MDW_BACKEND_SUPERVISOR
@@ -68,11 +70,12 @@ public:
 
     /**
      * Spawn the backend and complete the handshake. Blocking; must not run on the
-     * UI thread. Returns true and makes Backend() available on success.
+     * UI thread. Makes Backend() available on success. A failure carries the
+     * backend's refusal when it gave one, and NETWORK when it could not start.
      */
-    bool Launch( int aHandshakeTimeoutMs );
+    MDW_RESULT Launch( int aHandshakeTimeoutMs );
 
-    /// Send Bye then terminate the process, escalating SIGTERM to SIGKILL.
+    /// Send Bye then terminate the process, escalating SIGTERM to SIGKILL. Only the first call after Launch() waits
     void Shutdown() { ShutdownAll( { this } ); }
 
     /// Shutdown() for several supervisors at once, so the wait does not grow with their number
@@ -120,7 +123,8 @@ public:
 
     const MDW_BACKEND_MANIFEST& Manifest() const { return m_manifest; }
 
-    /// The ipc:// url of aSocketName in the 0700 per-spawn runtime directory, empty while no backend process exists
+    /// The ipc:// url of aSocketName in the 0700 per-spawn runtime directory, or on Windows a pipe named after that
+    /// directory, empty while no backend process exists
     wxString IpcUrl( const wxString& aSocketName ) const;
 
 private:
@@ -129,11 +133,14 @@ private:
 
     bool spawnProcess();
 
-    /// Stop the child and remove its runtime directory.
+    /// Stop the child and remove its runtime directory, which a child that survived its kill keeps until it has exited
     void terminateProcess() { terminateAll( { this } ); }
 
-    /// Stop each child, escalating SIGTERM to SIGKILL, and remove its runtime directory
+    /// Stop each child (SIGTERM then SIGKILL, or TerminateProcess) and remove its runtime directory once it exits
     static void terminateAll( const std::vector<MDW_BACKEND_SUPERVISOR*>& aSupervisors );
+
+    /// False while a child that survived its kill still runs, else clean up after it with terminateProcess()
+    bool reapSurvivor();
 
     /// Reap every child that exits within aTimeout
     static void awaitExit( const std::vector<MDW_BACKEND_SUPERVISOR*>& aSupervisors,
@@ -145,14 +152,19 @@ private:
 
     std::shared_ptr<MDW_BACKEND> exchangeBackend( std::shared_ptr<MDW_BACKEND> aBackend );
 
-    kiapi::mdw::Hello makeHello();
+    kicad::mdw::Hello makeHello();
 
     MDW_BACKEND_MANIFEST          m_manifest;
     MDW_BACKEND_CONTEXT           m_context;
     wxString                      m_controlUrl;
     wxString                      m_channelToken;
     wxString                      m_runtimeDir;   ///< Guarded by m_backendMutex
+#if defined( _WIN32 )
+    unsigned long                 m_spawnSerial = 0; ///< Guarded by m_backendMutex, part of each Windows pipe name
+#endif
     long                          m_pid = 0;
+    void*                         m_process = nullptr; ///< Win32 handle of m_pid, which keeps the pid from reuse
+    void*                         m_job = nullptr;     ///< Win32 job that ends the backend when this process exits
     std::atomic<bool>             m_online{ false };
     mutable std::mutex            m_backendMutex;
     std::shared_ptr<MDW_BACKEND>  m_backend;      ///< Guarded by m_backendMutex

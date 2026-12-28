@@ -113,6 +113,34 @@ static void transformPolyVertices( SHAPE_POLY_SET& aPoly, const TRANSFORM_TRS& a
 }
 
 
+static bool samePolyShape( const SHAPE_POLY_SET& aFirst, const SHAPE_POLY_SET& aSecond )
+{
+    if( aFirst.OutlineCount() != aSecond.OutlineCount() )
+        return false;
+
+    for( int ii = 0; ii < aFirst.OutlineCount(); ++ii )
+    {
+        const SHAPE_POLY_SET::POLYGON& first = aFirst.CPolygon( ii );
+        const SHAPE_POLY_SET::POLYGON& second = aSecond.CPolygon( ii );
+
+        if( first.size() != second.size() )
+            return false;
+
+        for( size_t jj = 0; jj < first.size(); ++jj )
+        {
+            // Points alone miss a flattened arc, whose sampled vertices stay put
+            if( first[jj].IsClosed() != second[jj].IsClosed() || first[jj] != second[jj]
+                || first[jj].CShapes() != second[jj].CShapes() || first[jj].CArcs() != second[jj].CArcs() )
+            {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+
 namespace
 {
 struct BOARD_ELLIPSE
@@ -517,6 +545,8 @@ LSET PCB_SHAPE::GetLayerSet() const
 
 void PCB_SHAPE::SetLayerSet( const LSET& aLayerSet )
 {
+    SetHasSolderMask( false );
+
     aLayerSet.RunOnLayers(
             [&]( PCB_LAYER_ID layer )
             {
@@ -930,6 +960,7 @@ void PCB_SHAPE::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
              || m_libShape == SHAPE_T::RECTANGLE || m_libShape == SHAPE_T::BEZIER || m_libShape == SHAPE_T::POLY ) )
     {
         const VECTOR2I libCenter = xform.InverseApply( aCentre );
+        bool           swappedLibEnds = false;
 
         auto mirrorPt =
                 [&]( VECTOR2I& p )
@@ -946,6 +977,7 @@ void PCB_SHAPE::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
             mirrorPt( m_libEnd );
             mirrorPt( m_libArcMid );
             std::swap( m_libStart, m_libEnd );
+            swappedLibEnds = true;
         }
         else
         {
@@ -965,6 +997,11 @@ void PCB_SHAPE::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aFlipDirection )
 
         SetLayer( GetFlippedLayer( GetLayer() ) );
         rebakeFromTransform( xform );
+
+        // Rebaking bypasses SetArcGeometry so the swap is flagged here
+        if( swappedLibEnds )
+            m_endsSwapped = true;
+
         return;
     }
 
@@ -1397,6 +1434,29 @@ SHAPE_POLY_SET PCB_SHAPE::GetLibraryPolyShape() const
 }
 
 
+bool PCB_SHAPE::LibraryPolyMatchesBoard() const
+{
+    const FOOTPRINT* fp = transformFp();
+
+    if( !fp )
+        return false;
+
+    SHAPE_POLY_SET rebaked = m_libPoly;
+
+    transformPolyVertices( rebaked, fp->GetTransform(), false );
+    return samePolyShape( rebaked, GetPolyShape() );
+}
+
+
+void PCB_SHAPE::SyncLibPolyFromBoard()
+{
+    if( m_shape != SHAPE_T::POLY || m_libShape != SHAPE_T::POLY || !transformFp() || LibraryPolyMatchesBoard() )
+        return;
+
+    syncLibCoords();
+}
+
+
 void PCB_SHAPE::SetArcGeometry( const VECTOR2I& aStart, const VECTOR2I& aMid, const VECTOR2I& aEnd )
 {
     EDA_SHAPE::SetArcGeometry( aStart, aMid, aEnd );
@@ -1545,6 +1605,15 @@ void PCB_SHAPE::syncLibCoords()
             // We assume xform is uniform scale.  If not, we should have been turned into a
             // polygon.
             m_libCornerRadius = xform.InverseApplyLinearScale( GetCornerRadius() );
+
+            // Use the canonical start/end form to avoid churn
+            const int xMin = std::min( m_libStart.x, m_libEnd.x );
+            const int yMin = std::min( m_libStart.y, m_libEnd.y );
+            const int xMax = std::max( m_libStart.x, m_libEnd.x );
+            const int yMax = std::max( m_libStart.y, m_libEnd.y );
+
+            m_libStart = VECTOR2I( xMin, yMin );
+            m_libEnd = VECTOR2I( xMax, yMax );
         }
 
         if( m_shape == SHAPE_T::ARC )

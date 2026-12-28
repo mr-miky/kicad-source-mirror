@@ -83,13 +83,7 @@ bool TEARDROP_MANAGER::IsRound( BOARD_ITEM* aItem, PCB_LAYER_ID aLayer )
         return true;
 
     if( aItem->Type() == PCB_PAD_T )
-    {
-        PAD*     pad = static_cast<PAD*>( aItem );
-        VECTOR2I size = pad->GetSize( aLayer );
-
-        return pad->GetShape( aLayer ) == PAD_SHAPE::CIRCLE
-               || ( pad->GetShape( aLayer ) == PAD_SHAPE::OVAL && size.x == size.y );
-    }
+        return static_cast<PAD*>( aItem )->IsRound( aLayer );
 
     return true;
 }
@@ -144,6 +138,10 @@ void TEARDROP_MANAGER::ensureCopperIndex() const
                 // The filler's priority rules knock a different-net pour back around a teardrop,
                 // but nothing keeps two teardrops out of the same gap.
                 if( aItem->Type() == PCB_GROUP_T )
+                    return;
+
+                // A reference image never plots, whatever layer it sits on
+                if( aItem->Type() == PCB_REFERENCE_IMAGE_T )
                     return;
 
                 if( aItem->Type() == PCB_ZONE_T && !static_cast<ZONE*>( aItem )->IsTeardropArea() )

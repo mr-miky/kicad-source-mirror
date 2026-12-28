@@ -73,8 +73,8 @@ COLOR4D BRDITEMS_PLOTTER::getColor( int aLayer ) const
 {
     COLOR4D color = ColorSettings()->GetColor( aLayer );
 
-    // A hack to avoid plotting a white item in white color on white paper
-    if( color == COLOR4D::WHITE )
+    // White is the drivers' knockout color in B&W mode, so a white layer would plot invisible.
+    if( GetBlackAndWhite() && color == COLOR4D::WHITE )
         color = COLOR4D( LIGHTGRAY );
 
     return color;
@@ -286,9 +286,8 @@ void BRDITEMS_PLOTTER::PlotPad( const PAD* aPad, PCB_LAYER_ID aLayer, const COLO
         metadata.SetNetAttribType( GBR_NETLIST_METADATA::GBR_NETINFO_CMP );
     }
 
-    // Set plot color (change WHITE to LIGHTGRAY because
-    // the white items are not seen on a white paper or screen
-    m_plotter->SetColor( aColor != WHITE ? aColor : LIGHTGRAY );
+    // White is the drivers' knockout color in B&W mode, so a white pad would plot invisible.
+    m_plotter->SetColor( GetBlackAndWhite() && aColor == WHITE ? COLOR4D( LIGHTGRAY ) : aColor );
 
     if( aSketchMode )
     {
@@ -571,11 +570,7 @@ void BRDITEMS_PLOTTER::PlotDimension( const PCB_DIMENSION_BASE* aDim ) const
     if( !m_layerMask[aDim->GetLayer()] )
         return;
 
-    COLOR4D color = ColorSettings()->GetColor( aDim->GetLayer() );
-
-    // Set plot color (change WHITE to LIGHTGRAY because
-    // the white items are not seen on a white paper or screen
-    m_plotter->SetColor( color != WHITE ? color : LIGHTGRAY);
+    m_plotter->SetColor( getColor( aDim->GetLayer() ) );
 
     PlotText( aDim, aDim->GetLayer(), false, aDim->GetFontMetrics() );
 
@@ -682,6 +677,10 @@ void BRDITEMS_PLOTTER::PlotFootprintGraphicItems( const FOOTPRINT* aFootprint ) 
 
     for( const BOARD_ITEM* item : aFootprint->GraphicalItems() )
     {
+        // Text is plotted and marked in PlotFootprintTextItems() only when shown, images never plot
+        if( item->Type() == PCB_TEXT_T || item->Type() == PCB_REFERENCE_IMAGE_T )
+            continue;
+
         PCB_LAYER_ID itemLayer = item->GetLayer();
 
         if( aFootprint->GetPrivateLayers().test( itemLayer ) )
@@ -749,14 +748,6 @@ void BRDITEMS_PLOTTER::PlotFootprintGraphicItems( const FOOTPRINT* aFootprint ) 
         case PCB_DIM_ORTHOGONAL_T:
         case PCB_DIM_LEADER_T:
             PlotDimension( static_cast<const PCB_DIMENSION_BASE*>( item ) );
-            break;
-
-        case PCB_TEXT_T:
-            // Plotted in PlotFootprintTextItems()
-            break;
-
-        case PCB_REFERENCE_IMAGE_T:
-            // Not plotted at all
             break;
 
         default:

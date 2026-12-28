@@ -473,6 +473,12 @@ PCB_PROPERTIES_PANEL::PCB_PROPERTIES_PANEL( wxWindow* aParent, PCB_BASE_EDIT_FRA
         m_urlEditorInstance = static_cast<PG_URL_EDITOR*>( wxPropertyGrid::RegisterEditorClass( urlEditor ) );
     }
 
+    m_urlEditorInstance->SetUriResolver(
+            [this]( const wxString& aUri )
+            {
+                return resolveUri( aUri );
+            } );
+
     Bind( wxEVT_MENU, &PCB_PROPERTIES_PANEL::onContextMenu, this, ID_CTX_ADD_FIELD );
     Bind( wxEVT_MENU, &PCB_PROPERTIES_PANEL::onContextMenu, this, ID_CTX_ADD_CUSTOM_PROPERTY );
     Bind( wxEVT_MENU, &PCB_PROPERTIES_PANEL::onContextMenu, this, ID_CTX_REMOVE_FIELD );
@@ -490,6 +496,24 @@ PCB_PROPERTIES_PANEL::~PCB_PROPERTIES_PANEL()
     // Note: the shared PG_NET_SELECTOR_EDITOR does not cache frame state; it resolves the
     // owning panel from the property grid on each CreateControls call, so no teardown is
     // needed here.
+}
+
+
+wxString PCB_PROPERTIES_PANEL::resolveUri( const wxString& aUri )
+{
+    PCB_SELECTION    fallbackSelection;
+    const SELECTION& selection = getSelection( fallbackSelection );
+
+    if( selection.Size() != 1 )
+        return aUri;
+
+    if( FOOTPRINT* footprint = dynamic_cast<FOOTPRINT*>( selection.Front() ) )
+    {
+        if( const PCB_FIELD* field = footprint->GetField( FIELD_T::DATASHEET ) )
+            return field->ResolveText( aUri, FOR_URI );
+    }
+
+    return aUri;
 }
 
 
@@ -1324,9 +1348,9 @@ void PCB_PROPERTIES_PANEL::valueChanged( wxPropertyGridEvent& aEvent )
     // undo with a no op if nothing was touched
     if( CONSTRAINT_EDIT_TOOL* constraintTool = m_frame->GetToolManager()->GetTool<CONSTRAINT_EDIT_TOOL>() )
     {
-        std::vector<PCB_SHAPE*> shapes;
-        EDIT_TOOL::collectConstraintShapes( selection, shapes );
-        constraintTool->SolveAfterEdit( shapes );
+        std::vector<BOARD_ITEM*> items;
+        EDIT_TOOL::collectConstraintItems( selection, items );
+        constraintTool->SolveAfterEdit( items );
     }
 
     // Driving length now on board so solve bound geometry to it and APPEND_UNDO folds follow
@@ -1365,6 +1389,7 @@ void PCB_PROPERTIES_PANEL::updateLists( const BOARD* aBoard )
 {
     wxPGChoices layersAll;
     wxPGChoices layersCu;
+    wxPGChoices layersDoc;
     wxPGChoices nets;
     wxPGChoices fonts;
 
@@ -1375,8 +1400,12 @@ void PCB_PROPERTIES_PANEL::updateLists( const BOARD* aBoard )
     for( PCB_LAYER_ID layer : LSET( aBoard->GetEnabledLayers() & LSET::AllCuMask() ).UIOrder() )
         layersCu.Add( LSET::Name( layer ), layer );
 
+    for( PCB_LAYER_ID layer : LSET( aBoard->GetEnabledLayers() & DocumentationLayers() ).UIOrder() )
+        layersDoc.Add( LSET::Name( layer ), layer );
+
     m_propMgr.GetProperty( TYPE_HASH( BOARD_ITEM ), _HKI( "Layer" ) )->SetChoices( layersAll );
     m_propMgr.GetProperty( TYPE_HASH( PCB_SHAPE ), _HKI( "Layer" ) )->SetChoices( layersAll );
+    m_propMgr.GetProperty( TYPE_HASH( PCB_DRILL_MAP ), _HKI( "Layer" ) )->SetChoices( layersDoc );
 
     // Copper only properties
     m_propMgr.GetProperty( TYPE_HASH( BOARD_CONNECTED_ITEM ), _HKI( "Layer" ) )->SetChoices( layersCu );

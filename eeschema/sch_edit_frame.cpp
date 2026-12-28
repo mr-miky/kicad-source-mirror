@@ -65,6 +65,7 @@
 #include <symbol_chooser_frame.h>
 #include <sch_painter.h>
 #include <sch_marker.h>
+#include <sch_sheet.h>
 #include <sch_sheet_pin.h>
 #include <sch_commit.h>
 #include <sch_rule_area.h>
@@ -224,6 +225,8 @@ SCH_EDIT_FRAME::SCH_EDIT_FRAME( KIWAY* aKiway, wxWindow* aParent ) :
         GetToolManager()->RunAction( SCH_ACTIONS::angleSnapModeChanged );
 
     wxTheApp->Bind( EDA_EVT_PLUGIN_AVAILABILITY_CHANGED, &SCH_EDIT_FRAME::onPluginAvailabilityChanged, this );
+
+    GetToolManager()->RunAction( ACTIONS::pluginsReload );
 
     m_hierarchy = new HIERARCHY_PANE( this );
 
@@ -1007,7 +1010,14 @@ void SCH_EDIT_FRAME::setupUIConditions()
                 return navigateTool && navigateTool->CanGoUp();
             };
 
+    ACTION_CONDITIONS requireSheetFile = ACTION_CONDITIONS()
+                                                 .Enable( !SCH_CONDITIONS::SingleFilelessSheet )
+                                                 .HotkeyEnable( SELECTION_CONDITIONS::ShowAlways );
+
     mgr->SetConditions( SCH_ACTIONS::leaveSheet,            ENABLE( belowRootSheetCondition ) );
+    mgr->SetConditions( SCH_ACTIONS::enterSheet,            requireSheetFile );
+    mgr->SetConditions( SCH_ACTIONS::editPageNumber,        requireSheetFile );
+    mgr->SetConditions( SCH_ACTIONS::autoplaceAllSheetPins, requireSheetFile );
 
     /* Some of these are bound by default to arrow keys which will get a different action if we
      * disable the buttons.  So always leave them enabled so the action is consistent.
@@ -1053,7 +1063,8 @@ void SCH_EDIT_FRAME::setupUIConditions()
     CURRENT_TOOL( SCH_ACTIONS::drawRuleArea );
     CURRENT_TOOL( SCH_ACTIONS::drawSheet );
     CURRENT_TOOL( SCH_ACTIONS::placeSheetPin );
-    CURRENT_TOOL( SCH_ACTIONS::syncSheetPins );
+    mgr->SetConditions( SCH_ACTIONS::syncSheetPins,
+                        ACTION_CONDITIONS( requireSheetFile ).Check( cond.CurrentTool( SCH_ACTIONS::syncSheetPins ) ) );
     CURRENT_TOOL( SCH_ACTIONS::drawSheetFromFile );
     CURRENT_TOOL( SCH_ACTIONS::drawSheetFromDesignBlock );
     CURRENT_TOOL( SCH_ACTIONS::drawRectangle );
@@ -1190,6 +1201,9 @@ SCH_SHEET_PATH& SCH_EDIT_FRAME::GetCurrentSheet() const
 
 void SCH_EDIT_FRAME::SetCurrentSheet( const SCH_SHEET_PATH& aSheet )
 {
+    if( !aSheet.LastScreen() )
+        return;
+
     if( aSheet != GetCurrentSheet() )
     {
         ClearFocus();

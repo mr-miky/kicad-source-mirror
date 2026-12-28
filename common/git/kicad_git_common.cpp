@@ -1950,6 +1950,20 @@ wxString KIGIT_COMMON::GetPushUrl( const wxString& aRemoteName ) const
 }
 
 
+wxString KIGIT_COMMON::GetRemoteEndpoint( const wxString& aRemoteName ) const
+{
+    git_remote* remote = nullptr;
+
+    if( !m_repo || git_remote_lookup( &remote, m_repo, aRemoteName.utf8_string().c_str() ) != GIT_OK )
+        return wxEmptyString;
+
+    KIGIT::GitRemotePtr remotePtr( remote );
+    const char*         url = git_remote_url( remote );
+
+    return url ? KIGIT::RemoteEndpoint( wxString::FromUTF8( url ) ) : wxString();
+}
+
+
 wxString KIGIT_COMMON::remoteNameWithoutUpstream() const
 {
     wxString     retval;
@@ -2054,6 +2068,14 @@ void KIGIT_COMMON::SetSSHKey( const wxString& aKey )
     if( aKey.IsEmpty() )
         return;
 
+    std::lock_guard<std::mutex> lock( m_credentialsMutex );
+    m_projectSSHKey = aKey;
+    rebuildPublicKeysUnlocked();
+}
+
+
+void KIGIT_COMMON::ReplaceSSHKey( const wxString& aKey )
+{
     std::lock_guard<std::mutex> lock( m_credentialsMutex );
     m_projectSSHKey = aKey;
     rebuildPublicKeysUnlocked();
@@ -2549,16 +2571,17 @@ git_tree* ResolveRefToTree( git_repository* aRepo, const wxString& aRef )
 }
 
 
-std::vector<wxString> CompareBranchRefs( git_repository* aRepo )
+std::vector<wxString> CompareBranchRefs( const KIGIT_COMMON& aCommon )
 {
     std::vector<wxString> refs;
+    git_repository*       repo = aCommon.GetRepo();
 
-    if( !aRepo )
+    if( !repo )
         return refs;
 
     auto resolves = [&]( const wxString& aRef )
     {
-        return !aRef.IsEmpty() && KIGIT::GitTreePtr( ResolveRefToTree( aRepo, aRef ) ) != nullptr;
+        return !aRef.IsEmpty() && KIGIT::GitTreePtr( ResolveRefToTree( repo, aRef ) ) != nullptr;
     };
 
     auto add = [&]( const wxString& aRef )
@@ -2571,7 +2594,7 @@ std::vector<wxString> CompareBranchRefs( git_repository* aRepo )
     wxString       upstream;
     git_reference* head = nullptr;
 
-    if( git_repository_head( &head, aRepo ) == 0 )
+    if( git_repository_head( &head, repo ) == 0 )
     {
         KIGIT::GitReferencePtr headPtr( head );
 
@@ -2606,6 +2629,39 @@ std::vector<wxString> CompareBranchRefs( git_repository* aRepo )
     add( master );
     add( upstream );
     add( wxS( "HEAD" ) );
+
+    // Every other branch and tag, newest first.
+    auto newerFirst = []( const auto& aLeft, const auto& aRight )
+    {
+        // wxDateTime asserts on comparing an invalid date, so those sort last.
+        if( aLeft.when.IsValid() != aRight.when.IsValid() )
+            return aLeft.when.IsValid();
+
+        if( aLeft.when.IsValid() && aLeft.when != aRight.when )
+            return aLeft.when > aRight.when;
+
+        return aLeft.name < aRight.name;
+    };
+
+    std::vector<KIGIT_BRANCH_INFO> branches = aCommon.GetBranches();
+
+    std::sort( branches.begin(), branches.end(),
+               [&]( const KIGIT_BRANCH_INFO& aLeft, const KIGIT_BRANCH_INFO& aRight )
+               {
+                   if( aLeft.isRemote != aRight.isRemote )
+                       return !aLeft.isRemote;
+
+                   return newerFirst( aLeft, aRight );
+               } );
+
+    for( const KIGIT_BRANCH_INFO& branch : branches )
+        add( branch.name );
+
+    std::vector<KIGIT_TAG_INFO> tags = aCommon.GetTags();
+    std::sort( tags.begin(), tags.end(), newerFirst );
+
+    for( const KIGIT_TAG_INFO& tag : tags )
+        add( tag.name );
 
     return refs;
 }
@@ -2652,14 +2708,7 @@ wxString BranchNameError( const wxString& aName )
 
     int valid = 0;
 
-#if LIBGIT2_VER_MAJOR > 1 || ( LIBGIT2_VER_MAJOR == 1 && LIBGIT2_VER_MINOR >= 5 )
-    valid = git_branch_name_is_valid( &valid, aName.utf8_string().c_str() ) == GIT_OK && valid;
-#else
-    std::string refName = "refs/heads/" + aName.utf8_string();
-    valid = aName != wxS( "HEAD" ) && git_reference_is_valid_name( refName.c_str() );
-#endif
-
-    if( !valid )
+    if( git_branch_name_is_valid( &valid, aName.utf8_string().c_str() ) != GIT_OK || !valid )
         return wxString::Format( _( "'%s' is not a valid branch name." ), aName );
 
     return wxEmptyString;

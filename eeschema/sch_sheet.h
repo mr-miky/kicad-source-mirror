@@ -420,6 +420,9 @@ public:
      */
     int CountSheets( const wxString& aFileName ) const;
 
+    /// True when this sheet is backed by a schematic document.
+    bool HasSchematicFile() const { return m_screen != nullptr; }
+
     /**
      * Return the filename corresponding to this sheet.
      *
@@ -589,9 +592,9 @@ public:
      */
     const SCH_SHEET_INSTANCE& GetRootInstance() const;
 
-    void RemoveInstance( const KIID_PATH& aInstancePath );
+    void RemoveInstance( KIID_PATH aInstancePath );
 
-    void AddInstance( const SCH_SHEET_INSTANCE& aInstance );
+    void AddInstance( SCH_SHEET_INSTANCE aInstance );
 
     void DeleteVariant( const KIID_PATH& aPath, const wxString& aVariantName );
 

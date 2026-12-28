@@ -28,6 +28,9 @@
 #include <board_design_settings.h>
 #include <drill/drill_chart_template.h>
 #include <drill/drill_enumerator.h>
+#include <geometry/shape_compound.h>
+#include <geometry/shape_rect.h>
+#include <geometry/shape_segment.h>
 #include <i18n_utility.h>
 #include <properties/property_mgr.h>
 #include <view/view.h>
@@ -75,6 +78,13 @@ void PCB_DRILL_MAP::Flip( const VECTOR2I& aCentre, FLIP_DIRECTION aDirection )
 }
 
 
+void PCB_DRILL_MAP::SetLayerProp( PCB_LAYER_ID aLayer )
+{
+    if( DocumentationLayers().Contains( aLayer ) )
+        SetLayer( aLayer );
+}
+
+
 void PCB_DRILL_MAP::SetSymbolSize( int aSize )
 {
     m_symbolSize = std::max( aSize, 1 );
@@ -91,6 +101,12 @@ int PCB_DRILL_MAP::GetSymbolExtent() const
 }
 
 
+static int outlineStrokeWidth( const BOARD& aBoard )
+{
+    return std::max( aBoard.GetDesignSettings().GetDrillSymbolProfile().GetSymbolWidth(), 1 );
+}
+
+
 const BOX2I PCB_DRILL_MAP::GetBoundingBox() const
 {
     BOX2I box;
@@ -101,7 +117,15 @@ const BOX2I PCB_DRILL_MAP::GetBoundingBox() const
         // cuts rather than against whatever hole happens to be outermost
         box = board->DrillSymbolCache()->m_HoleExtent;
         box.Inflate( GetSymbolExtent() );
-        box.Merge( board->GetBoardEdgesBoundingBox() );
+
+        BOX2I edges = board->GetBoardEdgesBoundingBox();
+
+        // Merging an invalid box would stretch the map to the origin
+        if( edges.IsValid() )
+        {
+            edges.Inflate( ( outlineStrokeWidth( *board ) + 1 ) / 2 );
+            box.Merge( edges );
+        }
     }
 
     box.Move( m_offset );
@@ -195,6 +219,57 @@ bool PCB_DRILL_MAP::HitTest( const BOX2I& aRect, bool aContained, int aAccuracy 
         return rect.Contains( GetBoundingBox() );
 
     return rect.Intersects( GetBoundingBox() );
+}
+
+
+std::shared_ptr<SHAPE> PCB_DRILL_MAP::GetEffectiveShape( PCB_LAYER_ID aLayer, FLASHING aFlash,
+                                                         DRC_CONSTRAINT_T aUsage ) const
+{
+    std::shared_ptr<SHAPE_COMPOUND> shape = std::make_shared<SHAPE_COMPOUND>();
+    const BOARD*                    board = GetBoard();
+
+    // Empty off its own documentation layer, so a map never reads as copper or as a grouped item's layer
+    if( !board || !DocumentationLayers().Contains( GetLayer() )
+        || ( aLayer != UNDEFINED_LAYER && aLayer != GetLayer() ) )
+    {
+        return shape;
+    }
+
+    const int reach = GetSymbolExtent() / 2;
+    const std::shared_ptr<const DRILL_SYMBOL_CACHE> cache = board->DrillSymbolCache();
+
+    for( const auto& [itemId, entries] : cache->m_ByItem )
+    {
+        for( const DRILL_SYMBOL_ENTRY& entry : entries )
+        {
+            if( !m_allSpans && !( entry.m_Span == m_span ) )
+                continue;
+
+            const VECTOR2I corner = entry.m_Position + m_offset - VECTOR2I( reach, reach );
+            shape->AddShape( new SHAPE_RECT( corner, 2 * reach, 2 * reach ) );
+        }
+    }
+
+    const int outlineWidth = outlineStrokeWidth( *board );
+    const std::shared_ptr<const SHAPE_POLY_SET> outlines = GetBoardOutlines();
+
+    for( auto seg = outlines->CIterateSegmentsWithHoles(); seg; seg++ )
+        shape->AddShape( new SHAPE_SEGMENT( *seg, outlineWidth ) );
+
+    return shape;
+}
+
+
+double PCB_DRILL_MAP::GetCoverageArea( int aTextMargin ) const
+{
+    SHAPE_POLY_SET poly;
+
+    GetEffectiveShape()->TransformToPolygon( poly, ARC_LOW_DEF, ERROR_OUTSIDE );
+
+    // Marks and outline strokes overlap, and the area would count the overlap twice
+    poly.Simplify();
+
+    return polygonArea( poly );
 }
 
 
@@ -412,6 +487,42 @@ static struct PCB_DRILL_MAP_DESC
 
         propMgr.Mask( TYPE_HASH( PCB_DRILL_MAP ), TYPE_HASH( BOARD_ITEM ), _HKI( "Position X" ) );
         propMgr.Mask( TYPE_HASH( PCB_DRILL_MAP ), TYPE_HASH( BOARD_ITEM ), _HKI( "Position Y" ) );
+
+        // The file parser and the API reject a map anywhere else
+        wxPGChoices docLayers;
+
+        for( PCB_LAYER_ID layer : DocumentationLayers().UIOrder() )
+            docLayers.Add( LSET::Name( layer ), layer );
+
+        // Need to initialise enum_map before we can use a Property enum for it
+        ENUM_MAP<PCB_LAYER_ID>& layerEnum = ENUM_MAP<PCB_LAYER_ID>::Instance();
+
+        if( layerEnum.Choices().GetCount() == 0 )
+        {
+            layerEnum.Undefined( UNDEFINED_LAYER );
+
+            for( PCB_LAYER_ID layer : LSET::AllLayersMask() )
+                layerEnum.Map( layer, LSET::Name( layer ) );
+        }
+
+        PCB_LAYER_ID ( PCB_DRILL_MAP::*layerGetter )() const = &PCB_DRILL_MAP::GetLayer;
+
+        // An empty list falls back to every layer, disabled ones included
+        auto hasDocLayer =
+                []( INSPECTABLE* aItem ) -> bool
+                {
+                    BOARD_ITEM*  item = dynamic_cast<BOARD_ITEM*>( aItem );
+                    const BOARD* board = item ? item->GetBoard() : nullptr;
+
+                    return !board || ( board->GetEnabledLayers() & DocumentationLayers() ).any();
+                };
+
+        propMgr.ReplaceProperty( TYPE_HASH( BOARD_ITEM ), _HKI( "Layer" ),
+                    new PROPERTY_ENUM<PCB_DRILL_MAP, PCB_LAYER_ID>( _HKI( "Layer" ),
+                                &PCB_DRILL_MAP::SetLayerProp, layerGetter ) )
+                .SetIsCopyable()
+                .SetWriteableFunc( hasDocLayer )
+                .SetChoices( docLayers );
 
         // Choices come from the board's stackup, so they are filled in by the properties panel
         propMgr.AddProperty( new PROPERTY_ENUM<PCB_DRILL_MAP, int>( _HKI( "Hole Span" ),

@@ -23,11 +23,12 @@
 
 #include "mdw_runtime_internal.h"
 
-#include <api/mdw/backend_base.pb.h>
+#include <kicad/mdw/backend_base.pb.h>
 
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 
@@ -96,17 +97,27 @@ private:
 
 void MDW_BACKEND_SERVER::registerBuiltins()
 {
-    namespace mdw = kiapi::mdw;
+    namespace mdw = kicad::mdw;
 
     RegisterHandler<mdw::Hello, mdw::HelloReply>(
             [this]( const mdw::Hello& aReq, mdw::HelloReply& aReply )
             {
-                if( aReq.protocol_version().major() != MDW_PROTOCOL_VERSION_MAJOR )
-                    return MdwFail( kiapi::workspace::WE_PROTOCOL, "Protocol major mismatch" );
+                const kicad::mdw::Version& peer = aReq.protocol_version();
 
-                kiapi::workspace::WorkspaceError accepted = acceptHello( aReq );
+                if( peer.major() != MDW_PROTOCOL_VERSION_MAJOR )
+                {
+                    return MdwFail( kicad::mdw::WE_PROTOCOL,
+                                    "Protocol " + std::to_string( peer.major() ) + "." + std::to_string( peer.minor() )
+                                            + " does not match " + std::to_string( MDW_PROTOCOL_VERSION_MAJOR ) + "."
+                                            + std::to_string( MDW_PROTOCOL_VERSION_MINOR ) );
+                }
 
-                if( accepted.code() != kiapi::workspace::WE_OK )
+                if( aReq.workspace().role() == mdw::BR_UNKNOWN )
+                    return MdwFail( kicad::mdw::WE_INVALID_PARAMETER, "The workspace binding names no role" );
+
+                kicad::mdw::WorkspaceError accepted = acceptHello( aReq );
+
+                if( accepted.code() != kicad::mdw::WE_OK )
                     return accepted;
 
                 MDW_BACKEND_DESCRIPTOR descriptor = Descriptor();
@@ -117,7 +128,7 @@ void MDW_BACKEND_SERVER::registerBuiltins()
 
                 if( descriptor.auth )
                 {
-                    if( std::optional<kiapi::workspace::AuthChallenge> auth = descriptor.auth( aReq ) )
+                    if( std::optional<kicad::mdw::AuthChallenge> auth = descriptor.auth( aReq ) )
                         *aReply.mutable_auth() = *auth;
                 }
 
@@ -155,7 +166,7 @@ void MDW_BACKEND_SERVER::registerBuiltins()
     RegisterHandler<mdw::GetPendingChangeRequest, mdw::GetPendingChangeReply>(
             []( const mdw::GetPendingChangeRequest& aReq, mdw::GetPendingChangeReply& )
             {
-                return MdwFail( kiapi::workspace::WE_ITEM_NOT_FOUND, "No pending change " + aReq.change_id() );
+                return MdwFail( kicad::mdw::WE_ITEM_NOT_FOUND, "No pending change " + aReq.change_id() );
             } );
 }
 
@@ -217,7 +228,16 @@ MDW_BACKEND_LAUNCH MDW_ParseLaunch( int argc, char** argv )
     }
 
     if( const char* token = std::getenv( "KICAD_MDW_TOKEN" ) )
+    {
         launch.channel_token = token;
+
+        // The backend's own children must not inherit the token
+#if defined( _WIN32 )
+        _putenv_s( "KICAD_MDW_TOKEN", "" );
+#else
+        unsetenv( "KICAD_MDW_TOKEN" );
+#endif
+    }
 
     launch.valid = !launch.control_url.empty();
 
@@ -230,6 +250,13 @@ int MDW_BACKEND_SERVER::Run( const MDW_BACKEND_LAUNCH& aLaunch, const MDW_BACKEN
 {
     if( !aLaunch.valid )
         return 2;
+
+    // Without a token any local process could drive the backend
+    if( aLaunch.channel_token.empty() )
+    {
+        std::fprintf( stderr, "KICAD_MDW_TOKEN is not set; refusing to serve\n" );
+        return 2;
+    }
 
     std::signal( SIGTERM, onSignal );
     std::signal( SIGINT, onSignal );

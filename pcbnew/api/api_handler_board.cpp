@@ -1,4 +1,3 @@
-
 /*
  * This program source code file is part of KiCad, a free EDA CAD application.
  *
@@ -90,6 +89,8 @@ API_HANDLER_BOARD::API_HANDLER_BOARD( std::shared_ptr<BOARD_CONTEXT> aContext,
             &API_HANDLER_BOARD::handleGetBoardBoundingBox );
     registerHandler<GetPadShapeAsPolygon, PadShapeAsPolygonResponse>(
             &API_HANDLER_BOARD::handleGetPadShapeAsPolygon );
+    registerHandler<CheckItemCollisions, ItemCollisionsResponse>(
+            &API_HANDLER_BOARD::handleCheckItemCollisions );
     registerHandler<CheckPadstackPresenceOnLayers, PadstackPresenceResponse>(
             &API_HANDLER_BOARD::handleCheckPadstackPresenceOnLayers );
     registerHandler<ExpandTextVariables, ExpandTextVariablesResponse>(
@@ -358,7 +359,8 @@ HANDLER_RESULT<ItemRequestStatus> API_HANDLER_BOARD::handleCreateUpdateItemsInte
         const std::string& aClientName,
         const types::ItemHeader &aHeader,
         const google::protobuf::RepeatedPtrField<google::protobuf::Any>& aItems,
-        std::function<void( ItemStatus, google::protobuf::Any )> aItemHandler )
+        std::function<void( ItemStatus, google::protobuf::Any )> aItemHandler,
+        const API_CAPABILITY_SET& aActiveCapabilities )
 {
     ApiResponseStatus e;
 
@@ -433,15 +435,7 @@ HANDLER_RESULT<ItemRequestStatus> API_HANDLER_BOARD::handleCreateUpdateItemsInte
                 continue;
             }
 
-            switch( dimension.dimension_style_case() )
-            {
-            case board::types::Dimension::kAligned:                type = PCB_DIM_ALIGNED_T;    break;
-            case board::types::Dimension::kOrthogonal:             type = PCB_DIM_ORTHOGONAL_T; break;
-            case board::types::Dimension::kRadial:                 type = PCB_DIM_RADIAL_T;     break;
-            case board::types::Dimension::kLeader:                 type = PCB_DIM_LEADER_T;     break;
-            case board::types::Dimension::kCenter:                 type = PCB_DIM_CENTER_T;     break;
-            case board::types::Dimension::DIMENSION_STYLE_NOT_SET:                              break;
-            }
+            type = DimensionTypeFromProto( dimension );
         }
 
         if( *type == PCB_SHAPE_T )
@@ -522,11 +516,12 @@ HANDLER_RESULT<ItemRequestStatus> API_HANDLER_BOARD::handleCreateUpdateItemsInte
         else if( PCB_GROUP* group = dynamic_cast<PCB_GROUP*>( item.get() ) )
             unpacked = group->DeserializeGroup( anyItem, commit );
         else
-            unpacked = item->Deserialize( anyItem );
+            unpacked = DeserializeApiItem( *item, anyItem, aActiveCapabilities );
 
         if( !unpacked )
         {
             commit->RevertToCheckpoint( commitCheckpoint );
+            commit->ReleaseCheckpoint();
 
             e.set_status( ApiStatusCode::AS_BAD_REQUEST );
             e.set_error_message( fmt::format( "could not unpack {} from request",
@@ -648,7 +643,7 @@ HANDLER_RESULT<ItemRequestStatus> API_HANDLER_BOARD::handleCreateUpdateItemsInte
                 }
 
                 BOARD_ITEM* newBoardItem = item.get();
-                item->Serialize( newItem );
+                SerializeApiItem( *item, newItem, aActiveCapabilities );
                 commit->Add( item.release() );
 
                 if( newBoardItem->Type() == PCB_GENERATOR_T )
@@ -702,7 +697,7 @@ HANDLER_RESULT<ItemRequestStatus> API_HANDLER_BOARD::handleCreateUpdateItemsInte
                 PCB_GROUP* parentGroup = dynamic_cast<PCB_GROUP*>( boardItem->GetParentGroup() );
 
                 commit->Remove( boardItem );
-                item->Serialize( newItem );
+                SerializeApiItem( *item, newItem, aActiveCapabilities );
 
                 BOARD_ITEM* newBoardItem = item.release();
                 commit->Add( newBoardItem );
@@ -716,6 +711,20 @@ HANDLER_RESULT<ItemRequestStatus> API_HANDLER_BOARD::handleCreateUpdateItemsInte
                 EDA_GROUP*  parentGroup = boardItem->GetParentGroup();
                 BOARD_ITEM* parent = boardItem->GetParent();
 
+                // Footprint children store geometry in the footprint frame, so unpack again under the real parent
+                if( parent && item->GetParent() != parent )
+                {
+                    item->SetParent( parent );
+
+                    if( !DeserializeApiItem( *item, anyItem, aActiveCapabilities ) )
+                    {
+                        status.set_code( ItemStatusCode::ISC_INVALID_DATA );
+                        status.set_error_message( "could not unpack the item under its parent" );
+                        aItemHandler( status, anyItem );
+                        continue;
+                    }
+                }
+
                 commit->Modify( boardItem );
                 boardItem->CopyFrom( item.get() );
 
@@ -725,12 +734,14 @@ HANDLER_RESULT<ItemRequestStatus> API_HANDLER_BOARD::handleCreateUpdateItemsInte
                 if( parent )
                     boardItem->SetParent( parent );
 
-                boardItem->Serialize( newItem );
+                SerializeApiItem( *boardItem, newItem, aActiveCapabilities );
             }
         }
 
         aItemHandler( status, newItem );
     }
+
+    commit->ReleaseCheckpoint();
 
     if( !m_activeClients.count( aClientName ) )
     {
@@ -815,7 +826,7 @@ HANDLER_RESULT<GetItemsResponse> API_HANDLER_BOARD::handleGetItemsById(
     for( const BOARD_ITEM* item : items )
     {
         google::protobuf::Any itemBuf;
-        item->Serialize( itemBuf );
+        SerializeApiItem( *item, itemBuf, aCtx.ActiveCapabilities );
         response.mutable_items()->Add( std::move( itemBuf ) );
     }
 
@@ -862,7 +873,7 @@ HANDLER_RESULT<SelectionResponse> API_HANDLER_BOARD::handleGetSelection(
     for( EDA_ITEM* item : selectionTool->GetSelection() )
     {
         if( filter.empty() || filter.contains( item->Type() ) )
-            item->Serialize( *response.add_items() );
+            SerializeApiItem( *item, *response.add_items(), aCtx.ActiveCapabilities );
     }
 
     return response;
@@ -928,7 +939,7 @@ HANDLER_RESULT<SelectionResponse> API_HANDLER_BOARD::handleAddToSelection(
     SelectionResponse response;
 
     for( EDA_ITEM* item : selectionTool->GetSelection() )
-        item->Serialize( *response.add_items() );
+        SerializeApiItem( *item, *response.add_items(), aCtx.ActiveCapabilities );
 
     return response;
 }
@@ -1017,7 +1028,7 @@ HANDLER_RESULT<SelectionResponse> API_HANDLER_BOARD::handleRemoveFromSelection(
     SelectionResponse response;
 
     for( EDA_ITEM* item : selectionTool->GetSelection() )
-        item->Serialize( *response.add_items() );
+        SerializeApiItem( *item, *response.add_items(), aCtx.ActiveCapabilities );
 
     return response;
 }
@@ -1204,7 +1215,17 @@ HANDLER_RESULT<PadShapeAsPolygonResponse> API_HANDLER_BOARD::handleGetPadShapeAs
                                       pad->GetMaxError(), ERROR_INSIDE );
 
         types::PolygonWithHoles* polyMsg = response.mutable_polygons()->Add();
-        PackPolyLine( *polyMsg->mutable_outline(), poly.COutline( 0 ) );
+
+        if( poly.OutlineCount() > 0 )
+        {
+            const SHAPE_POLY_SET::POLYGON& outline = poly.Polygon( 0 );
+            PackPolyLine( *polyMsg->mutable_outline(), outline.front() );
+
+            for( size_t hole = 1; hole < outline.size(); ++hole )
+                PackPolyLine( *polyMsg->mutable_holes()->Add(), outline[hole] );
+        }
+
+        PackPolySet( *response.add_shapes(), poly );
     }
 
     return response;
@@ -1344,8 +1365,7 @@ HANDLER_RESULT<Empty> API_HANDLER_BOARD::handleInteractiveMoveItems(
     {
         ApiResponseStatus e;
         e.set_status( ApiStatusCode::AS_BAD_REQUEST );
-        e.set_error_message( fmt::format( "None of the given items exist on the board",
-                                          aCtx.Request.board().board_filename() ) );
+        e.set_error_message( "None of the given items exist on the board" );
         return tl::unexpected( e );
     }
 
@@ -1362,8 +1382,7 @@ HANDLER_RESULT<Empty> API_HANDLER_BOARD::handleInteractiveMoveItems(
 }
 
 
-HANDLER_RESULT<FlipItemsResponse> API_HANDLER_BOARD::handleFlipItems(
-        const HANDLER_CONTEXT<FlipItems>& aCtx )
+HANDLER_RESULT<FlipItemsResponse> API_HANDLER_BOARD::handleFlipItems( const HANDLER_CONTEXT<FlipItems>& aCtx )
 {
     auto containerResult = validateItemHeaderDocument( aCtx.Request.header() );
 
@@ -1382,31 +1401,53 @@ HANDLER_RESULT<FlipItemsResponse> API_HANDLER_BOARD::handleFlipItems(
     if( std::optional<ApiResponseStatus> busy = checkForBusy() )
         return tl::unexpected( *busy );
 
-    FLIP_DIRECTION flipDirection = FromProtoEnum<FLIP_DIRECTION, BoardFlipDirection>(
-            aCtx.Request.direction() );
+    FLIP_DIRECTION flipDirection = FromProtoEnum<FLIP_DIRECTION, BoardFlipDirection>( aCtx.Request.direction() );
 
     FlipItemsResponse response;
     response.mutable_header()->CopyFrom( aCtx.Request.header() );
 
     BOARD_COMMIT* commit = static_cast<BOARD_COMMIT*>( getCurrentCommit( aCtx.ClientName ) );
 
-    bool anyModified = false;
+    std::vector<KIID> itemIds;
 
     for( const types::KIID& id : aCtx.Request.items() )
+        itemIds.push_back( KIID( id.value() ) );
+
+    for( const KIID id : itemIds )
     {
         ItemFlipResult* result = response.add_flipped_items();
 
-        std::optional<BOARD_ITEM*> optItem = getItemById( KIID( id.value() ) );
+        std::optional<BOARD_ITEM*> optItem = getItemById( id );
 
         if( !optItem )
         {
             result->mutable_status()->set_code( ItemStatusCode::ISC_NONEXISTENT );
-            result->mutable_status()->set_error_message(
-                    fmt::format( "an item with UUID {} does not exist", id.value() ) );
+            result->mutable_status()->set_error_message( fmt::format( "an item with UUID {} does not exist",
+                                                                      id.AsStdString() ) );
             continue;
         }
 
         BOARD_ITEM* boardItem = *optItem;
+        PCB_GROUP*  parentGroup = static_cast<PCB_GROUP*>( boardItem->GetParentGroup() );
+        bool        skipGroupChild = false;
+
+        while( parentGroup )
+        {
+            if( alg::contains( itemIds, parentGroup->m_Uuid ) )
+            {
+                skipGroupChild = true;
+                break;
+            }
+
+            parentGroup = static_cast<PCB_GROUP*>( parentGroup->GetParentGroup() );
+        }
+
+        if( skipGroupChild )
+        {
+            result->mutable_status()->set_code( ItemStatusCode::ISC_INVALID_DATA );
+            result->mutable_status()->set_error_message( "Cannot flip both an item and its parent group" );
+            continue;
+        }
 
         static const std::set<KICAD_T> flippableTypes = {
             PCB_FOOTPRINT_T,
@@ -1443,9 +1484,8 @@ HANDLER_RESULT<FlipItemsResponse> API_HANDLER_BOARD::handleFlipItems(
         if( !flippableTypes.contains( itemType ) )
         {
             result->mutable_status()->set_code( ItemStatusCode::ISC_INVALID_TYPE );
-            result->mutable_status()->set_error_message(
-                    fmt::format( "items of type {} cannot be flipped",
-                                 magic_enum::enum_name( itemType ) ) );
+            result->mutable_status()->set_error_message( fmt::format( "items of type {} cannot be flipped",
+                                                                      magic_enum::enum_name( itemType ) ) );
             continue;
         }
 
@@ -1457,10 +1497,8 @@ HANDLER_RESULT<FlipItemsResponse> API_HANDLER_BOARD::handleFlipItems(
         if( boardItem->Type() == PCB_FOOTPRINT_T )
             static_cast<FOOTPRINT*>( boardItem )->InvalidateComponentClassCache();
 
-        anyModified = true;
-
         google::protobuf::Any itemBuf;
-        boardItem->Serialize( itemBuf );
+        SerializeApiItem( *boardItem, itemBuf, aCtx.ActiveCapabilities );
         *result->mutable_item() = std::move( itemBuf );
 
         result->mutable_status()->set_code( ItemStatusCode::ISC_OK );
@@ -1468,7 +1506,7 @@ HANDLER_RESULT<FlipItemsResponse> API_HANDLER_BOARD::handleFlipItems(
 
     response.set_status( ItemRequestStatus::IRS_OK );
 
-    if( anyModified && !m_activeClients.count( aCtx.ClientName ) )
+    if( !m_activeClients.count( aCtx.ClientName ) )
         pushCurrentCommit( aCtx.ClientName, _( "Flipped items via API" ) );
 
     return response;

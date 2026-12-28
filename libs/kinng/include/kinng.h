@@ -26,12 +26,12 @@
 #include <cstdint>
 #include <cstddef>
 #include <functional>
-#include <map>
+#include <kinng_version_shim.h>
 #include <memory>
 #include <mutex>
+#include <nng/nng.h>
 #include <string>
 #include <thread>
-#include <vector>
 
 
 class KINNG_REQUEST_SERVER
@@ -57,6 +57,8 @@ public:
 
 private:
     void listenThread();
+
+    KINNG_INIT_FINI_PAIR m_nngInitFiniPair;
 
     std::thread m_thread;
 

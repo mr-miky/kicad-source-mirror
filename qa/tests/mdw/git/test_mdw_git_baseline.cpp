@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "mdw_git_repo.h"
 #include "mdw_git_test_utils.h"
 
 #include <boost/test/unit_test.hpp>
@@ -24,9 +25,9 @@
 #include <mdw/mdw_backend.h>
 #include <mdw/mdw_backend_supervisor.h>
 
-#include <api/mdw/backend_base.pb.h>
-#include <api/mdw/backend_locking.pb.h>
-#include <api/mdw/backend_revisions.pb.h>
+#include <kicad/mdw/backend_base.pb.h>
+#include <kicad/mdw/backend_locking.pb.h>
+#include <kicad/mdw/backend_revisions.pb.h>
 
 #include <git/kigit_platform.h>
 #include <qa_utils/env_var_utils.h>
@@ -46,8 +47,8 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace mdw = kiapi::mdw;
-namespace ws = kiapi::workspace;
+namespace mdw = kicad::mdw;
+namespace ws = kicad::mdw;
 
 
 namespace
@@ -141,14 +142,14 @@ public:
     {
         MDW_BACKEND_MANIFEST manifest;
         manifest.backend_id = wxS( "org.kicad.mdw.git" );
-        manifest.executable_path = wxString::FromUTF8( MDW_GIT_EXECUTABLE );
+        manifest.command = { wxString::FromUTF8( MDW_GIT_EXECUTABLE ) };
 
         MDW_BACKEND_CONTEXT context;
         context.workspaceId = wxS( "acme" );
         context.projectPath = wxString::FromUTF8( ( m_tree / aProjectFile ).string() );
 
         m_supervisor = std::make_unique<MDW_BACKEND_SUPERVISOR>( manifest, context );
-        BOOST_REQUIRE( m_supervisor->Launch( 8000 ) );
+        BOOST_REQUIRE( m_supervisor->Launch( 8000 ).IsOk() );
 
         m_backend = m_supervisor->Backend();
         BOOST_REQUIRE( m_backend );
@@ -226,6 +227,7 @@ public:
 
         BOOST_REQUIRE( m_backend->CallSync( request, reply, 8000 ).IsOk() );
         BOOST_CHECK_EQUAL( reply.parts_size(), 1 );
+        m_holdMessage = reply.hold_message();
         return reply.hold();
     }
 
@@ -234,7 +236,35 @@ public:
     KIGIT::GitRepositoryPtr                 m_repo;
     std::unique_ptr<MDW_BACKEND_SUPERVISOR> m_supervisor;
     std::shared_ptr<MDW_BACKEND>            m_backend;
+    std::string                             m_holdMessage;
 };
+
+
+/// Rewrite annotated tag aName of aRepo with its record's schema raised to aSchema, as a later KiCad would write it.
+/// The tagger and target are kept, so the same call on another repository makes the same tag object
+void restampSchema( git_repository* aRepo, const std::string& aName, int aSchema )
+{
+    git_object* object = nullptr;
+    BOOST_REQUIRE_EQUAL( git_revparse_single( &object, aRepo, ( "refs/tags/" + aName ).c_str() ), GIT_OK );
+    KIGIT::GitObjectPtr owned( object );
+    BOOST_REQUIRE_EQUAL( git_object_type( object ), GIT_OBJECT_TAG );
+
+    git_tag*          tag = reinterpret_cast<git_tag*>( object );
+    std::string       message = git_tag_message( tag );
+    const std::string from = "\"schema\":" + std::to_string( MDW_GIT_RECORD_SCHEMA );
+    const size_t      at = message.find( from );
+
+    BOOST_REQUIRE( at != std::string::npos );
+    message.replace( at, from.size(), "\"schema\":" + std::to_string( aSchema ) );
+
+    git_object* target = nullptr;
+    BOOST_REQUIRE_EQUAL( git_tag_target( &target, tag ), GIT_OK );
+    KIGIT::GitObjectPtr ownedTarget( target );
+
+    git_oid oid;
+    BOOST_REQUIRE_EQUAL(
+            git_tag_create( &oid, aRepo, aName.c_str(), target, git_tag_tagger( tag ), message.c_str(), 1 ), GIT_OK );
+}
 
 } // namespace
 
@@ -304,6 +334,37 @@ BOOST_FIXTURE_TEST_CASE( TeammateReadsAPulledBaselineReleased, PROJECT_REPO_FIXT
     BOOST_CHECK_EQUAL( released.revision_id(), newest );
     BOOST_CHECK_EQUAL( released.state().category(), ws::LC_RELEASED );
     BOOST_CHECK_EQUAL( released.revision_label(), "Baseline 1" );
+}
+
+
+// A release a later KiCad wrote must not read as one this build understands
+BOOST_FIXTURE_TEST_CASE( NewerBaselineReadsUnknown, PROJECT_REPO_FIXTURE )
+{
+    const std::string project = "ctrl-board/ctrl-board.kicad_pro";
+    const fs::path    origin = fs::path( TempPath().utf8_string() ) / "origin.git";
+
+    CtrlBoard( "ctrl-board" );
+    Launch( project );
+    Baseline( "ctrl-board.kicad_pro", std::string() );
+    m_supervisor->Shutdown();
+
+    git_repository* remote = nullptr;
+    BOOST_REQUIRE_EQUAL( git_repository_open_bare( &remote, origin.string().c_str() ), GIT_OK );
+    KIGIT::GitRepositoryPtr remotePtr( remote );
+
+    // The same tag object on both sides, so the clone's tag still matches the remote's
+    for( git_repository* repo : { m_repo.get(), remote } )
+        restampSchema( repo, "kicad/design-rel/1", MDW_GIT_RECORD_SCHEMA + 1 );
+
+    Launch( project );
+
+    ws::ItemInfo info = Info( project );
+    BOOST_CHECK_EQUAL( info.state().state_id(), "unknown" );
+    BOOST_CHECK_EQUAL( info.revision_label(), "Baseline 1" );
+
+    mdw::GetRevisionHistoryReply history = History( project );
+    BOOST_REQUIRE_GT( history.revisions_size(), 0 );
+    BOOST_CHECK_EQUAL( history.revisions( 0 ).state().state_id(), "unknown" );
 }
 
 
@@ -418,11 +479,12 @@ BOOST_FIXTURE_TEST_CASE( CheckReportsTheHoldReleaseRefusesOn, PROJECT_REPO_FIXTU
     git_oid oid;
     BOOST_REQUIRE_EQUAL( git_oid_fromstr( &oid, head.c_str() ), GIT_OK );
     BOOST_REQUIRE_EQUAL( git_repository_set_head_detached( m_repo.get(), &oid ), GIT_OK );
-    BOOST_CHECK_EQUAL( Hold( "ctrl-board.kicad_pro" ), mdw::HOLD_DETACHED );
+    BOOST_CHECK_EQUAL( Hold( "ctrl-board.kicad_pro" ), mdw::HOLD_BACKEND );
+    BOOST_CHECK_NE( m_holdMessage.find( "not on a branch" ), std::string::npos );
     BOOST_REQUIRE_EQUAL( git_repository_set_head( m_repo.get(), "refs/heads/main" ), GIT_OK );
 
     BOOST_REQUIRE_EQUAL( git_remote_delete( m_repo.get(), "origin" ), GIT_OK );
-    BOOST_CHECK_EQUAL( Hold( "ctrl-board.kicad_pro" ), mdw::HOLD_NO_REMOTE );
+    BOOST_CHECK_EQUAL( Hold( "ctrl-board.kicad_pro" ), mdw::HOLD_BACKEND );
 }
 
 
@@ -500,11 +562,13 @@ BOOST_FIXTURE_TEST_CASE( LockInfoNamesTheHolderOwnerAndAuthor, PROJECT_REPO_FIXT
 
     BOOST_REQUIRE( m_backend->CallSync( lock, locked, 30000 ).IsOk() );
 
-    mdw::GetLockInfoRequest query;
-    mdw::GetLockInfoReply   held;
-    query.set_item_id( "ctrl-board.kicad_pcb" );
+    mdw::ListLocksRequest query;
+    mdw::ListLocksReply   reply;
 
-    BOOST_REQUIRE( m_backend->CallSync( query, held, 30000 ).IsOk() );
+    BOOST_REQUIRE( m_backend->CallSync( query, reply, 30000 ).IsOk() );
+    BOOST_REQUIRE_EQUAL( reply.locks_size(), 1 );
+
+    const mdw::ItemLock& held = reply.locks( 0 );
     BOOST_REQUIRE( held.lock().is_locked() );
     BOOST_CHECK( held.lock().locked_by_me() );
 

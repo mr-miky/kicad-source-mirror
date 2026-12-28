@@ -346,6 +346,7 @@ bool COMPILER::Compile( const wxString& aString, UCODE* aCode, CONTEXT* aPreflig
 
     m_tree = nullptr;
     m_parseFinished = false;
+    m_errorStatus.pendingError = false;
     T_TOKEN tok( defaultToken );
 
     libeval_dbg(0, "str: '%s' empty: %d\n", aString.c_str(), !!aString.empty() );
@@ -471,48 +472,45 @@ bool COMPILER::lexDefault( T_TOKEN& aToken )
 
     // Lambda: get value as string, store into clToken.token and update current index.
     auto extractNumber =
-            [&]()
+            [&]( double* aScaler )
             {
                 bool      haveSeparator = false;
                 bool      haveDigit = false;
+                double    siScaler = 1.0;
                 wxUniChar ch = m_tokenizer.GetChar();
 
                 auto isDecimalSeparator =
                         [&]( wxUniChar c ) -> bool
-                            {
-                                double dummy;
+                        {
+                            // Infix only between digits so 4k7 scales while 5mm and 100ps keep their units
+                            bool allowInfix = haveDigit && wxIsdigit( m_tokenizer.GetChar( 1 ) );
 
-                                if( c == m_localeDecimalSeparator || c == '.' || c == ',' )
-                                    return true;
-
-                                // Infix only between digits so 4k7 scales while 5mm and 100ps keep their units
-                                return haveDigit && wxIsdigit( m_tokenizer.GetChar( 1 ) )
-                                       && NUMERIC_EVALUATOR::IsOldSchoolDecimalSeparator( c, &dummy );
-                            };
+                            return NUMERIC_EVALUATOR::IsDecimalSeparator( ch, m_localeDecimalSeparator, allowInfix );
+                        };
 
                 do
                 {
-                    if( isDecimalSeparator( ch ) && haveSeparator )
-                        break;
-
-                    current.append( 1, ch );
-
                     if( isDecimalSeparator( ch ) )
-                        haveSeparator = true;
+                    {
+                        if( haveSeparator )
+                            break;
+                        else
+                            haveSeparator = true;
+
+                        if( NUMERIC_EVALUATOR::IsOldSchoolDecimalSeparator( ch, &siScaler ) )
+                            *aScaler = siScaler;
+
+                        current.append( 1, m_localeDecimalSeparator );
+                    }
                     else
+                    {
                         haveDigit = true;
+                        current.append( 1, ch );
+                    }
 
                     m_tokenizer.NextChar();
                     ch = m_tokenizer.GetChar();
                 } while( isdigit( ch ) || isDecimalSeparator( ch ) );
-
-                // Ensure that the systems decimal separator is used.  Keep infix for now, as we'll need it later
-                // to scale the number.
-                for( int i = current.length(); i; i-- )
-                {
-                    if( current[i - 1] == '.' || current[i - 1] == ',' )
-                        current[i - 1] = m_localeDecimalSeparator;
-                }
             };
 
     int ch;
@@ -537,8 +535,13 @@ bool COMPILER::lexDefault( T_TOKEN& aToken )
     else if( isdigit( ch ) )
     {
         // VALUE
-        extractNumber();
+        double siScaler = 1.0;
+        extractNumber( &siScaler );
         retval.token = G_VALUE;
+
+        if( siScaler != 1.0 )
+            current = wxString::Format( wxT( "%.10f" ), wxAtof( current ) * siScaler );
+
         retval.value.str = new wxString( current );
     }
     else if( ( convertFrom = resolveUnits() ) >= 0 )
@@ -1001,12 +1004,21 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
                     wxString functionName = formatNode( node->leaf[1]->leaf[0] );
                     auto  func = aCode->CreateFuncCall( functionName );
                     std::vector<TREE_NODE*> params = squashParamList( node->leaf[1]->leaf[1] );
+                    std::optional<size_t>   argCount = aCode->GetFuncArgCount( functionName );
+                    bool                    argCountOk = !argCount || params.size() == *argCount;
 
                     libeval_dbg( 10, "emit func call: %s\n", functionName );
 
                     if( !func )
                     {
                         msg.Printf( _( "Unrecognized function '%s'" ), functionName );
+                        reportError( CST_CODEGEN, msg, node->leaf[0]->srcPos + 1 );
+                    }
+                    else if( !argCountOk )
+                    {
+                        msg.Printf( wxPLURAL( "Function '%s' takes %d argument", "Function '%s' takes %d arguments",
+                                              (int) *argCount ),
+                                    functionName, (int) *argCount );
                         reportError( CST_CODEGEN, msg, node->leaf[0]->srcPos + 1 );
                     }
 
@@ -1018,7 +1030,7 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
                                 return param->op == TR_STRING || param->op == TR_NUMBER;
                             } );
 
-                    if( func && literalArgs )
+                    if( func && argCountOk && literalArgs )
                     {
                         bool overflow = false;
 
@@ -1231,6 +1243,8 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
         stack.pop_back();
     }
 
+    bool ok = !m_errorStatus.pendingError;
+
     // Report the common error condition of a single numeric value with no units (which will result in
     // nanometers, and rarely leads to anything useful).
     // Reporting missing units with multiple numeric values is far more complicated as we have to
@@ -1244,7 +1258,7 @@ bool COMPILER::generateUCode( UCODE* aCode, CONTEXT* aPreflightContext )
 
     libeval_dbg(2,"dump: \n%s\n", aCode->Dump().c_str() );
 
-    return true;
+    return ok;
 }
 
 

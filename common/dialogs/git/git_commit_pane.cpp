@@ -405,6 +405,10 @@ GIT_COMMIT_PANE::GIT_COMMIT_PANE( wxWindow* aParent, EDA_BASE_FRAME* aFrame ) :
     // Sized by hand, or a long branch name would set the width of the whole row. Wide enough
     // for an ordinary name, with the tooltip carrying the rest when one is longer.
 
+    // A GTK static box measures its children as last laid out, so squeeze them or the pane never gets narrower
+    m_optionsSizer->SetDimension( 0, 0, 1, 1 );
+    m_optionsSizer->GetStaticBox()->InvalidateBestSize();
+
     // Measured while every control is still shown, leaving room for the scrollbar a short dock adds
     m_minDockWidth = GetSizer()->CalcMin().x + wxSystemSettings::GetMetric( wxSYS_VSCROLL_X, this );
 
@@ -855,12 +859,14 @@ wxString GIT_COMMIT_PANE::itemIdFor( const wxString& aPath ) const
     const MDW_BACKEND_MANIFEST* manifest =
             framework ? framework->Registry().Find( projectFile.m_WorkspaceBackend ) : nullptr;
 
-    // A backend bound to the repository names its items by their path in it
-    if( !manifest || manifest->binding_source != MDW_BINDING_SOURCE::GIT_REMOTE )
+    // A backend naming items by path takes the path under its bound folder
+    if( !manifest || !manifest->items_are_relative_paths )
         return project.GetLocalSettings().GetWorkspaceItemId( localPath );
 
-    std::shared_ptr<KIGIT_COMMON> git = project.GetGitCommon();
-    wxString relative = git ? MdwRootRelative( git->GetGitRootDirectory(), localPath ) : wxString();
+    // A fields-bound backend's Hello names the project's folder as its root
+    const wxString root = manifest->binds_project_repository ? project.GetGitCommon()->GetGitRootDirectory()
+                                                             : project.GetProjectPath();
+    wxString       relative = MdwRootRelative( root, localPath );
 
     return MdwIsSafeRelativePath( relative.ToStdString( wxConvUTF8 ) ) ? relative : wxString();
 }
@@ -1370,7 +1376,9 @@ void GIT_COMMIT_PANE::onSettings( wxCommandEvent& aEvent )
                    ID_OPEN_ADVANCED );
     }
 
+    // The author is saved in the repository's config
     menu.Append( ID_SET_AUTHOR, _( "Set Author..." ) );
+    menu.Enable( ID_SET_AUTHOR, GIT_ADVANCED_DIALOG::CanOpenFor( m_frame ) );
     menu.Bind( wxEVT_MENU,
                [this]( wxCommandEvent& )
                {

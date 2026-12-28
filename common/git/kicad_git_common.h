@@ -355,6 +355,9 @@ public:
     }
     void SetSSHKey( const wxString& aSSHKey );
 
+    /// Make aKey the project's own key, or forget it when empty, unlike SetSSHKey
+    void ReplaceSSHKey( const wxString& aKey );
+
     /// The key the project was set up with, even when its file is gone, otherwise the first key
     /// offered. Empty when none is known.
     wxString GetSSHKey() const;
@@ -575,6 +578,9 @@ public:
 
     /// The address a push to aRemoteName connects to, its push URL or else its URL. Empty without one
     wxString GetPushUrl( const wxString& aRemoteName ) const;
+
+    /// The server a fetch from aRemoteName connects to, as KIGIT::RemoteEndpoint names it. Empty without one
+    wxString GetRemoteEndpoint( const wxString& aRemoteName ) const;
 
     /**
      * Keep symlinks in the repository path so Git status paths match the project tree.
@@ -859,13 +865,14 @@ APIEXPORT git_tree* ResolveRefToTree( git_repository* aRepo, const wxString& aRe
 
 
 /**
- * Refs to offer when comparing branches, base first and head second. Only refs that resolve are
- * listed. The base is main or master when it is not the current branch, else the current
- * branch's upstream. The head is the current branch, or HEAD when detached.
+ * Refs to offer when comparing branches: the default base first and the default head second,
+ * then every other branch and tag, newest first. Only refs that resolve are listed. The base is
+ * main or master when it is not the current branch, else the current branch's upstream. The head
+ * is the current branch, or HEAD when detached.
  *
  * The caller must hold the git action lock.
  */
-APIEXPORT std::vector<wxString> CompareBranchRefs( git_repository* aRepo );
+APIEXPORT std::vector<wxString> CompareBranchRefs( const KIGIT_COMMON& aCommon );
 
 
 /**

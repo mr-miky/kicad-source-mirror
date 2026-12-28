@@ -26,21 +26,17 @@
 
 #include "mdw_call.h"
 
-#include <api/mdw/backend_parts.pb.h>
+#include <kicad/mdw/backend_parts.pb.h>
 
 #include <utility>
 
-namespace mdw = kiapi::mdw;
+namespace mdw = kicad::mdw;
 
 namespace
 {
 
-/// The contract's bound on one ResolveParts batch
-constexpr size_t MAX_RESOLVE_MEMBERS = 1000;
-
-
 /// Members may live in another source, so only the part itself takes this source's locator
-MDW_PART_INFO toPart( const kiapi::workspace::Part& aProto, const wxString& aLocator )
+MDW_PART_INFO toPart( const kicad::mdw::Part& aProto, const wxString& aLocator )
 {
     MDW_PART_INFO part;
     part.part = MdwStamped( MDW_ITEM_REF{ MdwFromUtf8( aProto.part_id() ), MdwFromUtf8( aProto.part_number() ),
@@ -54,13 +50,13 @@ MDW_PART_INFO toPart( const kiapi::workspace::Part& aProto, const wxString& aLoc
     part.state = MdwToStruct( aProto.state() );
     part.url = MdwFromUtf8( aProto.url() );
 
-    for( const kiapi::workspace::PartMember& member : aProto.members() )
+    for( const kicad::mdw::PartMember& member : aProto.members() )
     {
         part.members.push_back( { MdwFromProto( member.kind() ), MdwStamped( MdwToStruct( member.member() ), aLocator ),
                                   MdwFromUtf8( member.revision_id() ) } );
     }
 
-    for( const kiapi::workspace::ManufacturerPart& mpn : aProto.manufacturer_parts() )
+    for( const kicad::mdw::ManufacturerPart& mpn : aProto.manufacturer_parts() )
         part.manufacturer_parts.push_back( { MdwFromUtf8( mpn.manufacturer() ), MdwFromUtf8( mpn.mpn() ) } );
 
     return part;
@@ -111,7 +107,7 @@ MDW_OP MDW_PART_CATALOG::Search( const wxString& aText, const MDW_PAGE& aPage,
             {
                 MDW_PAGED<MDW_PART_INFO> page;
 
-                for( const kiapi::workspace::Part& part : aReply.parts() )
+                for( const kicad::mdw::Part& part : aReply.parts() )
                     page.rows.push_back( toPart( part, locator ) );
 
                 page.next_page_token = MdwFromUtf8( aReply.next_page_token() );
@@ -128,7 +124,7 @@ MDW_OP MDW_PART_CATALOG::Search( const wxString& aText, const MDW_PAGE& aPage,
 MDW_OP MDW_PART_CATALOG::Resolve( const std::vector<MDW_ITEM_REF>& aMembers,
                                   MDW_DONE<std::vector<MDW_PART_CANDIDATES>> aDone )
 {
-    if( aMembers.size() > MAX_RESOLVE_MEMBERS )
+    if( aMembers.size() > MDW_MAX_RESOLVE_MEMBERS )
     {
         return MdwFailNow<std::vector<MDW_PART_CANDIDATES>>(
                 MDW_RESULT::Fail( MDW_ERROR_CODE::INVALID_PARAMETER ), std::move( aDone ) );
@@ -158,7 +154,7 @@ MDW_OP MDW_PART_CATALOG::Resolve( const std::vector<MDW_ITEM_REF>& aMembers,
                     MDW_PART_CANDIDATES entry;
                     entry.member = MdwStamped( MdwToStruct( proto.member() ), locator );
 
-                    for( const kiapi::workspace::Part& part : proto.candidates() )
+                    for( const kicad::mdw::Part& part : proto.candidates() )
                         entry.candidates.push_back( toPart( part, locator ) );
 
                     resolved.push_back( std::move( entry ) );

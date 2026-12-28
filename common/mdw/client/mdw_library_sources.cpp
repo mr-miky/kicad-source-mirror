@@ -31,6 +31,8 @@
 #include <libraries/library_manager.h>
 #include <libraries/library_table.h>
 #include <mdw/client/mdw_file_lock.h>
+#include <mdw_runtime/mdw_file_io.h>
+#include <mdw_runtime/mdw_strings.h>
 #include <paths.h>
 #include <pgm_base.h>
 #include <project/project_file.h>
@@ -41,9 +43,8 @@
 #include <picosha2.h>
 
 #include <algorithm>
-#include <fstream>
 
-#include <wx/dir.h>
+#include <wx/filefn.h>
 #include <wx/filename.h>
 #include <wx/ffile.h>
 #include <wx/intl.h>
@@ -57,42 +58,68 @@ const char* const USER_FILE = "team_library_sources.json";
 const char* const SITE_FILE = "team-library-sources.json";
 
 
-/// The well-formed entries of one file. A missing file has none; false when the file exists but cannot be read
-/// or parsed, so an edit never replaces sources it could not see
-bool readSources( const wxString& aFile, bool aSite, std::vector<MDW_LIBRARY_SOURCE_CONFIG>& aSources )
+MDW_RESULT unreadable( const wxString& aFile )
+{
+    return MDW_RESULT::Fail( MDW_ERROR_CODE::INTERNAL,
+                             wxString::Format( _( "'%s' cannot be read. Fix or remove it first." ), aFile ) );
+}
+
+
+/// aKey, or aLegacyKey that earlier builds wrote it as
+wxString currentOrLegacy( const nlohmann::json& aJson, const char* aKey, const char* aLegacyKey )
+{
+    // An empty current value is the current one, as a stale legacy value would read as the user's own revision
+    return RemoteProviderJsonString( aJson, aJson.contains( aKey ) ? aKey : aLegacyKey );
+}
+
+
+/// An id that cannot be mistaken for another source's pinned marker
+bool IsSafeId( const wxString& aId )
+{
+    // '@' separates a source id from the pin in a row's marker
+    return !aId.IsEmpty() && aId.Find( '@' ) == wxNOT_FOUND;
+}
+
+
+/// The well-formed entries of one file, every other entry in aKept and its unread top-level keys in aKeys. A missing
+/// file has none; false when it exists but cannot be read or parsed, so an edit never replaces sources it could not see
+bool readSources( const wxString& aFile, bool aSite, std::vector<MDW_LIBRARY_SOURCE_CONFIG>& aSources,
+                  std::vector<nlohmann::json>& aKept, nlohmann::json& aKeys )
 {
     aSources.clear();
+    aKept.clear();
+    aKeys = nlohmann::json();
 
-    if( !wxFileName::FileExists( aFile ) )
+    nlohmann::json json;
+
+    if( !MdwReadJsonObject( aFile, json ) )
+        return false;
+
+    if( json.is_null() )
         return true;
 
-    std::ifstream in( aFile.fn_str(), std::ios::binary );
-
-    if( !in.is_open() )
+    if( !json.contains( "sources" ) || !json["sources"].is_array() )
         return false;
 
-    nlohmann::json json = nlohmann::json::parse( in, nullptr, false );
-
-    if( !json.is_object() || !json.contains( "sources" ) || !json["sources"].is_array() )
-        return false;
+    aKeys = MdwUnknownKeys( json, { "version", "sources" } );
 
     for( const nlohmann::json& entry : json["sources"] )
     {
-        if( !entry.is_object() )
-            continue;
-
         MDW_LIBRARY_SOURCE_CONFIG source;
         source.id = RemoteProviderJsonString( entry, "id" );
-        source.backend_id = RemoteProviderJsonString( entry, "backend" );
+        source.backend_id = currentOrLegacy( entry, "backend_id", "backend" );
         source.locator = MDW_LIBRARY_SOURCES::StripCredentials( RemoteProviderJsonString( entry, "locator" ) );
         source.name = RemoteProviderJsonString( entry, "name" );
         source.prefix = RemoteProviderJsonString( entry, "prefix" );
         source.account = RemoteProviderJsonString( entry, "account" );
         source.site = aSite;
+        source.extra =
+                MdwUnknownKeys( entry, { "id", "backend_id", "backend", "locator", "name", "prefix", "account" } );
 
-        if( !MDW_LIBRARY_SOURCES::IsSafeId( source.id ) || source.backend_id.IsEmpty() || source.locator.IsEmpty()
+        if( !IsSafeId( source.id ) || source.backend_id.IsEmpty() || source.locator.IsEmpty()
             || !MDW_LIBRARY_SOURCES::IsSafeName( source.name ) )
         {
+            aKept.push_back( MDW_LIBRARY_SOURCES::WithoutCredentials( entry ) );
             continue;
         }
 
@@ -112,7 +139,7 @@ const MDW_LIBRARY_SOURCE_CONFIG* clash( const std::vector<MDW_LIBRARY_SOURCE_CON
         // Folded, since names differing only by case share a folder on Windows and macOS. A locator is a
         // source's identity everywhere events and lookups name it, so two backends cannot share one
         if( other.id == aSource.id || other.name.IsSameAs( aSource.name, false )
-            || MDW_LIBRARY_SOURCES::SameLocator( other.locator, aSource.locator ) )
+            || MDW_LIBRARY_SOURCES::SharesKey( other.locator, aSource.locator ) )
         {
             return &other;
         }
@@ -147,21 +174,32 @@ MDW_RESULT writeFile( const wxString& aFile, const std::string& aText )
 }
 
 
-MDW_RESULT writeSources( const wxString& aFile, const std::vector<MDW_LIBRARY_SOURCE_CONFIG>& aSources )
+MDW_RESULT writeSources( const wxString& aFile, const std::vector<MDW_LIBRARY_SOURCE_CONFIG>& aSources,
+                         const std::vector<nlohmann::json>& aKept, const nlohmann::json& aKeys )
 {
     nlohmann::json list = nlohmann::json::array();
 
     for( const MDW_LIBRARY_SOURCE_CONFIG& source : aSources )
     {
-        list.push_back( { { "id", source.id.utf8_string() },
-                          { "backend", source.backend_id.utf8_string() },
-                          { "locator", source.locator.utf8_string() },
-                          { "name", source.name.utf8_string() },
-                          { "prefix", source.prefix.utf8_string() },
-                          { "account", source.account.utf8_string() } } );
+        nlohmann::json& entry = list.emplace_back( source.extra );
+
+        // The legacy backend key too, or a build from before backend_id would skip the source and drop it on edit
+        entry.update( { { "id", source.id.utf8_string() },
+                        { "backend_id", source.backend_id.utf8_string() },
+                        { "backend", source.backend_id.utf8_string() },
+                        { "locator", source.locator.utf8_string() },
+                        { "name", source.name.utf8_string() },
+                        { "prefix", source.prefix.utf8_string() },
+                        { "account", source.account.utf8_string() } } );
     }
 
-    return writeFile( aFile, nlohmann::json( { { "sources", list } } ).dump( 2 ) + "\n" );
+    for( const nlohmann::json& entry : aKept )
+        list.push_back( entry );
+
+    nlohmann::json root = aKeys;
+    root.update( { { "version", MDW_FILE_VERSION }, { "sources", list } } );
+
+    return writeFile( aFile, root.dump( 2 ) + "\n" );
 }
 
 
@@ -179,8 +217,7 @@ wxString pinSuffix( const MDW_SNAPSHOT& aPin )
 
 
 const std::map<MDW_LIBRARY_TYPE, std::string> LIBRARY_TYPES = { { MDW_LIBRARY_TYPE::SYMBOL, "symbol" },
-                                                                 { MDW_LIBRARY_TYPE::FOOTPRINT, "footprint" },
-                                                                 { MDW_LIBRARY_TYPE::MODEL_3D, "model_3d" } };
+                                                                 { MDW_LIBRARY_TYPE::FOOTPRINT, "footprint" } };
 
 } // namespace
 
@@ -230,41 +267,24 @@ wxString MDW_LIBRARY_SOURCES::root() const
 }
 
 
-wxString MDW_LIBRARY_SOURCES::StripCredentials( const wxString& aLocator )
+nlohmann::json MDW_LIBRARY_SOURCES::WithoutCredentials( const nlohmann::json& aEntry )
 {
-    int schemeEnd = aLocator.Find( wxS( "://" ) );
+    if( aEntry.is_string() )
+        return StripCredentials( wxString::FromUTF8( aEntry.get_ref<const std::string&>() ) ).utf8_string();
 
-    if( schemeEnd == wxNOT_FOUND )
-        return aLocator;
+    nlohmann::json entry = aEntry;
+    auto           locator = entry.find( "locator" );
 
-    size_t   authorityStart = schemeEnd + 3;
-    size_t   authorityEnd = aLocator.find_first_of( wxS( "/?#" ), authorityStart );
-    wxString authority = aLocator.Mid( authorityStart, authorityEnd == wxString::npos ? wxString::npos
-                                                                                      : authorityEnd - authorityStart );
-    int      at = authority.Find( '@', true );
+    if( locator != entry.end() && locator->is_string() )
+        *locator = StripCredentials( wxString::FromUTF8( locator->get<std::string>() ) ).utf8_string();
 
-    if( at == wxNOT_FOUND )
-        return aLocator;
-
-    wxString scheme = aLocator.Left( schemeEnd ).Lower();
-    wxString user = authority.Left( at ).BeforeFirst( ':' );
-    wxString host = authority.Mid( at + 1 );
-
-    // An HTTP user name is often a token, while ssh needs its user name to log in at all
-    if( scheme == wxS( "http" ) || scheme == wxS( "https" ) || user.IsEmpty() )
-        authority = host;
-    else
-        authority = user + wxS( "@" ) + host;
-
-    return aLocator.Left( authorityStart ) + authority
-           + ( authorityEnd == wxString::npos ? wxString() : aLocator.Mid( authorityEnd ) );
+    return entry;
 }
 
 
-bool MDW_LIBRARY_SOURCES::IsSafeId( const wxString& aId )
+wxString MDW_LIBRARY_SOURCES::StripCredentials( const wxString& aLocator )
 {
-    // '@' separates a source id from the pin in a row's marker
-    return !aId.IsEmpty() && aId.Find( '@' ) == wxNOT_FOUND;
+    return wxString::FromUTF8( MdwUrlWithoutSecrets( aLocator.utf8_string() ) );
 }
 
 
@@ -353,9 +373,25 @@ void MDW_LIBRARY_SOURCES::refresh() const
 
     std::vector<MDW_LIBRARY_SOURCE_CONFIG> candidates;
     std::vector<MDW_LIBRARY_SOURCE_CONFIG> userSources;
+    std::vector<nlohmann::json>            unread;
+    nlohmann::json                         unreadKeys;
 
-    readSources( m_siteFile, true, candidates );
-    readSources( m_userFile, false, userSources );
+    m_unreadSources.Clear();
+
+    // A file that could not be read is read again next time, as fixing its permissions leaves its stamp
+    if( !readSources( m_siteFile, true, candidates, unread, unreadKeys ) )
+        m_siteStamp.reset();
+
+    // An entry this cannot read may be the source a lookup asks for
+    if( !m_siteStamp || !unread.empty() )
+        m_unreadSources = m_siteFile;
+
+    if( !readSources( m_userFile, false, userSources, unread, unreadKeys ) )
+        m_userStamp.reset();
+
+    if( !m_userStamp || !unread.empty() )
+        m_unreadSources = m_userFile;
+
     candidates.insert( candidates.end(), userSources.begin(), userSources.end() );
 
     // Site entries come first, so a site source wins every clash with a user source
@@ -381,18 +417,21 @@ void MDW_LIBRARY_SOURCES::refresh() const
 }
 
 
-std::vector<MDW_LIBRARY_SOURCE_CONFIG> MDW_LIBRARY_SOURCES::Sources() const
+std::vector<MDW_LIBRARY_SOURCE_CONFIG> MDW_LIBRARY_SOURCES::Sources( MDW_RESULT* aRead ) const
 {
     std::lock_guard<std::mutex> lock( m_mutex );
     refresh();
+
+    if( aRead )
+        *aRead = m_unreadSources.IsEmpty() ? MDW_RESULT::Ok() : unreadable( m_unreadSources );
 
     return m_sources;
 }
 
 
-std::optional<MDW_LIBRARY_SOURCE_CONFIG> MDW_LIBRARY_SOURCES::Find( const wxString& aId ) const
+std::optional<MDW_LIBRARY_SOURCE_CONFIG> MDW_LIBRARY_SOURCES::Find( const wxString& aId, MDW_RESULT* aRead ) const
 {
-    for( const MDW_LIBRARY_SOURCE_CONFIG& source : Sources() )
+    for( const MDW_LIBRARY_SOURCE_CONFIG& source : Sources( aRead ) )
     {
         if( source.id == aId )
             return source;
@@ -431,19 +470,19 @@ MDW_RESULT MDW_LIBRARY_SOURCES::editUserFile(
 
                 // The raw list, so a user source a site entry shadows survives an unrelated edit
                 std::vector<MDW_LIBRARY_SOURCE_CONFIG> user;
+                std::vector<nlohmann::json>            kept;
+                nlohmann::json                         keys;
 
-                if( !readSources( userFile, false, user ) )
+                if( !readSources( userFile, false, user, kept, keys ) )
                 {
-                    result = MDW_RESULT::Fail( MDW_ERROR_CODE::INTERNAL,
-                                               wxString::Format( _( "'%s' cannot be read. Fix or remove it first." ),
-                                                                 userFile ) );
+                    result = unreadable( userFile );
                     return;
                 }
 
                 result = aEdit( user );
 
                 if( result.IsOk() )
-                    result = writeSources( userFile, user );
+                    result = writeSources( userFile, user, kept, keys );
             } );
 
     if( !locked )
@@ -480,6 +519,10 @@ MDW_RESULT MDW_LIBRARY_SOURCES::Add( MDW_LIBRARY_SOURCE_CONFIG& aSource )
     return editUserFile(
             [&]( std::vector<MDW_LIBRARY_SOURCE_CONFIG>& aUser )
             {
+                // A source the unread file holds may already claim this id, name or location
+                if( !m_unreadSources.IsEmpty() )
+                    return unreadable( m_unreadSources );
+
                 for( const std::vector<MDW_LIBRARY_SOURCE_CONFIG>* list : { &m_sources, &aUser } )
                 {
                     const MDW_LIBRARY_SOURCE_CONFIG* other = clash( *list, aSource );
@@ -488,7 +531,7 @@ MDW_RESULT MDW_LIBRARY_SOURCES::Add( MDW_LIBRARY_SOURCE_CONFIG& aSource )
                         continue;
 
                     wxString reason =
-                            SameLocator( other->locator, aSource.locator )
+                            SharesKey( other->locator, aSource.locator )
                                     ? wxString::Format( _( "'%s' already uses this location." ), other->name )
                                     : wxString::Format( _( "A source named '%s' already exists." ), other->name );
 
@@ -508,6 +551,10 @@ MDW_RESULT MDW_LIBRARY_SOURCES::Remove( const wxString& aId )
     return editUserFile(
             [&]( std::vector<MDW_LIBRARY_SOURCE_CONFIG>& aUser )
             {
+                // Whether the source is still needed, or set up by the site, cannot be told
+                if( !m_unreadSources.IsEmpty() )
+                    return unreadable( m_unreadSources );
+
                 if( std::erase_if( aUser,
                                    [&]( const MDW_LIBRARY_SOURCE_CONFIG& aSource )
                                    {
@@ -570,9 +617,9 @@ wxString MDW_LIBRARY_SOURCES::SessionKey( const MDW_LIBRARY_SOURCE_CONFIG& aSour
 
 
 std::vector<MDW_REQUIREMENT_STATE>
-MDW_LIBRARY_SOURCES::Match( const std::vector<MDW_LIBRARY_REQUIREMENT>& aRequirements ) const
+MDW_LIBRARY_SOURCES::Match( const std::vector<MDW_LIBRARY_REQUIREMENT>& aRequirements, MDW_RESULT* aRead ) const
 {
-    std::vector<MDW_LIBRARY_SOURCE_CONFIG> sources = Sources();
+    std::vector<MDW_LIBRARY_SOURCE_CONFIG> sources = Sources( aRead );
     std::vector<MDW_REQUIREMENT_STATE>     states;
 
     for( const MDW_LIBRARY_REQUIREMENT& requirement : aRequirements )
@@ -748,6 +795,32 @@ bool MDW_LIBRARY_SOURCES::Record( std::vector<MDW_LIBRARY_REQUIREMENT>&       aR
 
 
 bool MDW_LIBRARY_SOURCES::SameLocator( const wxString& aA, const wxString& aB )
+{
+    // Keys name pinned rows teammates share, so they keep their user cut, which an '@' in an scp path fools
+    auto scpServer = []( const wxString& aLocator )
+    {
+        const wxString locator = StripCredentials( aLocator ).BeforeFirst( '#' ).BeforeFirst( '?' );
+        wxString       host = locator.BeforeFirst( '/' );
+        const wxString authority = host.BeforeFirst( ':' );
+
+        if( locator.Contains( wxS( "://" ) ) )
+            return wxString();
+
+        // A bracketed server keeps its bracket, as one written without a user does
+        if( authority.Contains( wxS( "@" ) ) )
+        {
+            const size_t start = authority.StartsWith( wxS( "[" ) ) ? 1 : 0;
+            host.erase( start, authority.Find( '@', true ) + 1 - start );
+        }
+
+        return host;
+    };
+
+    return SharesKey( aA, aB ) && scpServer( aA ) == scpServer( aB );
+}
+
+
+bool MDW_LIBRARY_SOURCES::SharesKey( const wxString& aA, const wxString& aB )
 {
     return SourceKey( wxEmptyString, aA ) == SourceKey( wxEmptyString, aB );
 }
@@ -973,6 +1046,10 @@ MDW_RESULT MDW_LIBRARY_SOURCES::WriteCopy( const MDW_LIBRARY_COPY& aCopy, wxStri
     std::lock_guard<std::mutex> lock( m_mutex );
     refresh();
 
+    // The owner found may be shadowed by one in the file that could not be read
+    if( !m_unreadSources.IsEmpty() )
+        return unreadable( m_unreadSources );
+
     wxFileName copyRoot( aCopy.local_root );
     wxString   folder = copyRoot.GetFullName();
 
@@ -1018,8 +1095,9 @@ MDW_RESULT MDW_LIBRARY_SOURCES::WriteCopy( const MDW_LIBRARY_COPY& aCopy, wxStri
                                  { "name", member.name.utf8_string() },
                                  { "path", member.path_hint.utf8_string() } };
 
+        // The legacy key too, so a build from before checked_in keeps its revisions
         if( !member.checked_in.IsEmpty() )
-            entry["checkedIn"] = member.checked_in.utf8_string();
+            entry["checked_in"] = entry["checkedIn"] = member.checked_in.utf8_string();
 
         members.push_back( entry );
     }
@@ -1027,7 +1105,9 @@ MDW_RESULT MDW_LIBRARY_SOURCES::WriteCopy( const MDW_LIBRARY_COPY& aCopy, wxStri
     // A snapshot token repeats whenever upstream has not moved, so it cannot tell two writes apart
     const wxString generation = KIID().AsString();
 
-    nlohmann::json json = { { "source", aCopy.source_id.utf8_string() },
+    nlohmann::json json = { { "version", MDW_FILE_VERSION },
+                            { "source", aCopy.source_id.utf8_string() },
+                            { "backend_id", owner->backend_id.utf8_string() },
                             { "backend", owner->backend_id.utf8_string() },
                             { "locator", owner->locator.utf8_string() },
                             { "prefix", owner->prefix.utf8_string() },
@@ -1050,9 +1130,9 @@ MDW_RESULT MDW_LIBRARY_SOURCES::WriteCopy( const MDW_LIBRARY_COPY& aCopy, wxStri
 }
 
 
-std::optional<MDW_LIBRARY_COPY> MDW_LIBRARY_SOURCES::Copy( const wxString& aMarker ) const
+std::optional<MDW_LIBRARY_COPY> MDW_LIBRARY_SOURCES::Copy( const wxString& aMarker, MDW_RESULT* aRead ) const
 {
-    std::shared_ptr<const INDEXED_COPY> indexed = cachedCopy( aMarker );
+    std::shared_ptr<const INDEXED_COPY> indexed = cachedCopy( aMarker, aRead );
 
     if( !indexed )
         return std::nullopt;
@@ -1066,6 +1146,10 @@ MDW_RESULT MDW_LIBRARY_SOURCES::DropCopy( const wxString& aMarker )
     std::lock_guard<std::mutex> lock( m_mutex );
 
     std::optional<std::pair<MDW_LIBRARY_SOURCE_CONFIG, wxString>> resolved = resolveMarker( aMarker );
+
+    // An unread file may hold a source that shadows the one found, and the index found would be another's
+    if( !m_unreadSources.IsEmpty() )
+        return unreadable( m_unreadSources );
 
     if( !resolved )
         return MDW_RESULT::Fail( MDW_ERROR_CODE::ITEM_NOT_FOUND );
@@ -1083,24 +1167,36 @@ MDW_RESULT MDW_LIBRARY_SOURCES::DropCopy( const wxString& aMarker )
 }
 
 
-bool MDW_LIBRARY_SOURCES::HasCopy( const MDW_LIBRARY_SOURCE_CONFIG& aSource ) const
+bool MDW_LIBRARY_SOURCES::HasCopy( const MDW_LIBRARY_SOURCE_CONFIG& aSource, MDW_RESULT* aRead ) const
 {
     // The folder named for the source may hold another location's copy, which this source does not need
-    if( cachedCopy( Marker( aSource ) ) )
+    if( cachedCopy( Marker( aSource ), aRead ) )
         return true;
 
     // A pinned copy's folder, and so its index, is named for the location and the snapshot
-    wxDir    dir( wxFileName::DirName( root() ).GetPath() + wxFILE_SEP_PATH + wxS( ".kicad" ) );
-    wxString name;
+    const wxString  indexes = wxFileName::DirName( root() ).GetPath() + wxFILE_SEP_PATH + wxS( ".kicad" );
+    const wxString  pattern = SourceKey( aSource.backend_id, aSource.locator ) + wxS( "@*.json" );
+    std::error_code ec;
 
-    return dir.IsOpened()
-           && dir.GetFirst( &name, SourceKey( aSource.backend_id, aSource.locator ) + wxS( "@*.json" ), wxDIR_FILES );
+    // Unlike wxDir, this tells a listing that failed from one that found nothing
+    for( std::filesystem::directory_iterator it( ToFsPath( indexes ), ec );
+         !ec && it != std::filesystem::directory_iterator(); it.increment( ec ) )
+    {
+        if( wxMatchWild( pattern, FromFsPath( it->path().filename() ) ) )
+            return true;
+    }
+
+    if( ec && aRead && !MDW_FileHolds( ToFsPath( indexes ), std::nullopt ) )
+        *aRead = unreadable( indexes );
+
+    return false;
 }
 
 
-std::shared_ptr<const MDW_LIBRARY_COPY> MDW_LIBRARY_SOURCES::SharedCopy( const wxString& aMarker ) const
+std::shared_ptr<const MDW_LIBRARY_COPY> MDW_LIBRARY_SOURCES::SharedCopy( const wxString& aMarker,
+                                                                         MDW_RESULT*     aRead ) const
 {
-    std::shared_ptr<const INDEXED_COPY> indexed = cachedCopy( aMarker );
+    std::shared_ptr<const INDEXED_COPY> indexed = cachedCopy( aMarker, aRead );
 
     if( !indexed )
         return nullptr;
@@ -1109,12 +1205,16 @@ std::shared_ptr<const MDW_LIBRARY_COPY> MDW_LIBRARY_SOURCES::SharedCopy( const w
 }
 
 
-std::shared_ptr<const MDW_LIBRARY_SOURCES::INDEXED_COPY>
-MDW_LIBRARY_SOURCES::cachedCopy( const wxString& aMarker ) const
+std::shared_ptr<const MDW_LIBRARY_SOURCES::INDEXED_COPY> MDW_LIBRARY_SOURCES::cachedCopy( const wxString& aMarker,
+                                                                                          MDW_RESULT*     aRead ) const
 {
     std::lock_guard<std::mutex> lock( m_mutex );
 
     std::optional<std::pair<MDW_LIBRARY_SOURCE_CONFIG, wxString>> resolved = resolveMarker( aMarker );
+
+    // An unread file may hold the source, or one that shadows the source found
+    if( aRead )
+        *aRead = m_unreadSources.IsEmpty() ? MDW_RESULT::Ok() : unreadable( m_unreadSources );
 
     if( !resolved )
         return nullptr;
@@ -1124,7 +1224,12 @@ MDW_LIBRARY_SOURCES::cachedCopy( const wxString& aMarker ) const
     STAMP    current = stamp( file );
 
     if( !current.exists )
+    {
+        if( aRead && !MDW_FileHolds( ToFsPath( file ), std::nullopt ) )
+            *aRead = unreadable( file );
+
         return nullptr;
+    }
 
     // Keyed by the index path, since the same folder under another root is another copy
     auto cached = m_copies.find( file );
@@ -1141,11 +1246,19 @@ MDW_LIBRARY_SOURCES::cachedCopy( const wxString& aMarker ) const
         }
     }
 
-    std::ifstream  in( file.fn_str(), std::ios::binary );
-    nlohmann::json json = nlohmann::json::parse( in, nullptr, false );
+    nlohmann::json json;
+
+    // Taken for no copy, an index cut short would have its rows removed and its folder written over
+    if( !MdwReadJsonObject( file, json ) )
+    {
+        if( aRead )
+            *aRead = unreadable( file );
+
+        return nullptr;
+    }
 
     // An index written for another source, or for this one before it moved, names members it no longer has
-    if( !json.is_object() || RemoteProviderJsonString( json, "backend" ) != source.backend_id
+    if( !json.is_object() || currentOrLegacy( json, "backend_id", "backend" ) != source.backend_id
         || RemoteProviderJsonString( json, "locator" ) != source.locator )
     {
         return nullptr;
@@ -1206,7 +1319,7 @@ MDW_LIBRARY_SOURCES::cachedCopy( const wxString& aMarker ) const
             copy->members.push_back(
                     { RemoteProviderJsonString( entry, "id" ), RemoteProviderJsonString( entry, "library" ),
                       RemoteProviderJsonString( entry, "name" ), RemoteProviderJsonString( entry, "path" ),
-                      RemoteProviderJsonString( entry, "checkedIn" ) } );
+                      currentOrLegacy( entry, "checked_in", "checkedIn" ) } );
         }
     }
 

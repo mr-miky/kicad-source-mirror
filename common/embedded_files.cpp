@@ -27,6 +27,7 @@
 #include <wx/mstream.h>
 #include <wx/wfstream.h>
 
+#include <algorithm>
 #include <array>
 #include <map>
 #include <memory>
@@ -39,6 +40,7 @@
 #include <paths.h>
 #include <picosha2.h>
 #include <wildcards_and_files_ext.h>
+#include <kiplatform/io.h>
 
 
 bool EMBEDDED_FILES::EMBEDDED_FILE::Validate()
@@ -69,13 +71,8 @@ wxString EMBEDDED_FILES::EMBEDDED_FILE::GetLink() const
 
 EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( const wxFileName& aName, bool aOverwrite )
 {
-    if( HasFile( aName.GetFullName() ) )
-    {
-        if( !aOverwrite )
-            return m_files[aName.GetFullName()].get();
-
-        m_files.erase( aName.GetFullName() );
-    }
+    if( HasFile( aName.GetFullName() ) && !aOverwrite )
+        return m_files[aName.GetFullName()].get();
 
     wxFFileInputStream file( aName.GetFullPath() );
     wxMemoryBuffer     buffer;
@@ -84,6 +81,9 @@ EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( const wxFileName& aName,
         return nullptr;
 
     wxFileOffset length = file.GetLength();
+
+    if( length < 0 )
+        return nullptr;
 
     std::shared_ptr<EMBEDDED_FILE> efile = std::make_shared<EMBEDDED_FILE>();
     efile->name = aName.GetFullName();
@@ -120,15 +120,23 @@ EMBEDDED_FILES::EMBEDDED_FILE* EMBEDDED_FILES::AddFile( const wxFileName& aName,
         file.Read( data, length - total_read );
 
         size_t read = file.LastRead();
+
+        if( read == 0 )
+            break;
+
         data += read;
         total_read += read;
     }
+
+    if( total_read != length )
+        return nullptr;
 
     if( CompressAndEncode( *efile ) != RETURN_CODE::OK )
         return nullptr;
 
     efile->is_valid = true;
 
+    // Swap in only after the new file is complete so a failed read keeps the old one
     EMBEDDED_FILE* result = efile.get();
     m_files[aName.GetFullName()] = std::move( efile );
 
@@ -199,8 +207,7 @@ void EMBEDDED_FILES::RemoveFile( const wxString& name, bool aErase )
 }
 
 
-void EMBEDDED_FILES::AssignSharedFrom( const EMBEDDED_FILES& aSource,
-                                       const std::set<wxString>& aExcludedNames )
+void EMBEDDED_FILES::AssignSharedFrom( const EMBEDDED_FILES& aSource, const std::set<wxString>& aExcludedNames )
 {
     // Build the filtered set before touching m_files so self-assignment stays safe.
     std::map<wxString, std::shared_ptr<EMBEDDED_FILE>> filtered;
@@ -233,6 +240,17 @@ void EMBEDDED_FILES::ClearEmbeddedFonts()
 void EMBEDDED_FILES::WriteEmbeddedFiles( OUTPUTFORMATTER& aOut, bool aWriteData ) const
 {
     ssize_t MIME_BASE64_LENGTH = 76;
+
+    // Files without data are skipped, and an empty block would vanish on the next save
+    if( std::all_of( m_files.begin(), m_files.end(),
+                     []( const auto& aEntry )
+                     {
+                         return aEntry.second->compressedEncodedData.empty();
+                     } ) )
+    {
+        return;
+    }
+
     aOut.Print( "(embedded_files " );
 
     for( const auto& [name, entry] : m_files )
@@ -241,9 +259,7 @@ void EMBEDDED_FILES::WriteEmbeddedFiles( OUTPUTFORMATTER& aOut, bool aWriteData 
 
         // Skip empty files
         if( file.compressedEncodedData.empty() )
-        {
             continue;
-        }
 
         aOut.Print( "(file " );
         aOut.Print( "(name %s)", aOut.Quotew( file.name ).c_str() );
@@ -274,8 +290,12 @@ void EMBEDDED_FILES::WriteEmbeddedFiles( OUTPUTFORMATTER& aOut, bool aWriteData 
 
                 std::string_view view( file.compressedEncodedData.data() + first, length );
 
-                aOut.Print( "\n%1s%.*s%s\n", first ? "" : "|", length, view.data(),
+                aOut.Print( "\n%1s%.*s%s\n",
+                            first ? "" : "|",
+                            length,
+                            view.data(),
                             remaining == length ? "|" : "" );
+
                 first += MIME_BASE64_LENGTH;
             }
 
@@ -296,8 +316,7 @@ EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::CompressAndEncode( EMBEDDED_FILE& aF
     std::vector<char> compressedData;
     size_t estCompressedSize = ZSTD_compressBound( aFile.decompressedData.size() );
     compressedData.resize( estCompressedSize );
-    size_t compressedSize = ZSTD_compress( compressedData.data(), estCompressedSize,
-                                           aFile.decompressedData.data(),
+    size_t compressedSize = ZSTD_compress( compressedData.data(), estCompressedSize, aFile.decompressedData.data(),
                                            aFile.decompressedData.size(), 15 );
 
     if( ZSTD_isError( compressedSize ) )
@@ -308,8 +327,8 @@ EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::CompressAndEncode( EMBEDDED_FILE& aF
 
     const size_t dstLen = wxBase64EncodedSize( compressedSize );
     aFile.compressedEncodedData.resize( dstLen );
-    size_t retval = wxBase64Encode( aFile.compressedEncodedData.data(), dstLen,
-                                          compressedData.data(), compressedSize );
+    size_t retval = wxBase64Encode( aFile.compressedEncodedData.data(), dstLen, compressedData.data(),
+                                    compressedSize );
 
     if( retval != dstLen )
     {
@@ -333,10 +352,9 @@ EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::DecompressAndDecode( EMBEDDED_FILE& 
 
     if( compressedSize == 0 )
     {
-        wxLogTrace( wxT( "KICAD_EMBED" ),
-                    wxT( "%s:%s:%d\n * Base64DecodedSize failed for file '%s' with size %zu" ),
-                    __FILE__, __FUNCTION__, __LINE__, aFile.name,
-                    aFile.compressedEncodedData.size() );
+        wxLogTrace( wxT( "KICAD_EMBED" ), wxT( "%s:%s:%d\n * Base64DecodedSize failed for file '%s' with size %zu" ),
+                    __FILE__, __FUNCTION__, __LINE__, aFile.name, aFile.compressedEncodedData.size() );
+
         return RETURN_CODE::OUT_OF_MEMORY;
     }
 
@@ -348,32 +366,26 @@ EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::DecompressAndDecode( EMBEDDED_FILE& 
     compressedSize = wxBase64Decode( compressed, compressedSize, aFile.compressedEncodedData );
 
     if( compressedSize == wxCONV_FAILED )
-    {
         return RETURN_CODE::OUT_OF_MEMORY;
-    }
 
     unsigned long long estDecompressedSize = ZSTD_getFrameContentSize( compressed, compressedSize );
 
     if( estDecompressedSize > 1e9 ) // Limit to 1GB
         return RETURN_CODE::OUT_OF_MEMORY;
 
-    if( estDecompressedSize == ZSTD_CONTENTSIZE_ERROR
-        || estDecompressedSize == ZSTD_CONTENTSIZE_UNKNOWN )
-    {
+    if( estDecompressedSize == ZSTD_CONTENTSIZE_ERROR || estDecompressedSize == ZSTD_CONTENTSIZE_UNKNOWN )
         return RETURN_CODE::OUT_OF_MEMORY;
-    }
 
     aFile.decompressedData.resize( estDecompressedSize );
     void* decompressed = aFile.decompressedData.data();
 
-    size_t decompressedSize = ZSTD_decompress( decompressed, estDecompressedSize,
-                                               compressed, compressedSize );
+    size_t decompressedSize = ZSTD_decompress( decompressed, estDecompressedSize, compressed, compressedSize );
 
     if( ZSTD_isError( decompressedSize ) )
     {
-        wxLogTrace( wxT( "KICAD_EMBED" ),
-                    wxT( "%s:%s:%d\n * ZSTD_decompress failed with error '%s'" ),
+        wxLogTrace( wxT( "KICAD_EMBED" ), wxT( "%s:%s:%d\n * ZSTD_decompress failed with error '%s'" ),
                     __FILE__, __FUNCTION__, __LINE__, ZSTD_getErrorName( decompressedSize ) );
+
         aFile.decompressedData.clear();
         return RETURN_CODE::OUT_OF_MEMORY;
     }
@@ -396,9 +408,9 @@ EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::DecompressAndDecode( EMBEDDED_FILE& 
 
         if( sha_hash != aFile.data_hash )
         {
-            wxLogTrace( wxT( "KICAD_EMBED" ),
-                        wxT( "%s:%s:%d\n * Checksum error in embedded file '%s'" ),
+            wxLogTrace( wxT( "KICAD_EMBED" ), wxT( "%s:%s:%d\n * Checksum error in embedded file '%s'" ),
                         __FILE__, __FUNCTION__, __LINE__, aFile.name );
+
             aFile.decompressedData.clear();
             return RETURN_CODE::CHECKSUM_ERROR;
         }
@@ -414,9 +426,9 @@ EMBEDDED_FILES::RETURN_CODE EMBEDDED_FILES::DecompressAndDecode( EMBEDDED_FILE& 
 
         if( v1_hash != aFile.data_hash )
         {
-            wxLogTrace( wxT( "KICAD_EMBED" ),
-                        wxT( "%s:%s:%d\n * Checksum error in embedded file '%s'" ),
+            wxLogTrace( wxT( "KICAD_EMBED" ), wxT( "%s:%s:%d\n * Checksum error in embedded file '%s'" ),
                         __FILE__, __FUNCTION__, __LINE__, aFile.name );
+
             aFile.decompressedData.clear();
             return RETURN_CODE::CHECKSUM_ERROR;
         }
@@ -481,8 +493,7 @@ void EMBEDDED_FILES_PARSER::ParseEmbedded( EMBEDDED_FILES* aFiles )
     SetKnowsBar( true );
 
     if( !aFiles )
-        THROW_PARSE_ERROR( "No embedded files object provided", CurSource(), CurLine(),
-                           CurLineNumber(), CurOffset() );
+        THROW_PARSE_ERROR( "No embedded files object provided", CurSource(), CurLine(), CurLineNumber(), CurOffset() );
 
     using namespace EMBEDDED_FILES_T;
 
@@ -502,8 +513,7 @@ void EMBEDDED_FILES_PARSER::ParseEmbedded( EMBEDDED_FILES* aFiles )
         {
             if( !file->compressedEncodedData.empty() )
             {
-                if( EMBEDDED_FILES::DecompressAndDecode( *file )
-                        != EMBEDDED_FILES::RETURN_CODE::OK )
+                if( EMBEDDED_FILES::DecompressAndDecode( *file ) != EMBEDDED_FILES::RETURN_CODE::OK )
                 {
                     THROW_PARSE_ERROR( "Checksum error in embedded file " + file->name,
                                        CurSource(), CurLine(), CurLineNumber(), CurOffset() );
@@ -578,10 +588,7 @@ void EMBEDDED_FILES_PARSER::ParseEmbedded( EMBEDDED_FILES* aFiles )
 
             case T_name:
                 if( file )
-                {
-                    wxLogTrace( wxT( "KICAD_EMBED" ),
-                                wxT( "Duplicate 'name' tag in embedded file %s" ), file->name );
-                }
+                    wxLogTrace( wxT( "KICAD_EMBED" ), wxT( "Duplicate 'name' tag in embedded file %s" ), file->name );
 
                 NeedSYMBOLorNUMBER();
 
@@ -621,8 +628,7 @@ void EMBEDDED_FILES_PARSER::ParseEmbedded( EMBEDDED_FILES* aFiles )
     {
         if( !file->compressedEncodedData.empty() )
         {
-            if( EMBEDDED_FILES::DecompressAndDecode( *file )
-                    != EMBEDDED_FILES::RETURN_CODE::OK )
+            if( EMBEDDED_FILES::DecompressAndDecode( *file ) != EMBEDDED_FILES::RETURN_CODE::OK )
             {
                 THROW_PARSE_ERROR( "Checksum error in embedded file " + file->name,
                                    CurSource(), CurLine(), CurLineNumber(), CurOffset() );
@@ -634,7 +640,7 @@ void EMBEDDED_FILES_PARSER::ParseEmbedded( EMBEDDED_FILES* aFiles )
 }
 
 
-wxFileName EMBEDDED_FILES::GetTemporaryFileName( const wxString& aName ) const
+wxFileName EMBEDDED_FILES::GetTemporaryFileName( const wxString& aName, bool aAllowExecute ) const
 {
     wxFileName cacheFile;
 
@@ -648,8 +654,7 @@ wxFileName EMBEDDED_FILES::GetTemporaryFileName( const wxString& aName ) const
 
     if( !PATHS::EnsurePathExists( cacheFile.GetFullPath() ) )
     {
-        wxLogTrace( wxT( "KICAD_EMBED" ),
-                    wxT( "%s:%s:%d\n * failed to create embed cache directory '%s'" ),
+        wxLogTrace( wxT( "KICAD_EMBED" ), wxT( "%s:%s:%d\n * failed to create embed cache directory '%s'" ),
                     __FILE__, __FUNCTION__, __LINE__, cacheFile.GetPath() );
 
         cacheFile.SetPath( wxFileName::GetTempDir() );
@@ -684,6 +689,9 @@ wxFileName EMBEDDED_FILES::GetTemporaryFileName( const wxString& aName ) const
     }
 
     out.Write( it->second->decompressedData.data(), it->second->decompressedData.size() );
+
+    if( !aAllowExecute )
+        KIPLATFORM::IO::DisableFileExecution( cacheFile.GetFullPath() );
 
     return cacheFile;
 }

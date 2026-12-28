@@ -1949,7 +1949,51 @@ bool SCHEMATIC::resolveCrossReference( wxString* token, int aDepth ) const
             return true;    // Stop looking
         }
 
-        // Symbol not found - set unresolved error
+        // Allow referencing sheet names as well.
+        SCH_SHEET*     foundSheet = nullptr;
+        SCH_SHEET_PATH foundSheetPath;
+
+        auto findSheetByName =
+                [&]( bool aCaseSensitive )
+                {
+                    for( const SCH_SHEET_PATH& sheet : Hierarchy() )
+                    {
+                        SCH_SHEET* candidate = sheet.Last();
+
+                        if( !candidate )
+                            continue;
+
+                        if( wxString name = candidate->GetName();
+                            aCaseSensitive ? name == ref : name.CmpNoCase( ref ) == 0 )
+                        {
+                            foundSheet = candidate;
+                            foundSheetPath = sheet;
+                            return true;
+                        }
+                    }
+
+                    return false;
+                };
+
+        if( !findSheetByName( true ) )
+            findSheetByName( false );
+
+        if( foundSheet )
+        {
+            if( foundSheet->ResolveTextVar( &foundSheetPath, &fieldName, aDepth + 1 ) )
+            {
+                *token = std::move( fieldName );
+            }
+            else
+            {
+                *token = wxString::Format( wxT( "<Unresolved: %s:%s>" ), foundSheet->GetName(),
+                                           fieldName );
+            }
+
+            return true;
+        }
+
+        // Symbol and sheet not found - set unresolved error
         *token = wxString::Format( wxT( "<Unresolved: %s>" ), ref );
         return true;
     }
@@ -2311,7 +2355,7 @@ void SCHEMATIC::RecomputeIntersheetRefs()
             if( fields.size() == 1 && fields[0].GetTextPos() == globalLabel->GetPosition() )
                 globalLabel->AutoplaceFields( CurrentSheet().LastScreen(), AUTOPLACE_AUTO );
 
-            CurrentSheet().LastScreen()->Update( globalLabel );
+            CurrentSheet().LastScreen()->UpdateDisplayBounds( globalLabel );
 
             for( SCH_FIELD& field : globalLabel->GetFields() )
                 field.ClearBoundingBoxCache();
@@ -2391,7 +2435,16 @@ wxString SCHEMATIC::GetOperatingPoint( const wxString& aNetName, int aPrecision,
 int SCHEMATIC::FixupJunctionsAfterImport( const std::function<void( SCH_LINE*, SCH_LINE* )>& aOnSplit )
 {
     SCH_SCREENS screens( Root() );
-    int         count = 0;
+
+    return FixupJunctionsAfterImport( screens, aOnSplit );
+}
+
+
+int SCHEMATIC::FixupJunctionsAfterImport( SCH_SCREENS& aScreens,
+                                          const std::function<void( SCH_LINE*, SCH_LINE* )>& aOnSplit )
+{
+    SCH_SCREENS& screens = aScreens;
+    int          count = 0;
 
     for( SCH_SCREEN* screen = screens.GetFirst(); screen; screen = screens.GetNext() )
     {
@@ -2759,7 +2812,7 @@ void SCHEMATIC::CleanUp( SCH_COMMIT* aCommit, SCH_SCREEN* aScreen )
                     else
                         aScreen->Remove( aItem );
 
-                    aCommit->RemovedForCleanup( aItem, aScreen );
+                    aCommit->Removed( aItem, aScreen );
 
                     if( aItem->Type() == SCH_LINE_T && generatedLines.erase( static_cast<SCH_LINE*>( aItem ) )
                         && !aCommit->GetStatus( aItem, aScreen ) )
@@ -2770,8 +2823,12 @@ void SCHEMATIC::CleanUp( SCH_COMMIT* aCommit, SCH_SCREEN* aScreen )
                 }
             };
 
+    // An item whose deletion is still pending in the commit is already gone as far as cleanup goes
     for( SCH_ITEM* item : aScreen->Items().OfType( SCH_JUNCTION_T ) )
     {
+        if( aCommit->IsRemoved( item, aScreen ) )
+            continue;
+
         if( !aScreen->IsExplicitJunctionAllowed( item->GetPosition() ) )
         {
             if( item->IsSelected() || item->HasFlag( SELECTED_BY_DRAG ) )
@@ -2787,7 +2844,10 @@ void SCHEMATIC::CleanUp( SCH_COMMIT* aCommit, SCH_SCREEN* aScreen )
         remove_item( item );
 
     for( SCH_ITEM* item : aScreen->Items().OfType( SCH_NO_CONNECT_T ) )
-        ncs.push_back( static_cast<SCH_NO_CONNECT*>( item ) );
+    {
+        if( !aCommit->IsRemoved( item, aScreen ) )
+            ncs.push_back( static_cast<SCH_NO_CONNECT*>( item ) );
+    }
 
     alg::for_all_pairs( junctions.begin(), junctions.end(),
                         [&]( SCH_JUNCTION* aFirst, SCH_JUNCTION* aSecond )
@@ -2849,6 +2909,9 @@ void SCHEMATIC::CleanUp( SCH_COMMIT* aCommit, SCH_SCREEN* aScreen )
 
         for( SCH_ITEM* item : aScreen->Items().OfType( SCH_LINE_T ) )
         {
+            if( aCommit->IsRemoved( item, aScreen ) )
+                continue;
+
             if( item->GetLayer() == LAYER_WIRE || item->GetLayer() == LAYER_BUS )
                 lines.push_back( static_cast<SCH_LINE*>( item ) );
         }
@@ -3434,6 +3497,49 @@ wxFileName SCHEMATIC::TopLevelSheetFile( const TOP_LEVEL_SHEET_INFO& aSheet, con
 }
 
 
+std::vector<TOP_LEVEL_SHEET_INFO> SCHEMATIC::UnresolvedTopLevelSheets() const
+{
+    std::vector<TOP_LEVEL_SHEET_INFO> unresolved;
+
+    if( !m_project )
+        return unresolved;
+
+    wxString           projectPath = m_project->GetProjectPath();
+    std::set<wxString> loadedFiles;
+
+    for( const SCH_SHEET* sheet : m_topLevelSheets )
+    {
+        if( !sheet->GetScreen() )
+            continue;
+
+        wxFileName loadedFn( sheet->GetScreen()->GetFileName() );
+        loadedFn.MakeAbsolute( projectPath );
+        loadedFiles.insert( loadedFn.GetFullPath() );
+    }
+
+    // What loaded is the test, not what is on disk, so a new project's first sheet counts too
+    const auto resolves = [&]( const TOP_LEVEL_SHEET_INFO& aInfo )
+    {
+        // A legacy project lists the KiCad name but keeps the file under the legacy extension
+        for( bool legacy : { false, true } )
+        {
+            if( loadedFiles.contains( TopLevelSheetFile( aInfo, projectPath, legacy ).GetFullPath() ) )
+                return true;
+        }
+
+        return false;
+    };
+
+    for( const TOP_LEVEL_SHEET_INFO& info : m_project->GetProjectFile().GetTopLevelSheets() )
+    {
+        if( !resolves( info ) )
+            unresolved.push_back( info );
+    }
+
+    return unresolved;
+}
+
+
 bool SCHEMATIC::IsTopLevelSheetUuid( const KIID& aUuid ) const
 {
     if( !m_rootSheet )
@@ -3672,7 +3778,8 @@ void SCHEMATIC::AddVariant( const wxString& aVariantName )
 }
 
 
-void SCHEMATIC::DeleteVariantDefinition( const wxString& aVariantName )
+// By value, so a name taken from m_variantNames or m_currentVariant survives the reset
+void SCHEMATIC::DeleteVariantDefinition( wxString aVariantName )
 {
     if( m_currentVariant == aVariantName )
         SetCurrentVariant( wxEmptyString );
@@ -3682,7 +3789,8 @@ void SCHEMATIC::DeleteVariantDefinition( const wxString& aVariantName )
 }
 
 
-void SCHEMATIC::DeleteVariant( const wxString& aVariantName, SCH_COMMIT* aCommit )
+// By value, so a name taken from an item variant survives the item erases
+void SCHEMATIC::DeleteVariant( wxString aVariantName, SCH_COMMIT* aCommit )
 {
     wxCHECK( m_rootSheet, /* void */ );
 
@@ -3693,7 +3801,8 @@ void SCHEMATIC::DeleteVariant( const wxString& aVariantName, SCH_COMMIT* aCommit
 }
 
 
-void SCHEMATIC::RenameVariant( const wxString& aOldName, const wxString& aNewName, SCH_COMMIT* aCommit )
+// By value, so names taken from m_variantNames survive the erase
+void SCHEMATIC::RenameVariant( wxString aOldName, wxString aNewName, SCH_COMMIT* aCommit )
 {
     wxCHECK( m_rootSheet, /* void */ );
     wxCHECK( !aOldName.IsEmpty() && !aNewName.IsEmpty(), /* void */ );

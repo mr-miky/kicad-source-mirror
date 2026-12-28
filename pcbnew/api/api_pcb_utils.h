@@ -29,6 +29,7 @@
 #include <board_item.h>
 #include <layer_ids.h>
 #include <lset.h>
+#include <api/api_capabilities.h>
 #include <api/common/types/base_types.pb.h>
 #include <api/common/types/embedded_files.pb.h>
 #include <api/internal/cross_probe_commands.pb.h>
@@ -42,6 +43,28 @@ class TEARDROP_PARAMETERS;
 std::unique_ptr<BOARD_ITEM> CreateItemForType( KICAD_T aType, BOARD_ITEM_CONTAINER* aContainer );
 
 std::unique_ptr<BOARD_ITEM> CreateGeneratorForType( const wxString& aGeneratorType, BOARD_ITEM_CONTAINER* aContainer );
+
+/**
+ * @return the concrete dimension type a Dimension message describes, or PCB_DIMENSION_T if it
+ *         sets no style.
+ */
+KICAD_T DimensionTypeFromProto( const kiapi::board::types::Dimension& aDimension );
+
+/**
+ * Serializes an API item, accounting for active capabilities
+ */
+void SerializeApiItem( const EDA_ITEM& aItem, google::protobuf::Any& aOutput,
+                       const kiapi::common::API_CAPABILITY_SET& aActiveCapabilities );
+
+/**
+ * Deserializes an API item, accounting for active capabilities
+ *
+ * @param aAllowNetCreation if false, existing nets are resolved but missing nets are not added
+ *        to the board.
+ */
+bool DeserializeApiItem( EDA_ITEM& aItem, const google::protobuf::Any& aInput,
+                         const kiapi::common::API_CAPABILITY_SET& aActiveCapabilities,
+                         bool aAllowNetCreation = true );
 
 namespace kiapi::board
 {

@@ -36,6 +36,9 @@
 #include <libraries/library_table.h>
 #include <mail_type.h>
 #include <mdw/client/mdw_overwritten_parts.h>
+#include <mdw/mdw_backend_supervisor.h>
+#include <mdw/mdw_session.h>
+#include <mdw_runtime/mdw_file_io.h>
 #include <pgm_base.h>
 #include <project.h>
 #include <project/project_file.h>
@@ -43,12 +46,12 @@
 #include <settings/common_settings.h>
 #include <settings/settings_manager.h>
 #include <string_utils.h>
+#include <thread_pool.h>
 #include <widgets/mdw_editing.h>
 #include <widgets/mdw_part_controller.h>
 #include <widgets/ui_common.h>
 
 #include <algorithm>
-#include <fstream>
 #include <map>
 #include <optional>
 #include <set>
@@ -78,6 +81,10 @@ DIALOG_LIBRARY_SOURCE_SETUP::DIALOG_LIBRARY_SOURCE_SETUP( wxWindow*             
     // Saved control state would keep the typed password in the common settings
     OptOut( this );
 
+    // Undo would bring back a login cleared because it was typed for another server
+    ExcludeFromControlUndoRedo( m_usernameCtrl );
+    ExcludeFromControlUndoRedo( m_passwordCtrl );
+
     SetupStandardButtons( { { wxID_OK, _( "Set Up" ) } } );
     finishDialogSettings();
 
@@ -87,13 +94,30 @@ DIALOG_LIBRARY_SOURCE_SETUP::DIALOG_LIBRARY_SOURCE_SETUP( wxWindow*             
 }
 
 
+MDW_HELD_LOGIN::DESTINATION DIALOG_LIBRARY_SOURCE_SETUP::loginDestination() const
+{
+    const MDW_LIBRARY_SOURCE_CONFIG source = collectSource();
+
+    return LoginDestination( wxEmptyString, source.backend_id, source.locator );
+}
+
+
+void DIALOG_LIBRARY_SOURCE_SETUP::OnLoginText( wxCommandEvent& aEvent )
+{
+    m_heldLogin.Edited( loginDestination(), m_usernameCtrl->IsEmpty() && m_passwordCtrl->IsEmpty() );
+    aEvent.Skip();
+}
+
+
 void DIALOG_LIBRARY_SOURCE_SETUP::OnLocatorKillFocus( wxFocusEvent& aEvent )
 {
-    if( m_nameCtrl->IsEmpty() )
-        m_nameCtrl->SetValue( MDW_LIBRARY_SOURCES::DefaultName( collectSource().locator ) );
+    const MDW_LIBRARY_SOURCE_CONFIG source = collectSource();
 
-    PrefillCredentials( MDW_SETUP::Realm( wxEmptyString, collectSource().locator ), wxEmptyString, m_usernameCtrl,
-                        m_passwordCtrl );
+    if( m_nameCtrl->IsEmpty() )
+        m_nameCtrl->SetValue( MDW_LIBRARY_SOURCES::DefaultName( source.locator ) );
+
+    PrefillCredentials( MDW_SETUP::Realm( wxEmptyString, source.backend_id, source.locator ), wxEmptyString,
+                        m_usernameCtrl, m_passwordCtrl );
     aEvent.Skip();
 }
 
@@ -149,8 +173,8 @@ bool DIALOG_LIBRARY_SOURCE_SETUP::TransferDataToWindow()
         m_locatorCtrl->Enable( false );
         m_prefixCtrl->Enable( false );
 
-        PrefillCredentials( MDW_SETUP::Realm( wxEmptyString, m_requirement->locator ), wxEmptyString, m_usernameCtrl,
-                            m_passwordCtrl );
+        PrefillCredentials( MDW_SETUP::Realm( wxEmptyString, m_requirement->backend_id, m_requirement->locator ),
+                            wxEmptyString, m_usernameCtrl, m_passwordCtrl );
     }
 
     return true;
@@ -165,7 +189,8 @@ MDW_LIBRARY_SOURCE_CONFIG DIALOG_LIBRARY_SOURCE_SETUP::collectSource() const
     if( sel >= 0 && sel < static_cast<int>( m_backendIds.size() ) )
         source.backend_id = m_backendIds[sel];
 
-    source.locator = m_locatorCtrl->GetValue().Strip( wxString::both );
+    // Tested as it will be stored, so a connection test never passes on a token that setup drops
+    source.locator = MDW_LIBRARY_SOURCES::StripCredentials( m_locatorCtrl->GetValue().Strip( wxString::both ) );
     source.name = m_nameCtrl->GetValue().Strip( wxString::both );
     source.prefix = m_prefixCtrl->GetValue();
     source.account = m_usernameCtrl->GetValue().Strip( wxString::both );
@@ -193,30 +218,40 @@ bool DIALOG_LIBRARY_SOURCE_SETUP::servesProject( const MDW_LIBRARY_SOURCE_CONFIG
 
 bool DIALOG_LIBRARY_SOURCE_SETUP::resolveSource( MDW_LIBRARY_SOURCE_CONFIG& aSource )
 {
-    MDW_LIBRARY_SOURCES&  sources = MDW_LIBRARY_SOURCES::Get();
-    MDW_REQUIREMENT_STATE state = sources.Match( { MDW_LIBRARY_SOURCES::RequirementFor( aSource ) } ).front();
+    // One read, so the source matched is the one used even when the store changes meanwhile
+    MDW_RESULT                                   read = MDW_RESULT::Ok();
+    const std::vector<MDW_LIBRARY_SOURCE_CONFIG> known = MDW_LIBRARY_SOURCES::Get().Sources( &read );
+
+    // A source the unread file holds may be the one meant, or shadow the one found
+    if( !read.IsOk() )
+    {
+        SetWrappedStatus( this, m_statusText, MdwErrorText( read ) );
+        return false;
+    }
 
     // Another project already set this source up, and its copy serves this one too when the nicknames match
-    if( state.status != MDW_REQUIREMENT_STATUS::MISSING )
+    for( const MDW_LIBRARY_SOURCE_CONFIG& existing : known )
     {
-        if( std::optional<MDW_LIBRARY_SOURCE_CONFIG> existing = sources.Find( state.source_id ) )
+        if( existing.backend_id != aSource.backend_id
+            || !MDW_LIBRARY_SOURCES::SameLocator( existing.locator, aSource.locator ) )
         {
-            if( state.status == MDW_REQUIREMENT_STATUS::PREFIX_DIFFERS )
-            {
-                SetWrappedStatus( this, m_statusText,
-                                  wxString::Format( _( "'%s' is already set up with the nickname prefix "
-                                                       "'%s'." ),
-                                                    existing->name, existing->prefix ) );
-                return false;
-            }
-
-            aSource = *existing;
-            return servesProject( aSource );
+            continue;
         }
+
+        if( existing.prefix != aSource.prefix )
+        {
+            SetWrappedStatus( this, m_statusText,
+                              wxString::Format( _( "'%s' is already set up with the nickname prefix '%s'." ),
+                                                existing.name, existing.prefix ) );
+            return false;
+        }
+
+        aSource = existing;
+        return servesProject( aSource );
     }
 
     // The name keys the source's copy and session, so a taken one would serve another source
-    for( const MDW_LIBRARY_SOURCE_CONFIG& existing : sources.Sources() )
+    for( const MDW_LIBRARY_SOURCE_CONFIG& existing : known )
     {
         if( existing.name.IsSameAs( aSource.name, false ) )
         {
@@ -255,7 +290,7 @@ bool DIALOG_LIBRARY_SOURCE_SETUP::TransferDataFromWindow()
 
     if( !resolveSource( source )
         || !VerifyTypedLogin( this, m_statusText, source.backend_id, source.name, source.locator, wxEmptyString,
-                              m_usernameCtrl, m_passwordCtrl ) )
+                              m_usernameCtrl, m_passwordCtrl, m_heldLogin, loginDestination() ) )
     {
         return false;
     }
@@ -269,7 +304,8 @@ bool DIALOG_LIBRARY_SOURCE_SETUP::TransferDataFromWindow()
         result = MDW_LIBRARY_SOURCES::Get().Add( source );
     }
     else if( !username.IsEmpty()
-             && username != MDW_SETUP::Username( MDW_SETUP::Realm( wxEmptyString, source.locator ), source.account ) )
+             && username != MDW_SETUP::Username( MDW_SETUP::Realm( wxEmptyString, source.backend_id, source.locator ),
+                                                   source.account ) )
     {
         result = MDW_SETUP::RememberSourceAccount( source, username );
     }
@@ -306,20 +342,60 @@ void DIALOG_LIBRARY_SOURCE_SETUP::OnTestConnection( wxCommandEvent& aEvent )
         return;
 
     ShowConnectionTest( this, m_statusText, source.backend_id, source.name, source.locator, wxEmptyString,
-                        m_usernameCtrl, m_passwordCtrl );
+                        m_usernameCtrl, m_passwordCtrl, m_heldLogin, loginDestination() );
 }
 
 
-MDW_RESULT ShowConnectionTest( wxWindow* aDialog, wxStaticText* aStatus, const wxString& aBackendId,
+MDW_HELD_LOGIN::DESTINATION LoginDestination( const wxString& aProjectPath, const wxString& aBackendId,
+                                              const wxString& aLocator )
+{
+    return MDW_HELD_LOGIN::For( aBackendId, MDW_SETUP::Realm( aProjectPath, aBackendId, aLocator ), aLocator );
+}
+
+
+namespace
+{
+
+// False, with the fields cleared, when they hold a login typed or filled for another server
+bool loginHeldFor( DIALOG_SHIM* aDialog, wxStaticText* aStatus, MDW_HELD_LOGIN& aHeld,
+                   const MDW_HELD_LOGIN::DESTINATION& aDestination, wxTextCtrl* aUsername, wxTextCtrl* aPassword )
+{
+    if( aHeld.Allows( aDestination ) )
+        return true;
+
+    aUsername->Clear();
+    aPassword->Clear();
+
+    // Escape restores what a field held when it took focus, which would be the login just cleared
+    aDialog->ResetEscapeText( aUsername );
+    aDialog->ResetEscapeText( aPassword );
+
+    aHeld.Forget();
+    SetWrappedStatus( aDialog, aStatus, _( "The login was entered for another server. Enter it again." ) );
+    return false;
+}
+
+} // anonymous namespace
+
+
+MDW_RESULT ShowConnectionTest( DIALOG_SHIM* aDialog, wxStaticText* aStatus, const wxString& aBackendId,
                                const wxString& aWorkspaceId, const wxString& aLocator, const wxString& aProjectPath,
-                               wxTextCtrl* aUsername, wxTextCtrl* aPassword, std::shared_ptr<MDW_SESSION>* aKeep,
-                               const wxString& aKeyFile )
+                               wxTextCtrl* aUsername, wxTextCtrl* aPassword, MDW_HELD_LOGIN& aHeld,
+                               const MDW_HELD_LOGIN::DESTINATION& aDestination, std::shared_ptr<MDW_SESSION>* aKeep,
+                               const wxString& aKeyFile, const wxString& aLoginEndpoint )
 {
     using TESTED = std::pair<MDW_RESULT, MDW_SOURCE_INFO>;
+
+    if( !loginHeldFor( aDialog, aStatus, aHeld, aDestination, aUsername, aPassword ) )
+        return MDW_RESULT::Fail( MDW_ERROR_CODE::NOT_AUTHENTICATED );
 
     MDW_TYPED_CREDENTIALS typed;
     typed.fields[wxS( "username" )] = aUsername->GetValue();
     typed.fields[wxS( "password" )] = aPassword->GetValue();
+
+    // aKeep is the dialog's, which can close while the worker runs
+    std::shared_ptr<MDW_SESSION>  kept;
+    std::shared_ptr<MDW_SESSION>* keep = aKeep ? &kept : nullptr;
 
     auto test = [&]( const std::optional<MDW_HOST_KEY>& aTrust )
     {
@@ -328,16 +404,16 @@ MDW_RESULT ShowConnectionTest( wxWindow* aDialog, wxStaticText* aStatus, const w
                                         [=]()
                                         {
                                             return MDW_SETUP::TestConnection( aBackendId, aWorkspaceId, aLocator,
-                                                                              aProjectPath, typed, aTrust, aKeep,
-                                                                              aKeyFile );
+                                                                              aProjectPath, typed, aTrust, keep,
+                                                                              aKeyFile, aLoginEndpoint );
                                         } );
     };
 
-    TESTED              tested = test( std::nullopt );
     wxWeakRef<wxWindow> alive( aDialog );
+    TESTED              tested = test( std::nullopt );
 
     // The dialog's own fields hold the credentials, so only a host key is asked about here
-    if( tested.second.connection.phase == MDW_CONNECTION::TRUST_NEEDED )
+    if( alive && tested.second.connection.phase == MDW_CONNECTION::TRUST_NEEDED )
     {
         MdwResolveConnection( aDialog, tested.second.connection,
                               [&]( const MDW_CONNECTION_ANSWER& aAnswer )
@@ -347,7 +423,21 @@ MDW_RESULT ShowConnectionTest( wxWindow* aDialog, wxStaticText* aStatus, const w
     }
 
     if( !alive )
+    {
+        if( kept )
+        {
+            GetKiCadThreadPool().detach_task(
+                    [session = std::move( kept )]()
+                    {
+                        session->Supervisor()->Shutdown();
+                    } );
+        }
+
         return MDW_RESULT::Fail( MDW_ERROR_CODE::CANCELLED );
+    }
+
+    if( kept )
+        *aKeep = std::move( kept );
 
     if( tested.first.error == MDW_ERROR_CODE::CANCELLED )
     {
@@ -380,19 +470,25 @@ MDW_RESULT ShowConnectionTest( wxWindow* aDialog, wxStaticText* aStatus, const w
 }
 
 
-bool VerifyTypedLogin( wxWindow* aDialog, wxStaticText* aStatus, const wxString& aBackendId,
+bool VerifyTypedLogin( DIALOG_SHIM* aDialog, wxStaticText* aStatus, const wxString& aBackendId,
                        const wxString& aWorkspaceId, const wxString& aLocator, const wxString& aProjectPath,
-                       wxTextCtrl* aUsername, wxTextCtrl* aPassword, const wxString& aKeyFile )
+                       wxTextCtrl* aUsername, wxTextCtrl* aPassword, MDW_HELD_LOGIN& aHeld,
+                       const MDW_HELD_LOGIN::DESTINATION& aDestination, const wxString& aKeyFile,
+                       const wxString& aLoginEndpoint )
 {
+    if( !loginHeldFor( aDialog, aStatus, aHeld, aDestination, aUsername, aPassword ) )
+        return false;
+
     if( aPassword->IsEmpty() )
         return true;
 
-    MDW_ERROR_CODE error = ShowConnectionTest( aDialog, aStatus, aBackendId, aWorkspaceId, aLocator, aProjectPath,
-                                               aUsername, aPassword, nullptr, aKeyFile )
-                                   .error;
+    MDW_ERROR_CODE error =
+            ShowConnectionTest( aDialog, aStatus, aBackendId, aWorkspaceId, aLocator, aProjectPath, aUsername,
+                                aPassword, aHeld, aDestination, nullptr, aKeyFile, aLoginEndpoint )
+                    .error;
 
     return error != MDW_ERROR_CODE::CANCELLED && error != MDW_ERROR_CODE::AUTH_FAILED
-           && error != MDW_ERROR_CODE::NOT_AUTHENTICATED;
+           && error != MDW_ERROR_CODE::NOT_AUTHENTICATED && error != MDW_ERROR_CODE::PERMISSION_DENIED;
 }
 
 
@@ -508,8 +604,14 @@ MDW_ROWS_REGISTERED RegisterLibrarySourceRows( wxWindow* aParent, KIWAY& aKiway,
         changed |= SyncLibraryTable( tableType, LIBRARY_TABLE_SCOPE::GLOBAL, failed,
                                      [&]( LIBRARY_TABLE& aTable, const std::set<wxString>& aNested )
                                      {
-                                         bool synced = MDW_SETUP::SyncLibraryRows( aTable, libraryType, aSources,
-                                                                                   registered.conflicts, aNested );
+                                         MDW_RESULT read = MDW_RESULT::Ok();
+                                         bool       synced = MDW_SETUP::SyncLibraryRows(
+                                                 aTable, libraryType, aSources, registered.conflicts, aNested,
+                                                 MDW_LIBRARY_SOURCES::Get(), &read );
+
+                                         if( !read.IsOk() )
+                                             registered.read = read;
+
                                          countRows( aTable );
                                          return synced;
                                      } );
@@ -521,8 +623,14 @@ MDW_ROWS_REGISTERED RegisterLibrarySourceRows( wxWindow* aParent, KIWAY& aKiway,
                 SyncLibraryTable( tableType, LIBRARY_TABLE_SCOPE::PROJECT, projectFailed,
                                   [&]( LIBRARY_TABLE& aTable, const std::set<wxString>& aNested )
                                   {
-                                      bool synced = MDW_SETUP::SyncPinnedRows( aTable, libraryType, needs, ids,
-                                                                               registered.projectConflicts, aNested );
+                                      MDW_RESULT read = MDW_RESULT::Ok();
+                                      bool       synced = MDW_SETUP::SyncPinnedRows(
+                                              aTable, libraryType, needs, ids, registered.projectConflicts, aNested,
+                                              MDW_LIBRARY_SOURCES::Get(), &read );
+
+                                      if( !read.IsOk() )
+                                          registered.read = read;
+
                                       countRows( aTable );
                                       return synced;
                                   } );
@@ -649,15 +757,28 @@ void reportConflicts( wxWindow* aParent, const MDW_ROWS_REGISTERED& aRegistered,
 
 void SetWrappedStatus( wxWindow* aDialog, wxStaticText* aStatus, const wxString& aText )
 {
-    // An empty status is hidden, so it leaves no blank line in the dialog
-    aStatus->Show( !aText.IsEmpty() );
+    constexpr int MAX_STATUS_LINES = 6;
 
-    // Measure before SetLabel, which resizes the text to fit an unwrapped label
+    const wxString text = MdwDisplayText( aText );
+
+    // An empty status is hidden, so it leaves no blank line in the dialog
+    aStatus->Show( !text.IsEmpty() );
+
+    if( text.IsEmpty() )
+        aStatus->UnsetToolTip();
+    else
+        aStatus->SetToolTip( text );
+
+    // Measure before SetLabelText, which resizes the text to fit an unwrapped label
     aDialog->Layout();
     int width = std::max( aStatus->GetSize().x, aDialog->FromDIP( 200 ) );
 
-    aStatus->SetLabel( aText );
-    aStatus->Wrap( width );
+    wxString wrapped = KIUI::WrapText( aStatus, text, width );
+
+    if( wrapped.Freq( '\n' ) + 1 > MAX_STATUS_LINES )
+        wrapped = wrapped.BeforeFirst( '\n' ) + wxS( "\n\u2026\n" ) + wrapped.AfterLast( '\n' );
+
+    aStatus->SetLabelText( wrapped );
     aDialog->Layout();
 
     wxSize best = aDialog->GetBestSize();
@@ -671,12 +792,7 @@ namespace
 
 std::optional<std::string> readFile( const wxString& aFile )
 {
-    std::ifstream in( ToFsPath( aFile ), std::ios::binary );
-
-    if( !in.is_open() )
-        return std::nullopt;
-
-    return std::string( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+    return MDW_ReadFile( ToFsPath( aFile ) );
 }
 
 
@@ -967,7 +1083,7 @@ MDW_LIBRARY_SYNC_RESULT syncWithMerge( wxWindow* aParent, KIWAY& aKiway, const M
         else if( std::all_of( answered.begin(), answered.end(),
                               []( const auto& aFile )
                               {
-                                  return readFile( aFile.first ) == aFile.second;
+                                  return MDW_FileHolds( ToFsPath( aFile.first ), aFile.second );
                               } ) )
         {
             // A failure that left the answered files alone replaced nothing, so their saved versions go too
@@ -1132,6 +1248,18 @@ MDW_RESULT updateLibrarySources( wxWindow* aParent, KIWAY& aKiway, PROJECT* aPro
                                  const std::vector<MDW_LIBRARY_SOURCE_CONFIG>& aSources,
                                  const std::vector<MDW_CONFLICT_RESOLUTION>&   aAnswered )
 {
+    MDW_RESULT read = MDW_RESULT::Ok();
+
+    // A source the unread file holds may be one asked for, and would be left out without a word
+    if( MDW_LIBRARY_SOURCES::TeamLibrariesEnabled() )
+        MDW_LIBRARY_SOURCES::Get().Sources( &read );
+
+    if( !read.IsOk() )
+    {
+        DisplayErrorMessage( aParent, MdwErrorText( read ) );
+        return read;
+    }
+
     if( aSources.empty() )
         return MDW_RESULT::Ok();
 
@@ -1191,7 +1319,16 @@ MDW_RESULT updateLibrarySources( wxWindow* aParent, KIWAY& aKiway, PROJECT* aPro
     }
 
     // A failed update may already have rewritten the index, so every source tried has its rows reconciled
-    reportConflicts( aParent, RegisterLibrarySourceRows( aParent, aKiway, aProject, aSources, filesChanged ), told );
+    MDW_ROWS_REGISTERED registered = RegisterLibrarySourceRows( aParent, aKiway, aProject, aSources, filesChanged );
+
+    reportConflicts( aParent, registered, told );
+
+    // Rows left as they were for a file that cannot be read are not up to date
+    if( !registered.read.IsOk() && updated.IsOk() )
+    {
+        DisplayErrorMessage( aParent, MdwErrorText( registered.read ) );
+        updated = registered.read;
+    }
 
     if( partsChanged )
         offerPlacedPartReview( aParent, aKiway );
@@ -1328,6 +1465,10 @@ std::optional<SET_UP_FAILURE> fetchSource( wxWindow* aParent, KIWAY& aKiway, PRO
 
     const MDW_ROWS_REGISTERED& registered = aReport.registered;
 
+    // Its rows wait for the unread file, and the source and copy stay for them
+    if( !registered.read.IsOk() )
+        return SET_UP_FAILURE{ MdwErrorText( registered.read ), false };
+
     // Every library name was taken, so the source would add nothing but its copy and a backend
     if( aAdded && registered.rows == 0 && !( registered.conflicts.empty() && registered.projectConflicts.empty() ) )
     {
@@ -1357,7 +1498,7 @@ std::optional<MDW_LIBRARY_SOURCE_CONFIG> sourceWithoutDialog( const MDW_LIBRARY_
     source.name = MDW_LIBRARY_SOURCES::NameFor( aRequirement );
     source.prefix = aRequirement.prefix;
 
-    const wxString realm = MDW_SETUP::Realm( wxEmptyString, source.locator );
+    const wxString realm = MDW_SETUP::Realm( wxEmptyString, source.backend_id, source.locator );
     const auto     backends = MDW_SETUP::Backends( MDW_CAPABILITY_GROUP::SHARED_LIBRARIES );
 
     const bool installed = std::any_of( backends.begin(), backends.end(),
@@ -1558,7 +1699,8 @@ MDW_OVERWRITE_ANSWER SettleOverwrittenPart( wxWindow* aParent, KIWAY& aKiway, PR
     SCOPED_SET_RESET running( MDW_LIBRARY_SOURCES::Get().LibrarySyncRunning(), true );
 
     MDW_LIBRARY_SOURCES&                     sources = MDW_LIBRARY_SOURCES::Get();
-    std::shared_ptr<const MDW_LIBRARY_COPY>  copy = sources.SharedCopy( aTarget.marker );
+    MDW_RESULT                               read = MDW_RESULT::Ok();
+    std::shared_ptr<const MDW_LIBRARY_COPY>  copy = sources.SharedCopy( aTarget.marker, &read );
     std::optional<MDW_LIBRARY_SOURCE_CONFIG> source = copy ? sources.Find( copy->source_id ) : std::nullopt;
     wxFileName                               file( aTarget.localPath );
     SCOPED_TEMP_PATH                         folder;
@@ -1572,6 +1714,10 @@ MDW_OVERWRITE_ANSWER SettleOverwrittenPart( wxWindow* aParent, KIWAY& aKiway, PR
                              aWhy );
         return MDW_OVERWRITE_ANSWER::CANCELLED;
     };
+
+    // The copy and source found may be another's while a source file cannot be read
+    if( !read.IsOk() )
+        return fail( MdwErrorText( read ) );
 
     if( !source || !file.MakeRelativeTo( copy->local_root ) || !folder.MakeDirectory( wxS( "kicad_libmerge_" ), 0700 ) )
         return fail( wxEmptyString );

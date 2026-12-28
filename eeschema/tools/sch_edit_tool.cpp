@@ -24,6 +24,7 @@
 #include <kiway.h>
 #include <tool/action_manager.h>
 #include <tool/picker_tool.h>
+#include <tools/ee_grid_helper.h>
 #include <tools/sch_edit_tool.h>
 #include <tools/sch_inspection_tool.h>
 #include <tools/sch_line_wire_bus_tool.h>
@@ -997,6 +998,86 @@ const std::vector<KICAD_T> SCH_EDIT_TOOL::SwappableItems = {
 };
 
 
+/// The selection with each group replaced by its members
+static SCH_SELECTION ungroupedSelection( const SCH_SELECTION& aSelection )
+{
+    SCH_SELECTION items;
+
+    for( EDA_ITEM* item : aSelection )
+    {
+        if( item->Type() != SCH_GROUP_T )
+        {
+            items.Add( item );
+            continue;
+        }
+
+        static_cast<SCH_GROUP*>( item )->RunOnChildren(
+                [&]( SCH_ITEM* aChild )
+                {
+                    if( aChild->Type() != SCH_GROUP_T )
+                        items.Add( aChild );
+                },
+                RECURSE_MODE::RECURSE );
+    }
+
+    return items;
+}
+
+
+/// The no-connects on every sheet of the selection, which have to follow their pins
+static std::map<SCH_SHEET_PIN*, SCH_NO_CONNECT*> sheetNoConnects( const SCH_SELECTION& aItems )
+{
+    std::map<SCH_SHEET_PIN*, SCH_NO_CONNECT*> noConnects;
+
+    for( EDA_ITEM* item : aItems )
+    {
+        if( item->Type() == SCH_SHEET_T )
+            noConnects.merge( static_cast<SCH_SHEET*>( item )->GetNoConnects() );
+    }
+
+    return noConnects;
+}
+
+
+/// Half step point near aCenter which keeps the items on grid when mirrored about it,
+/// or when turned about it in the direction of aTurnClockwise
+static VECTOR2I gridCenter( TOOL_MANAGER* aToolMgr, const SCH_SELECTION& aItems, const VECTOR2I& aCenter,
+                            std::optional<bool> aTurnClockwise = std::nullopt )
+{
+    SCH_SELECTION connectable;
+
+    for( EDA_ITEM* item : aItems )
+    {
+        if( static_cast<SCH_ITEM*>( item )->IsConnectable() )
+            connectable.Add( item );
+    }
+
+    // A coarser text or graphic grid must not take connections off theirs
+    EE_GRID_HELPER       grid( aToolMgr );
+    const SCH_SELECTION& gridItems = connectable.Empty() ? aItems : connectable;
+    VECTOR2D             halfGrid = grid.GetGridSize( grid.GetSelectionGrid( gridItems ) ) / 2.0;
+    VECTOR2I             origin = grid.GetOrigin();
+
+    // Ties to even round the same way after a quarter turn, so repeated turns do not walk
+    int x = static_cast<int>( std::nearbyint( ( aCenter.x - origin.x ) / halfGrid.x ) );
+    int y = static_cast<int>( std::nearbyint( ( aCenter.y - origin.y ) / halfGrid.y ) );
+
+    // A turn about the midpoint of a grid edge leaves items half a step off
+    if( aTurnClockwise && ( x + y ) % 2 != 0 )
+    {
+        // The side alternates so that turning again or turning back does not walk the items
+        int step = x % 2 == 0 ? 1 : -1;
+
+        if( *aTurnClockwise )
+            y += step;
+        else
+            x += step;
+    }
+
+    return origin + KiROUND( x * halfGrid.x, y * halfGrid.y );
+}
+
+
 int SCH_EDIT_TOOL::Rotate( const TOOL_EVENT& aEvent )
 {
     bool           clockwise = ( aEvent.Matches( SCH_ACTIONS::rotateCW.MakeEvent() ) );
@@ -1055,7 +1136,10 @@ int SCH_EDIT_TOOL::Rotate( const TOOL_EVENT& aEvent )
     if( head && head->IsMoving() )
         moving = true;
 
-    if( principalItemCount == 1 )
+    // A group has no anchor of its own, so it rotates like the items it holds
+    bool singleItem = principalItemCount == 1 && head->Type() != SCH_GROUP_T;
+
+    if( singleItem )
     {
         if( moving && selection.HasReferencePoint() )
             rotPoint = selection.GetReferencePoint();
@@ -1156,19 +1240,6 @@ int SCH_EDIT_TOOL::Rotate( const TOOL_EVENT& aEvent )
 
             break;
 
-        case SCH_GROUP_T:
-        {
-            // Rotate the group on itself. Groups do not have an anchor point.
-            SCH_GROUP* group = static_cast<SCH_GROUP*>( head );
-            rotPoint = m_frame->GetNearestHalfGridPosition( group->GetPosition() );
-
-            group->Rotate( rotPoint, !clockwise );
-
-            group->Move( rotPoint - m_frame->GetNearestHalfGridPosition( group->GetPosition() ) );
-
-            break;
-        }
-
         case SCH_TABLE_T:
         {
             // Rotate the table on itself. Tables do not have an anchor point.
@@ -1196,7 +1267,7 @@ int SCH_EDIT_TOOL::Rotate( const TOOL_EVENT& aEvent )
 
             noConnects = sheet->GetNoConnects();
 
-            rotPoint = m_frame->GetNearestHalfGridPosition( sheet->GetRotationCenter() );
+            rotPoint = gridCenter( m_toolMgr, selection, sheet->GetRotationCenter(), clockwise );
             sheet->Rotate( rotPoint, !clockwise );
 
             break;
@@ -1210,10 +1281,14 @@ int SCH_EDIT_TOOL::Rotate( const TOOL_EVENT& aEvent )
     }
     else
     {
+        SCH_SELECTION members = ungroupedSelection( selection );
+
         if( moving && selection.HasReferencePoint() )
             rotPoint = selection.GetReferencePoint();
         else
-            rotPoint = m_frame->GetNearestHalfGridPosition( selection.GetCenter() );
+            rotPoint = gridCenter( m_toolMgr, members, members.GetCenter(), clockwise );
+
+        noConnects = sheetNoConnects( members );
     }
 
     for( EDA_ITEM* edaItem : selection )
@@ -1222,7 +1297,7 @@ int SCH_EDIT_TOOL::Rotate( const TOOL_EVENT& aEvent )
 
         // We've already rotated the user selected item if there was only one.  We're just
         // here to rotate the ends of wires that were attached to it.
-        if( principalItemCount == 1 && !item->HasFlag( SELECTED_BY_DRAG ) )
+        if( singleItem && !item->HasFlag( SELECTED_BY_DRAG ) )
             continue;
 
         if( !moving )
@@ -1268,23 +1343,9 @@ int SCH_EDIT_TOOL::Rotate( const TOOL_EVENT& aEvent )
                 static_cast<SCH_ITEM*>( field->GetParent() )->SetFieldsAutoplaced( AUTOPLACE_NONE );
             }
         }
-        else if( item->Type() == SCH_TABLE_T )
-        {
-            SCH_TABLE* table = static_cast<SCH_TABLE*>( item );
-            VECTOR2I   beforeCenter = table->GetCenter();
-
-            table->Rotate( rotPoint, !clockwise );
-            RotatePoint( beforeCenter, rotPoint, clockwise ? -ANGLE_90 : ANGLE_90 );
-
-            table->Move( beforeCenter - table->GetCenter() );
-        }
         else if( item->Type() == SCH_SHEET_T )
         {
-            SCH_SHEET* sheet = static_cast<SCH_SHEET*>( item );
-
-            noConnects = sheet->GetNoConnects();
-
-            sheet->Rotate( rotPoint, !clockwise );
+            static_cast<SCH_SHEET*>( item )->Rotate( rotPoint, !clockwise );
         }
         else
         {
@@ -1374,7 +1435,7 @@ int SCH_EDIT_TOOL::Mirror( const TOOL_EVENT& aEvent )
     if( !commit )
         commit = &localCommit;
 
-    if( selection.GetSize() == 1 )
+    if( selection.GetSize() == 1 && item->Type() != SCH_GROUP_T )
     {
         if( !moving )
             commit->Modify( item, screen, RECURSE_MODE::RECURSE );
@@ -1454,7 +1515,7 @@ int SCH_EDIT_TOOL::Mirror( const TOOL_EVENT& aEvent )
             noConnects = sheet->GetNoConnects();
 
             // Mirror the sheet on itself. Sheets do not have a anchor point.
-            VECTOR2I mirrorPoint = m_frame->GetNearestHalfGridPosition( sheet->GetBoundingBox().Centre() );
+            VECTOR2I mirrorPoint = gridCenter( m_toolMgr, selection, sheet->GetBoundingBox().Centre() );
 
             if( vertical )
                 sheet->MirrorVertically( mirrorPoint.y );
@@ -1478,9 +1539,18 @@ int SCH_EDIT_TOOL::Mirror( const TOOL_EVENT& aEvent )
         connections = item->IsConnectable();
         m_frame->UpdateItem( item, false, true );
     }
-    else if( selection.GetSize() > 1 )
+    else
     {
-        VECTOR2I mirrorPoint = m_frame->GetNearestHalfGridPosition( selection.GetCenter() );
+        SCH_SELECTION members = ungroupedSelection( selection );
+        VECTOR2I      mirrorPoint;
+
+        // A grabbed group stays on the cursor
+        if( moving && selection.HasReferencePoint() && selection.HasType( SCH_GROUP_T ) )
+            mirrorPoint = selection.GetReferencePoint();
+        else
+            mirrorPoint = gridCenter( m_toolMgr, members, members.GetCenter() );
+
+        noConnects = sheetNoConnects( members );
 
         for( EDA_ITEM* edaItem : selection )
         {
@@ -1528,9 +1598,6 @@ int SCH_EDIT_TOOL::Mirror( const TOOL_EVENT& aEvent )
             {
                 SCH_SHEET* sheet = static_cast<SCH_SHEET*>( item );
 
-                for( const auto& [pin, noConnect] : sheet->GetNoConnects() )
-                    noConnects[pin] = noConnect;
-
                 if( vertical )
                     sheet->MirrorVertically( mirrorPoint.y );
                 else
@@ -1548,8 +1615,17 @@ int SCH_EDIT_TOOL::Mirror( const TOOL_EVENT& aEvent )
                 item->SetFieldsAutoplaced( AUTOPLACE_NONE );
             }
 
-            connections |= item->IsConnectable();
             m_frame->UpdateItem( item, false, true );
+        }
+
+        for( EDA_ITEM* member : members )
+        {
+            SCH_ITEM* schItem = static_cast<SCH_ITEM*>( member );
+
+            // A group does not pass this on to its members
+            schItem->SetFieldsAutoplaced( AUTOPLACE_NONE );
+
+            connections |= schItem->IsConnectable();
         }
     }
 
@@ -2296,7 +2372,7 @@ int SCH_EDIT_TOOL::RepeatDrawItem( const TOOL_EVENT& aEvent )
             SCH_SHEET_PATH* currentSheet = &m_frame->GetCurrentSheet();
             SCH_SHEET*      sheet = static_cast<SCH_SHEET*>( newItem );
 
-            if( m_frame->CheckSheetForRecursion( sheet, currentSheet ) )
+            if( sheet->HasSchematicFile() && m_frame->CheckSheetForRecursion( sheet, currentSheet ) )
             {
                 // Clear out the filename so that the user can pick a new one
                 const wxString originalFileName = sheet->GetFileName();
@@ -3453,6 +3529,10 @@ int SCH_EDIT_TOOL::ChangeTextType( const TOOL_EVENT& aEvent )
                             return local_txt;
                     };
 
+            SCH_COLLECTOR collector;
+            collector.Collect( m_frame->GetScreen(), { SCH_PIN_T, SCH_SHEET_PIN_T }, item->GetPosition() );
+            bool connectedToPin = collector.GetCount() > 0;
+
             switch( convertTo )
             {
             case SCH_LABEL_T:
@@ -3464,7 +3544,8 @@ int SCH_EDIT_TOOL::ChangeTextType( const TOOL_EVENT& aEvent )
                 new_label->SetSpinStyle( spinStyle );
                 new_label->SetHyperlink( href );
 
-                if( item->Type() == SCH_GLOBAL_LABEL_T || item->Type() == SCH_HIER_LABEL_T )
+                if( ( item->Type() == SCH_GLOBAL_LABEL_T || item->Type() == SCH_HIER_LABEL_T )
+                    && !connectedToPin )
                 {
                     if( static_cast<SCH_LABEL_BASE*>( item )->GetSpinStyle() == SPIN_STYLE::SPIN::UP )
                         new_label->MirrorVertically( position.y );
@@ -3489,7 +3570,7 @@ int SCH_EDIT_TOOL::ChangeTextType( const TOOL_EVENT& aEvent )
                 new_label->SetSpinStyle( spinStyle );
                 new_label->SetHyperlink( href );
 
-                if( item->Type() == SCH_LABEL_T )
+                if( item->Type() == SCH_LABEL_T && !connectedToPin )
                 {
                     if( static_cast<SCH_LABEL_BASE*>( item )->GetSpinStyle() == SPIN_STYLE::SPIN::UP )
                         new_label->MirrorVertically( position.y );
@@ -3514,7 +3595,7 @@ int SCH_EDIT_TOOL::ChangeTextType( const TOOL_EVENT& aEvent )
                 new_label->SetSpinStyle( spinStyle );
                 new_label->SetHyperlink( href );
 
-                if( item->Type() == SCH_LABEL_T )
+                if( item->Type() == SCH_LABEL_T && !connectedToPin )
                 {
                     if( static_cast<SCH_LABEL_BASE*>( item )->GetSpinStyle() == SPIN_STYLE::SPIN::UP )
                         new_label->MirrorVertically( position.y );
@@ -3653,15 +3734,23 @@ int SCH_EDIT_TOOL::ChangeTextType( const TOOL_EVENT& aEvent )
                                } );
             }
 
-            if( selected )
-                m_toolMgr->RunAction<EDA_ITEM*>( ACTIONS::unselectItem, item );
-
             m_frame->RemoveFromScreen( item, m_frame->GetScreen() );
 
             if( commit->GetStatus( item, m_frame->GetScreen() ) == CHT_ADD )
+            {
+                if( selected )
+                    m_toolMgr->RunAction<EDA_ITEM*>( ACTIONS::unselectItem, item );
+
                 commit->Unstage( item, m_frame->GetScreen() );
+            }
             else
+            {
                 commit->Removed( item, m_frame->GetScreen() );
+
+                // Removed() restores pre-edit flags, selection included
+                if( selected )
+                    m_toolMgr->RunAction<EDA_ITEM*>( ACTIONS::unselectItem, item );
+            }
 
             m_frame->AddToScreen( newtext, m_frame->GetScreen() );
             commit->Added( newtext, m_frame->GetScreen() );
@@ -3807,6 +3896,13 @@ int SCH_EDIT_TOOL::EditPageNumber( const TOOL_EVENT& aEvent )
         return 0;
 
     SCH_SHEET* sheet = (SCH_SHEET*) selection.Front();
+
+    if( sheet && !sheet->HasSchematicFile() )
+    {
+        m_frame->ShowInfoBarMsg( _( "This sheet has no schematic file. Set a file name before "
+                                    "setting its page number." ) );
+        return 0;
+    }
 
     SCH_SHEET_PATH instance = m_frame->GetCurrentSheet();
 

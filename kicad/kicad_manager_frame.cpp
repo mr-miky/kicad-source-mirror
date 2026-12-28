@@ -25,6 +25,7 @@
 #include "project_tree.h"
 #include "project_tree_item.h"
 #include "project_tree_pane.h"
+#include "schematic_hierarchy.h"
 #include <dialogs/dialog_git_mr_review.h>
 #include <widgets/git_commit_pane.h>
 #include "local_history_pane.h"
@@ -49,6 +50,7 @@
 #include <gestfich.h>
 #include <kiplatform/app.h>
 #include <kiplatform/environment.h>
+#include <kiplatform/io.h>
 #include <kiplatform/ui.h>
 #include <kiplatform/policy.h>
 #include <build_version.h>
@@ -413,9 +415,8 @@ KICAD_MANAGER_FRAME::~KICAD_MANAGER_FRAME()
     if( m_pcm )
         m_pcm->StopBackgroundUpdate();
 
-    // Stop update manager before tearing down the AUI framework. The update
-    // task runs on the thread pool and may call CallAfter on this frame, so it
-    // must complete before we uninitialize AUI or destroy child windows.
+    // Stop update manager before tearing down the AUI framework.  Its task can call CallAfter
+    // on this frame, so it must complete before we uninitialize AUI or destroy child windows
     m_updateManager.reset();
 
     delete m_actions;
@@ -466,8 +467,7 @@ void KICAD_MANAGER_FRAME::onNotebookPageCloseRequest( wxAuiNotebookEvent& evt )
 }
 
 
-wxStatusBar* KICAD_MANAGER_FRAME::OnCreateStatusBar( int number, long style, wxWindowID id,
-                                                     const wxString& name )
+wxStatusBar* KICAD_MANAGER_FRAME::OnCreateStatusBar( int number, long style, wxWindowID id, const wxString& name )
 {
     KISTATUSBAR* sb = new KISTATUSBAR( number, this, id,
                                        static_cast<KISTATUSBAR::STYLE_FLAGS>( KISTATUSBAR::NOTIFICATION_ICON
@@ -514,27 +514,28 @@ void KICAD_MANAGER_FRAME::CreatePCM()
     m_pcm = std::make_shared<PLUGIN_CONTENT_MANAGER>(
             [this]( int aUpdateCount )
             {
-                if( Pgm().m_Quitting )
-                    return;
-
-                m_pcmUpdateCount = aUpdateCount;
-
-                if( aUpdateCount > 0 )
-                {
-                    Pgm().GetNotificationsManager().CreateOrUpdate(
-                            wxS( "pcm" ),
-                            _( "PCM Updates Available" ),
-                            wxString::Format( _( "%d package update(s) available" ), aUpdateCount ),
-                            wxT( "" ) );
-                }
-                else
-                {
-                    Pgm().GetNotificationsManager().Remove( wxS( "pcm" ) );
-                }
-
+                // Runs on the update thread so the widget updates go to the UI thread
                 CallAfter(
-                        [this]()
+                        [this, aUpdateCount]()
                         {
+                            if( Pgm().m_Quitting )
+                                return;
+
+                            m_pcmUpdateCount = aUpdateCount;
+
+                            if( aUpdateCount > 0 )
+                            {
+                                Pgm().GetNotificationsManager().CreateOrUpdate(
+                                        wxS( "pcm" ),
+                                        _( "PCM Updates Available" ),
+                                        wxString::Format( _( "%d package update(s) available" ), aUpdateCount ),
+                                        wxT( "" ) );
+                            }
+                            else
+                            {
+                                Pgm().GetNotificationsManager().Remove( wxS( "pcm" ) );
+                            }
+
                             updatePcmButtonBadge();
                         } );
             });
@@ -667,10 +668,21 @@ const wxString KICAD_MANAGER_FRAME::GetProjectFileName() const
 
 const wxString KICAD_MANAGER_FRAME::SchFileName()
 {
-   wxFileName   fn( GetProjectFileName() );
+    const wxString projectFile = GetProjectFileName();
+    wxFileName     fn( projectFile );
 
-   fn.SetExt( FILEEXT::KiCadSchematicFileExtension );
-   return fn.GetFullPath();
+    fn.SetExt( FILEEXT::KiCadSchematicFileExtension );
+
+    // A multi-root project need not name a sheet after itself, so its list says where to start
+    if( !projectFile.IsEmpty() )
+    {
+        wxString firstSheet = Prj().GetProjectFile().FirstExistingTopLevelSheetFile();
+
+        if( !firstSheet.IsEmpty() )
+            return firstSheet;
+    }
+
+    return fn.GetFullPath();
 }
 
 
@@ -1267,9 +1279,15 @@ void KICAD_MANAGER_FRAME::CreateNewProject( const wxFileName& aProjectFileName, 
             wxFileName destFileName( aProjectFileName );
             destFileName.SetExt( FILEEXT::ProjectFileExtension );
 
+            const wxString dest = destFileName.GetFullPath();
+
             // Without the template, the full write below creates the file from defaults
-            if( wxFileName::FileExists( srcFileName ) && !wxCopyFile( srcFileName, destFileName.GetFullPath() ) )
-                wxRemoveFile( destFileName.GetFullPath() );
+            // wxCopyFile keeps the source mode, so a read-only install would give a read-only project
+            if( wxFileName::FileExists( srcFileName )
+                && ( !wxCopyFile( srcFileName, dest ) || !KIPLATFORM::IO::MakeWriteable( dest ) ) )
+            {
+                wxRemoveFile( dest );
+            }
         }
     }
 
@@ -1374,12 +1392,12 @@ void KICAD_MANAGER_FRAME::OnCompareProjectBranches( wxCommandEvent& event )
     // libgit2 is not safe for concurrent use of one repository, so read the refs under the git
     // action lock. If a background operation holds it, fall back to HEAD.
     if( KIGIT::ACTION_LOCK lock = gitCommon->TryLockActionLocal(); lock.owns_lock() )
-        refs = KIGIT::CompareBranchRefs( repo );
+        refs = KIGIT::CompareBranchRefs( *gitCommon );
 
     if( refs.empty() )
         refs.push_back( wxS( "HEAD" ) );
 
-    DIALOG_GIT_MR_REVIEW dlg( this, gitCommon.get(), refs );
+    DIALOG_GIT_MR_REVIEW dlg( this, gitCommon, refs );
     dlg.ShowModal();
 }
 
@@ -1827,56 +1845,6 @@ bool KICAD_MANAGER_FRAME::OpenLibraryPart( FRAME_T aEditor, const LIB_ID& aId )
 }
 
 
-/**
- * Scan a schematic file hierarchy to collect all sheet file paths.
- *
- * This performs a lightweight text scan of schematic files to find sheet references
- * without fully loading the schematic. Used to determine if a file is part of the
- * project hierarchy before deciding how to open it.
- *
- * @param aRootSchematic Full path to the root schematic file
- * @param aSheetFiles Set to populate with all schematic file paths in the hierarchy
- */
-static void ScanSchematicHierarchy( const wxString& aRootSchematic,
-                                    std::set<wxString>& aSheetFiles )
-{
-    if( aSheetFiles.count( aRootSchematic ) )
-        return;
-
-    aSheetFiles.insert( aRootSchematic );
-
-    wxTextFile file;
-
-    if( !file.Open( aRootSchematic ) )
-        return;
-
-    wxFileName rootFn( aRootSchematic );
-    wxString   rootDir = rootFn.GetPath();
-
-    // Look for: (property "Sheetfile" "filename.kicad_sch"
-    wxRegEx sheetfileRe( "\\(property\\s+\"Sheetfile\"\\s+\"([^\"]+)\"" );
-
-    for( wxString line = file.GetFirstLine(); !file.Eof(); line = file.GetNextLine() )
-    {
-        if( sheetfileRe.Matches( line ) )
-        {
-            wxString sheetFile = sheetfileRe.GetMatch( line, 1 );
-
-            // Resolve relative path
-            wxFileName sheetFn( sheetFile );
-
-            if( !sheetFn.IsAbsolute() )
-                sheetFn.MakeAbsolute( rootDir );
-
-            wxString fullPath = sheetFn.GetFullPath();
-
-            if( wxFileExists( fullPath ) )
-                ScanSchematicHierarchy( fullPath, aSheetFiles );
-        }
-    }
-}
-
-
 void KICAD_MANAGER_FRAME::OpenProjectTreeFile( const wxString& aPath, TREE_FILE_TYPE aType )
 {
     wxString      fullFileName = aPath;
@@ -1909,7 +1877,7 @@ void KICAD_MANAGER_FRAME::OpenProjectTreeFile( const wxString& aPath, TREE_FILE_
             std::set<wxString> hierarchyFiles;
 
             if( !rootSchematic.IsEmpty() && wxFileExists( rootSchematic ) )
-                ScanSchematicHierarchy( rootSchematic, hierarchyFiles );
+                SCH_HIERARCHY::Scan( rootSchematic, hierarchyFiles );
 
             // Flat designs keep every page in its own top-level sheet file
             for( const TOP_LEVEL_SHEET_INFO& info : Prj().GetProjectFile().GetTopLevelSheets() )
@@ -1918,10 +1886,10 @@ void KICAD_MANAGER_FRAME::OpenProjectTreeFile( const wxString& aPath, TREE_FILE_
                 topSheet.MakeAbsolute( Prj().GetProjectPath() );
 
                 if( topSheet.FileExists() )
-                    ScanSchematicHierarchy( topSheet.GetFullPath(), hierarchyFiles );
+                    SCH_HIERARCHY::Scan( topSheet.GetFullPath(), hierarchyFiles );
             }
 
-            bool isInHierarchy = hierarchyFiles.count( fullFileName ) > 0;
+            bool isInHierarchy = hierarchyFiles.count( SCH_HIERARCHY::PathKey( fullFileName ) ) > 0;
 
             if( isInHierarchy )
             {

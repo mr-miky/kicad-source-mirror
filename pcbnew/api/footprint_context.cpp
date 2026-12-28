@@ -19,7 +19,10 @@
 
 #include <api/footprint_context.h>
 
+#include <footprint.h>
 #include <footprint_edit_frame.h>
+#include <footprint_library_adapter.h>
+#include <project_pcb.h>
 #include <widgets/mdw_member_index.h>
 
 
@@ -61,14 +64,45 @@ public:
         return m_frame->GetLoadedFPID();
     }
 
+    bool IsContentModified() const override
+    {
+        return m_frame->IsContentModified();
+    }
+
+    void SetContentModified( bool aModified = true ) override
+    {
+        if( aModified )
+        {
+            if( m_frame->GetScreen() )
+                m_frame->GetScreen()->SetContentModified( true );
+        }
+        else
+        {
+            m_frame->ClearModify();
+        }
+    }
+
     bool SaveFootprint( FOOTPRINT* aFootprint ) override
     {
         MDW_SILENT_SAVE silent;
         return m_frame->SaveFootprint( aFootprint );
     }
 
-    bool SaveFootprintInLibrary( FOOTPRINT* aFootprint, const wxString& aLibraryName ) override
+    bool SaveFootprintInLibrary( FOOTPRINT* aFootprint, const wxString& aLibraryName,
+                                 bool aOverwrite = true ) override
     {
+        if( !aOverwrite )
+        {
+            PROJECT* project = &m_frame->Prj();
+            FOOTPRINT_LIBRARY_ADAPTER* adapter = PROJECT_PCB::FootprintLibAdapter( project );
+
+            if( adapter->FootprintExists( aLibraryName,
+                                          aFootprint->GetFPID().GetUniStringLibItemName() ) )
+            {
+                return false;
+            }
+        }
+
         MDW_SILENT_SAVE silent;
         return m_frame->SaveFootprintInLibrary( aFootprint, aLibraryName );
     }

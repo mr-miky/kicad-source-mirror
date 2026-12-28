@@ -21,6 +21,7 @@
 
 #include <common.h>
 #include <eeschema_settings.h>
+#include <env_paths.h>
 #include <io/io_mgr.h>
 #include <lib_symbol.h>
 #include <libraries/library_manager.h>
@@ -48,14 +49,6 @@ wxString SanitizeRemoteFileComponent( const wxString& aValue, const wxString& aD
     if( result.IsEmpty() )
         result = aDefault;
 
-    for( size_t i = 0; i < result.length(); ++i )
-    {
-        const wxUniChar ch = result[i];
-
-        if( !( wxIsalnum( ch ) || ch == '_' || ch == '-' || ch == '.' ) )
-            result[i] = '_';
-    }
-
     return aLower ? result.Lower() : result;
 }
 
@@ -68,7 +61,7 @@ wxString RemoteLibraryPrefix()
     if( prefix.IsEmpty() )
         prefix = REMOTE_PROVIDER_SETTINGS::DefaultLibraryPrefix();
 
-    return SanitizeRemoteFileComponent( prefix, wxS( "remote" ), true );
+    return LIB_ID::FixIllegalLibItemChars( SanitizeRemoteFileComponent( prefix, wxS( "remote" ), true ) );
 }
 
 
@@ -162,7 +155,9 @@ bool EnsureRemoteLibraryEntry( LIBRARY_TABLE_TYPE aTableType, const wxFileName& 
     }
 
     LIBRARY_TABLE* table = *tableOpt;
-    const wxString fullPath = aLibraryPath.GetFullPath();
+
+    // No user variables, which could pin a project row to this checkout
+    const wxString fullPath = NormalizePath( aLibraryPath, nullptr, aGlobalTable ? nullptr : &manager.Project() );
 
     if( table->HasRow( aNickname ) )
     {
@@ -360,8 +355,8 @@ LIB_ID BuildRemoteLibId( const wxString& aResolvedLibrary, const wxString& aReso
         itemName = itemName.BeforeLast( '.' );
 
     LIB_ID id;
-    id.SetLibNickname( nickname );
-    id.SetLibItemName( itemName );
+    id.SetLibNickname( LIB_ID::FixIllegalLibNicknameChars( nickname ) );
+    id.SetLibItemName( LIB_ID::FixIllegalLibItemChars( itemName ) );
     return id;
 }
 

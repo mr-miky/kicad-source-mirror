@@ -1546,7 +1546,7 @@ SCH_FIELD* SCH_IO_KICAD_SEXPR_PARSER::parseProperty( std::unique_ptr<LIB_SYMBOL>
 
         while( tokenizer.HasMoreTokens() )
         {
-            wxString curr_token = UnescapeString( tokenizer.GetNextToken() );
+            wxString curr_token = UnescapeString( tokenizer.GetNextToken(), CTX_NO_SPACE );
             filters.Add( curr_token );
         }
 
@@ -2363,6 +2363,8 @@ SCH_SHAPE* SCH_IO_KICAD_SEXPR_PARSER::parseSymbolPolyLine()
             outline.SetPoint( outline.PointCount() - 1, outline.CPoint( 0 ) );
         }
     }
+
+    poly->NormalizeClosedPolygon();
 
     return poly.release();
 }
@@ -4055,9 +4057,10 @@ SCH_SYMBOL* SCH_IO_KICAD_SEXPR_PARSER::parseSchematicSymbol()
                                     Expecting( "dnp, exclude_from_sim, field, in_bom, in_pos_files, name, "
                                                "on_board, pin_map_override, or symbol_override" );
                                 }
-
-                                instance.m_Variants[variant.m_Name] = variant;
                             }
+
+                            if( !variant.m_Name.IsEmpty() )
+                                instance.m_Variants[variant.m_Name] = variant;
 
                             break;
                         }
@@ -4596,9 +4599,10 @@ SCH_SHEET* SCH_IO_KICAD_SEXPR_PARSER::parseSheet()
                                 default:
                                     Expecting( "dnp, exclude_from_sim, field, in_bom, in_pos_files, name, or on_board" );
                                 }
-
-                                instance.m_Variants[variant.m_Name] = variant;
                             }
+
+                            if( !variant.m_Name.IsEmpty() )
+                                instance.m_Variants[variant.m_Name] = variant;
 
                             break;
                         }
@@ -4923,6 +4927,8 @@ SCH_SHAPE* SCH_IO_KICAD_SEXPR_PARSER::parseSchPolyLine()
             outline.SetPoint( outline.PointCount() - 1, outline.CPoint( 0 ) );
         }
     }
+
+    polyline->NormalizeClosedPolygon();
 
     return polyline.release();
 }

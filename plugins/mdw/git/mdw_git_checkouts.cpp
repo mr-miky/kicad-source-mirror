@@ -205,14 +205,14 @@ bool MDW_GIT_CHECKOUTS::dropRefIf( const std::string& aRef, const std::string& a
 }
 
 
-std::optional<kiapi::workspace::WorkspaceError> MDW_GIT_CHECKOUTS::CredentialFailure() const
+std::optional<kicad::mdw::WorkspaceError> MDW_GIT_CHECKOUTS::CredentialFailure() const
 {
     switch( m_last.code() )
     {
-    case kiapi::workspace::WE_NOT_AUTHENTICATED:
-    case kiapi::workspace::WE_AUTH_FAILED:
-    case kiapi::workspace::WE_UNTRUSTED_HOST:
-    case kiapi::workspace::WE_PERMISSION_DENIED: return m_last;
+    case kicad::mdw::WE_NOT_AUTHENTICATED:
+    case kicad::mdw::WE_AUTH_FAILED:
+    case kicad::mdw::WE_UNTRUSTED_HOST:
+    case kicad::mdw::WE_PERMISSION_DENIED: return m_last;
     default: return std::nullopt;
     }
 }
@@ -237,7 +237,7 @@ std::vector<std::string> MDW_GIT_CHECKOUTS::refspecs( const std::vector<std::str
 }
 
 
-kiapi::workspace::WorkspaceError MDW_GIT_CHECKOUTS::transfer( git_repository*                 aRepo,
+kicad::mdw::WorkspaceError MDW_GIT_CHECKOUTS::transfer( git_repository*                 aRepo,
                                                               const std::vector<std::string>& aRefspecs )
 {
     std::vector<wxString> refspecs;
@@ -247,7 +247,7 @@ kiapi::workspace::WorkspaceError MDW_GIT_CHECKOUTS::transfer( git_repository*   
         refspecs.push_back( wxString::FromUTF8( refspec ) );
 
     // Nothing reads a claims fetch's FETCH_HEAD, and a poll would rewrite it every pass
-    kiapi::workspace::WorkspaceError fetched =
+    kicad::mdw::WorkspaceError fetched =
             m_remote.Transfer( aRepo, m_remoteName,
                                [&]( KIGIT::REMOTE_TRANSPORT& aTransport )
                                {
@@ -258,7 +258,7 @@ kiapi::workspace::WorkspaceError MDW_GIT_CHECKOUTS::transfer( git_repository*   
 
     // Another git operation writing the same refs says nothing of the remote
     if( locked )
-        return MdwFail( kiapi::workspace::WE_BUSY, "Another git operation holds the claim refs" );
+        return MdwFail( kicad::mdw::WE_BUSY, "Another git operation holds the claim refs" );
 
     return fetched;
 }
@@ -267,7 +267,7 @@ kiapi::workspace::WorkspaceError MDW_GIT_CHECKOUTS::transfer( git_repository*   
 MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::Refresh( const std::vector<std::string>& aMirrors )
 {
     std::map<std::string, MDW_GIT_CLAIM> before = snapshot();
-    kiapi::workspace::WorkspaceError     fetched;
+    kicad::mdw::WorkspaceError     fetched;
 
     ++m_moves;
 
@@ -276,7 +276,7 @@ MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::Refresh( const std::vector<std::str
                           [&]()
                           {
                               fetched = transfer( m_repo, refspecs( aMirrors ) );
-                              return fetched.code() == kiapi::workspace::WE_BUSY ? GIT_ELOCKED : GIT_OK;
+                              return fetched.code() == kicad::mdw::WE_BUSY ? GIT_ELOCKED : GIT_OK;
                           } );
 
     return adopt( fetched, before );
@@ -327,7 +327,7 @@ MDW_GIT_CHECKOUTS::STAGE MDW_GIT_CHECKOUTS::Stage( const std::vector<std::string
 }
 
 
-kiapi::workspace::WorkspaceError MDW_GIT_CHECKOUTS::Fetch( git_repository* aRepo, STAGE& aStage )
+kicad::mdw::WorkspaceError MDW_GIT_CHECKOUTS::Fetch( git_repository* aRepo, STAGE& aStage )
 {
     std::vector<wxString>        refspecs;
     std::map<wxString, wxString> advertised;
@@ -335,7 +335,7 @@ kiapi::workspace::WorkspaceError MDW_GIT_CHECKOUTS::Fetch( git_repository* aRepo
     for( const auto& [source, target] : aStage.prefixes )
         refspecs.push_back( wxString::FromUTF8( "+" + source + "*:" + target + "*" ) );
 
-    kiapi::workspace::WorkspaceError fetched =
+    kicad::mdw::WorkspaceError fetched =
             m_remote.Transfer( aRepo, m_remoteName,
                                [&]( KIGIT::REMOTE_TRANSPORT& aTransport )
                                {
@@ -357,13 +357,13 @@ kiapi::workspace::WorkspaceError MDW_GIT_CHECKOUTS::Fetch( git_repository* aRepo
 }
 
 
-MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::Apply( const kiapi::workspace::WorkspaceError& aFetched,
+MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::Apply( const kicad::mdw::WorkspaceError& aFetched,
                                                     const STAGE&                            aStage )
 {
     std::map<std::string, MDW_GIT_CLAIM> before = snapshot();
 
     // A request fetched since Stage(), and a claim released in between must not come back
-    if( aFetched.code() == kiapi::workspace::WE_OK && aStage.moves == m_moves )
+    if( aFetched.code() == kicad::mdw::WE_OK && aStage.moves == m_moves )
     {
         // Compared with what Stage() read, so a quiet pass writes nothing and a ref moved meanwhile is never undone
         for( const auto& [target, oid] : aStage.remote )
@@ -389,19 +389,19 @@ MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::Apply( const kiapi::workspace::Work
 }
 
 
-MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::adopt( const kiapi::workspace::WorkspaceError&     aFetched,
+MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::adopt( const kicad::mdw::WorkspaceError&     aFetched,
                                                     const std::map<std::string, MDW_GIT_CLAIM>& aBefore )
 {
     m_last = aFetched;
 
-    if( m_last.code() != kiapi::workspace::WE_OK )
+    if( m_last.code() != kicad::mdw::WE_OK )
     {
         m_error = m_last.message();
 
-        if( m_last.code() == kiapi::workspace::WE_BUSY )
+        if( m_last.code() == kicad::mdw::WE_BUSY )
             return RESULT::BUSY;
 
-        return m_last.code() == kiapi::workspace::WE_CANCELLED ? RESULT::CANCELLED : RESULT::NETWORK;
+        return m_last.code() == kicad::mdw::WE_CANCELLED ? RESULT::CANCELLED : RESULT::NETWORK;
     }
 
     if( !m_changeObserver )
@@ -548,7 +548,7 @@ MDW_GIT_HOLDER MdwGitHolder( const GIT_IDENTITY& aAuthor, const std::string& aUs
 
 
 MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::Take( const std::string& aItemId, const MDW_GIT_HOLDER& aHolder,
-                                                   std::string* aCreated )
+                                                   std::string* aCreated, std::optional<MDW_GIT_CLAIM>* aTaken )
 {
     m_holder.reset();
 
@@ -557,12 +557,12 @@ MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::Take( const std::string& aItemId, c
     if( !lock )
         return RESULT::BUSY;
 
-    return take( aItemId, aHolder, aCreated );
+    return take( aItemId, aHolder, aCreated, aTaken );
 }
 
 
 MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::take( const std::string& aItemId, const MDW_GIT_HOLDER& aHolder,
-                                                   std::string* aCreated )
+                                                   std::string* aCreated, std::optional<MDW_GIT_CLAIM>* aTaken )
 {
     if( RESULT fetched = Refresh(); fetched != RESULT::OK )
         return fetched;
@@ -570,7 +570,12 @@ MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::take( const std::string& aItemId, c
     std::optional<MDW_GIT_CLAIM> held = Find( aItemId );
 
     if( held && held->mine )
+    {
+        if( aTaken )
+            *aTaken = held;
+
         return RESULT::OK;
+    }
 
     if( held )
     {
@@ -580,11 +585,13 @@ MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::take( const std::string& aItemId, c
         return RESULT::HELD_BY_OTHER;
     }
 
+    const std::int64_t since = static_cast<std::int64_t>( std::time( nullptr ) );
+
     nlohmann::json record = { { "owner", aHolder.owner },
                               { "user", aHolder.user },
                               { "email", aHolder.email },
                               { "host", wxGetHostName().utf8_string() },
-                              { "since", static_cast<std::int64_t>( std::time( nullptr ) ) },
+                              { "since", since },
                               { "item_id", aItemId },
                               { "token", MdwRandomToken() } };
 
@@ -627,6 +634,15 @@ MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::take( const std::string& aItemId, c
 
         if( aCreated )
             *aCreated = oid;
+
+        // As read() would find it, but from what was pushed, since the tracking ref write above may have failed
+        if( aTaken )
+        {
+            *aTaken = MDW_GIT_CLAIM{
+                oid, aItemId, MdwValidUtf8( aHolder.owner ), MdwValidUtf8( holder ), MdwValidUtf8( aHolder.email ),
+                since, true
+            };
+        }
 
         return RESULT::OK;
     }
@@ -740,7 +756,7 @@ MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::give( const std::string& aItemId, c
 
         std::optional<std::string> created = GetGitBackend()->CreateRecordCommit(
                 m_repo,
-                MdwGitRecordMessage( by + " released " + held->user + "'s claim on " + MdwGitBaseName( aItemId ),
+                MdwGitRecordMessage( by + " cleared " + held->user + "'s claim on " + MdwGitBaseName( aItemId ),
                                      aForced->reason, record ),
                 by, aForced->email.empty() ? "local" : aForced->email );
 
@@ -770,7 +786,7 @@ MDW_GIT_CHECKOUTS::RESULT MDW_GIT_CHECKOUTS::give( const std::string& aItemId, c
         // The record follows the landed removal, since a server may take one ref and refuse the other. Losing
         // it only leaves the holder an unattributed notice, so its outcome stays out of m_last
         std::vector<GIT_REF_RESULT>      recorded;
-        kiapi::workspace::WorkspaceError recordError;
+        kicad::mdw::WorkspaceError recordError;
 
         if( !releaseRecord.empty()
             && m_remote.Push( m_repo, m_remoteName, releaseRecord, recorded, recordError ) != RefPushResult::Success )

@@ -23,7 +23,7 @@
 
 /**
  * @file mdw_client_types.h
- * Records shared by the workspace facades. Each mirrors a kiapi.workspace message, and enum
+ * Records shared by the workspace facades. Each mirrors a kicad.mdw message, and enum
  * numbering matches the proto so conversion is a cast.
  */
 
@@ -35,6 +35,8 @@
 #include <mdw/client/mdw_navigation.h>
 #include <mdw/client/mdw_revision.h>
 #include <mdw/client/mdw_types.h>
+
+#include <json_common.h>
 
 #include <wx/datetime.h>
 #include <wx/string.h>
@@ -69,14 +71,6 @@ struct MDW_PROJECT_BINDING
     bool IsBound() const { return !backend_id.IsEmpty(); }
 
     bool operator==( const MDW_PROJECT_BINDING& aOther ) const = default;
-};
-
-
-/// Where a backend that declares no binding fields takes its binding from
-enum class MDW_BINDING_SOURCE
-{
-    NONE,
-    GIT_REMOTE ///< The remote of the project's own git repository
 };
 
 
@@ -203,12 +197,13 @@ struct MDW_PAGED
  */
 struct MDW_LIBRARY_REQUIREMENT
 {
-    wxString     id;
-    wxString     backend_id;
-    wxString     locator;
-    wxString     name;   ///< The folder name offered when the user sets the source up
-    wxString     prefix; ///< The project's symbols name libraries with this prefix
-    MDW_SNAPSHOT pin;    ///< An empty token follows the latest snapshot
+    wxString       id;
+    wxString       backend_id;
+    wxString       locator;
+    wxString       name;   ///< The folder name offered when the user sets the source up
+    wxString       prefix; ///< The project's symbols name libraries with this prefix
+    MDW_SNAPSHOT   pin;    ///< An empty token follows the latest snapshot
+    nlohmann::json extra;  ///< Keys this build does not read, written back unchanged
 };
 
 struct MDW_ITEM_LOCK

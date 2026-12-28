@@ -338,8 +338,8 @@ public:
 
         // Neither is a corner the caller can place. The centre moves the whole rectangle and
         // the radius rounds it, both read from the shape as it stands
-        aPoints.Point( RECT_CENTER ).SetDrivesWholeShape();
-        aPoints.Point( RECT_RADIUS ).SetDrivesWholeShape();
+        aPoints.Point( RECT_CENTER ).SetRole( POINT_ROLE::WHOLE_SHAPE );
+        aPoints.Point( RECT_RADIUS ).SetRole( POINT_ROLE::WHOLE_SHAPE );
 
         aPoints.AddLine( aPoints.Point( RECT_TOP_LEFT ), aPoints.Point( RECT_TOP_RIGHT ) );
         aPoints.Line( RECT_TOP ).SetRelation(
@@ -1391,6 +1391,25 @@ private:
 
 
 /**
+ * Write the feature points a block drag moved onto the dimension.
+ *
+ * A frame carries the whole displacement so far, not the step since the last one, so the new
+ * position is read from the handle and never added to the dimension as an offset.
+ */
+static void writeDimensionFeaturePoints( PCB_DIMENSION_BASE& aDimension, const std::vector<EDIT_POINT*>& aMoved,
+                                         const EDIT_POINTS& aPoints )
+{
+    for( const EDIT_POINT* moved : aMoved )
+    {
+        if( moved == &aPoints.Point( DIM_START ) )
+            aDimension.SetStart( moved->GetPosition() );
+        else if( moved == &aPoints.Point( DIM_END ) )
+            aDimension.SetEnd( moved->GetPosition() );
+    }
+}
+
+
+/**
  * This covers both aligned and the orthogonal sub-type
  */
 class ALIGNED_DIMENSION_POINT_EDIT_BEHAVIOR : public POINT_EDIT_BEHAVIOR
@@ -1410,6 +1429,10 @@ public:
 
         aPoints.Point( DIM_START ).SetSnapConstraint( ALL_LAYERS );
         aPoints.Point( DIM_END ).SetSnapConstraint( ALL_LAYERS );
+
+        aPoints.Point( DIM_TEXT ).SetRole( POINT_ROLE::DERIVED );
+        aPoints.Point( DIM_CROSSBARSTART ).SetRole( POINT_ROLE::DERIVED );
+        aPoints.Point( DIM_CROSSBAREND ).SetRole( POINT_ROLE::DERIVED );
 
         if( m_dimension.Type() == PCB_DIM_ALIGNED_T )
         {
@@ -1457,6 +1480,29 @@ public:
 
         // No constraint
         return aEditedPoint.GetPosition();
+    }
+
+    void ApplyBlockDisplacement( const std::vector<EDIT_POINT*>& aMoved, EDIT_POINTS& aPoints, COMMIT& aCommit,
+                                 std::vector<EDA_ITEM*>& aUpdatedItems ) override
+    {
+        CHECK_POINT_COUNT( aPoints, DIM_ALIGNED_MAX );
+
+        // Both feature points have to be written between the updater reading the crossbar and
+        // putting the text back, or moving the pair drags the text along a ratio twice
+        DIM_ALIGNED_TEXT_UPDATER textPositionUpdater( m_dimension );
+
+        writeDimensionFeaturePoints( m_dimension, aMoved, aPoints );
+
+        m_dimension.Update();
+
+        aPoints.Point( DIM_CROSSBARSTART )
+                .SetRelation(
+                        EDIT_RELATION::PointOnLine( aPoints.Point( DIM_CROSSBARSTART ), aPoints.Point( DIM_START ) ) );
+        aPoints.Point( DIM_CROSSBAREND )
+                .SetRelation(
+                        EDIT_RELATION::PointOnLine( aPoints.Point( DIM_CROSSBAREND ), aPoints.Point( DIM_END ) ) );
+
+        textPositionUpdater.UpdateTextAfterChange();
     }
 
 private:
@@ -1676,9 +1722,11 @@ public:
                 .SetRelation( EDIT_RELATION::PointOnLine( aPoints.Point( DIM_START ),
                                                           aPoints.Point( DIM_END ) ) );
         aPoints.Point( DIM_KNEE ).SetSnapConstraint( IGNORE_SNAPS );
+        aPoints.Point( DIM_KNEE ).SetRole( POINT_ROLE::DERIVED );
 
         aPoints.Point( DIM_TEXT ).SetRelation( EDIT_RELATION::Angle45( aPoints.Point( DIM_KNEE ) ) );
         aPoints.Point( DIM_TEXT ).SetSnapConstraint( IGNORE_SNAPS );
+        aPoints.Point( DIM_TEXT ).SetRole( POINT_ROLE::DERIVED );
     }
 
     bool UpdatePoints( EDIT_POINTS& aPoints ) override
@@ -1748,6 +1796,25 @@ public:
         return std::nullopt;
     }
 
+    void ApplyBlockDisplacement( const std::vector<EDIT_POINT*>& aMoved, EDIT_POINTS& aPoints, COMMIT& aCommit,
+                                 std::vector<EDA_ITEM*>& aUpdatedItems ) override
+    {
+        CHECK_POINT_COUNT( aPoints, DIM_RADIAL_MAX );
+
+        // The text follows the knee, so measuring it once across both writes is what carries
+        // the text when the pair moves
+        VECTOR2I oldKnee = m_dimension.GetKnee();
+
+        writeDimensionFeaturePoints( m_dimension, aMoved, aPoints );
+
+        m_dimension.Update();
+        m_dimension.SetTextPos( m_dimension.GetTextPos() + ( m_dimension.GetKnee() - oldKnee ) );
+        m_dimension.Update();
+
+        aPoints.Point( DIM_KNEE )
+                .SetRelation( EDIT_RELATION::PointOnLine( aPoints.Point( DIM_START ), aPoints.Point( DIM_END ) ) );
+    }
+
 private:
     PCB_DIM_RADIAL& m_dimension;
 };
@@ -1771,6 +1838,7 @@ public:
 
         aPoints.Point( DIM_TEXT ).SetRelation( EDIT_RELATION::Angle45( aPoints.Point( DIM_END ) ) );
         aPoints.Point( DIM_TEXT ).SetSnapConstraint( IGNORE_SNAPS );
+        aPoints.Point( DIM_TEXT ).SetRole( POINT_ROLE::DERIVED );
     }
 
     bool UpdatePoints( EDIT_POINTS& aPoints ) override
@@ -2097,7 +2165,6 @@ PCB_POINT_EDITOR::PCB_POINT_EDITOR() :
         m_altConstrainer( VECTOR2I( 0, 0 ) ),
         m_inPointEditorTool( false ),
         m_angleSnapPos( VECTOR2I( 0, 0 ) ),
-        m_stickyDisplacement( VECTOR2I( 0, 0 ) ),
         m_angleSnapActive( false ),
         m_blockHoveredPoint( nullptr ),
         m_blockHoveredOwner( nullptr )
@@ -2139,7 +2206,6 @@ void PCB_POINT_EDITOR::Reset( RESET_REASON aReason )
     m_altConstraint.reset();
     getViewControls()->SetAutoPan( false );
     m_angleSnapActive = false;
-    m_stickyDisplacement = VECTOR2I( 0, 0 );
 }
 
 
@@ -2471,6 +2537,24 @@ bool PCB_POINT_EDITOR::blockAnchorEditingEnabled() const
 }
 
 
+bool PCB_POINT_EDITOR::nothingToEdit() const
+{
+    if( m_editPoints || !m_blockHandles.empty() )
+        return false;
+
+    if( !blockAnchorEditingEnabled() )
+        return true;
+
+    for( const BOARD_ITEM* item : m_expandedSelection )
+    {
+        if( BlockDragCapability( *item ) != BLOCK_DRAG_CAPABILITY::ROUTER )
+            return false;
+    }
+
+    return true;
+}
+
+
 void PCB_POINT_EDITOR::buildBlockHandles( const PCB_SELECTION& aSelection )
 {
     clearBlockHandles();
@@ -2794,22 +2878,27 @@ static void blockDragPassNavigation( TOOL_EVENT* aEvent )
 
 
 // Commands that leave the board alone and so may run while a gesture holds its staged commit
-static const TOOL_ACTION* const blockDragSafeActions[] = {
-    &ACTIONS::updateMenu,        &ACTIONS::refreshPreview,      &ACTIONS::zoomRedraw,
-    &ACTIONS::cursorClick,       &ACTIONS::gridFast1,           &ACTIONS::gridFast2,
-    &ACTIONS::gridFastCycle,     &ACTIONS::gridNext,            &ACTIONS::gridPrev,
-    &ACTIONS::gridPreset,        &ACTIONS::toggleGrid,          &ACTIONS::toggleGridOverrides,
-    &ACTIONS::toggleCursor,      &ACTIONS::togglePolarCoords,   &PCB_ACTIONS::drag45Degree,
-    &PCB_ACTIONS::dragFreeAngle, nullptr
+static const TOOL_ACTION* const gestureSafeActions[] = {
+    &ACTIONS::updateMenu,                  &ACTIONS::refreshPreview,             &ACTIONS::zoomFitSelection,
+    &ACTIONS::zoomPreset,                  &ACTIONS::cursorClick,                &ACTIONS::gridFast1,
+    &ACTIONS::gridFast2,                   &ACTIONS::gridFastCycle,              &ACTIONS::gridNext,
+    &ACTIONS::gridPrev,                    &ACTIONS::gridPreset,                 &ACTIONS::toggleGrid,
+    &ACTIONS::toggleGridOverrides,         &ACTIONS::toggleCursor,               &ACTIONS::togglePolarCoords,
+    &ACTIONS::resetLocalCoords,            &ACTIONS::highContrastMode,           &ACTIONS::highContrastModeCycle,
+    &ACTIONS::pointEditorArcKeepCenter,    &ACTIONS::pointEditorArcKeepEndpoint, &ACTIONS::pointEditorArcKeepRadius,
+    &ACTIONS::cycleArcEditMode,            &PCB_ACTIONS::lineModeFree,           &PCB_ACTIONS::lineMode90,
+    &PCB_ACTIONS::lineMode45,              &PCB_ACTIONS::lineModeNext,           &PCB_ACTIONS::magneticSnapToggle,
+    &PCB_ACTIONS::magneticSnapActiveLayer, &PCB_ACTIONS::magneticSnapAllLayers,  &PCB_ACTIONS::drag45Degree,
+    &PCB_ACTIONS::dragFreeAngle,           nullptr
 };
 
 
-static bool blockDragAllowsCommand( const TOOL_EVENT& aEvent )
+static bool gestureAllowsCommand( const TOOL_EVENT& aEvent )
 {
     if( aEvent.IsCancelInteractive() || aEvent.IsActivate() )
         return true;
 
-    for( const TOOL_ACTION* const* list : { blockDragNavigationActions, blockDragSafeActions } )
+    for( const TOOL_ACTION* const* list : { blockDragNavigationActions, gestureSafeActions } )
     {
         for( int ii = 0; list[ii]; ++ii )
         {
@@ -2972,7 +3061,7 @@ public:
     /// Start a drag from the handle at aOrigin. aPressInFlight says a mouse button is down, so a
     /// refusal has the rest of that press to ignore and the drag follows the button. Without it the
     /// drag runs from the keyboard instead, with the cursor free.
-    bool Begin( const VECTOR2I& aOrigin, bool aPressInFlight );
+    bool Begin( const VECTOR2I& aOrigin, bool aPressInFlight, bool aFreeAngle = false );
 
     /// Whether this drag runs from the keyboard, so motion moves it and a click places it.
     bool KeyboardDrag() const { return m_keyboardDrag; }
@@ -3023,6 +3112,10 @@ private:
     /// Pair every collection that holds a moved point with its behavior. Looked up again on each
     /// use, because updatePoints() can rebuild a collection in place.
     bool collectTargets();
+
+    /// Rebuild the router's obstacles for the shapes this frame reshaped, so a collision is
+    /// tested against where they are now.
+    void resyncReshapedObstacles( ROUTER_TOOL& aRouterTool );
 
     /// Put the view, the flags and the router back, and drop the gesture's state.
     void releaseState();
@@ -3259,6 +3352,22 @@ void BLOCK_DRAG_SESSION::endDrag( bool aKeepPicks )
 }
 
 
+void BLOCK_DRAG_SESSION::resyncReshapedObstacles( ROUTER_TOOL& aRouterTool )
+{
+    PNS::NODE*       world = aRouterTool.Router()->GetWorld();
+    PNS_KICAD_IFACE* iface = aRouterTool.GetInterface();
+
+    for( auto& [targetPoints, behavior] : m_targets )
+        iface->ResyncObstacles( world, static_cast<BOARD_ITEM*>( targetPoints->GetParent() ) );
+
+    for( const BLOCK_DRAG_ENDPOINT& dependent : m_dependents )
+        iface->ResyncObstacles( world, dependent.shape );
+
+    for( PCB_SHAPE* neighbor : m_solverBrightened )
+        iface->ResyncObstacles( world, neighbor );
+}
+
+
 bool BLOCK_DRAG_SESSION::collectTargets()
 {
     m_targets.clear();
@@ -3326,22 +3435,19 @@ BLOCK_DRAG_SESSION::FRAME_RESULT BLOCK_DRAG_SESSION::applyFrame( const VECTOR2I&
         EDA_ITEM* parent = targetPoints->GetParent();
         aUpdated.push_back( parent );
 
+        std::vector<EDIT_POINT*> moved;
+
         for( const auto& [key, origin] : m_origins )
         {
             if( key.Parent() != parent->m_Uuid )
                 continue;
 
-            if( EDIT_POINT* moved = key.Resolve( *targetPoints ) )
-            {
-                behavior->UpdateItem( *moved, *targetPoints, m_commit, aUpdated );
-
-                // A polygon rebuilds its whole outline from the point list, so it has just
-                // taken every picked handle with it. Calling it again per handle repeats
-                // the same work, which is quadratic in the number of points picked
-                if( behavior->UpdateItemAppliesAllPoints() )
-                    break;
-            }
+            if( EDIT_POINT* point = key.Resolve( *targetPoints ) )
+                moved.push_back( point );
         }
+
+        if( !moved.empty() )
+            behavior->ApplyBlockDisplacement( moved, *targetPoints, m_commit, aUpdated );
     }
 
     VECTOR2I frameStep = aDelta - m_appliedDelta;
@@ -3452,7 +3558,7 @@ BLOCK_DRAG_SESSION::FRAME_RESULT BLOCK_DRAG_SESSION::applyFrame( const VECTOR2I&
 }
 
 
-bool BLOCK_DRAG_SESSION::Begin( const VECTOR2I& aOrigin, bool aPressInFlight )
+bool BLOCK_DRAG_SESSION::Begin( const VECTOR2I& aOrigin, bool aPressInFlight, bool aFreeAngle )
 {
     EDIT_POINTS* grabCollection = nullptr;
     EDIT_POINT*  grabPoint = nullptr;
@@ -3470,16 +3576,24 @@ bool BLOCK_DRAG_SESSION::Begin( const VECTOR2I& aOrigin, bool aPressInFlight )
         }
     }
 
-    if( !grabPoint )
+    // A press on a selected body still means a move
+    if( !grabPoint && aPressInFlight )
         return false;
 
-    std::optional<PCB_HANDLE_KEY> grabKey = PCB_HANDLE_KEY::Make( *grabCollection, grabPoint );
+    const VECTOR2I grabOrigin = grabPoint ? grabPoint->GetPosition() : aOrigin;
 
-    if( !grabKey )
-        return false;
+    std::optional<PCB_HANDLE_KEY> grabKey;
+
+    if( grabPoint )
+    {
+        grabKey = PCB_HANDLE_KEY::Make( *grabCollection, grabPoint );
+
+        if( !grabKey )
+            return false;
+    }
 
     std::set<PCB_HANDLE_KEY> priorPicks = m_editor.m_pickedHandles;
-    bool                     grabPicked = m_editor.m_pickedHandles.count( *grabKey ) > 0;
+    bool                     grabPicked = grabKey && m_editor.m_pickedHandles.count( *grabKey ) > 0;
 
     // Put the picks back if the start is declined
     auto restorePicks = [&]() -> bool
@@ -3501,20 +3615,23 @@ bool BLOCK_DRAG_SESSION::Begin( const VECTOR2I& aOrigin, bool aPressInFlight )
         return restorePicks();
     };
 
-    if( grabCollection == m_editor.m_editPoints.get() )
+    if( grabPoint )
     {
-        // A lone object's handles keep the normal drag, unless the handle grabbed is
-        // part of a bigger picked set
-        if( !grabPicked || m_editor.m_pickedHandles.size() < 2 )
-            return false;
-    }
-    else if( !grabPicked )
-    {
-        // Dragging a handle that is not picked picks just that one first
-        std::set<PCB_HANDLE_KEY> picked = m_editor.m_pickedHandles;
+        if( grabCollection == m_editor.m_editPoints.get() )
+        {
+            // A lone object's handles keep the normal drag, unless the handle grabbed is
+            // part of a bigger picked set
+            if( !grabPicked || m_editor.m_pickedHandles.size() < 2 )
+                return false;
+        }
+        else if( !grabPicked )
+        {
+            // Dragging a handle that is not picked picks just that one first
+            std::set<PCB_HANDLE_KEY> picked = m_editor.m_pickedHandles;
 
-        BlockDragApplyPick( picked, *grabKey, false );
-        m_editor.setPickedHandles( std::move( picked ) );
+            BlockDragApplyPick( picked, *grabKey, false );
+            m_editor.setPickedHandles( std::move( picked ) );
+        }
     }
 
     // From here on the selection tool sees none of this drag, whether the gesture
@@ -3538,9 +3655,13 @@ bool BLOCK_DRAG_SESSION::Begin( const VECTOR2I& aOrigin, bool aPressInFlight )
             routerItems.push_back( selectedItem );
     }
 
+    // Copper alone belongs to the router's own drag
+    if( !grabPoint && routerItems.size() == m_editor.m_expandedSelection.size() )
+        return false;
+
     m_origins = BlockDragMoveOrigins( m_editor.pickableCollections(), m_editor.m_pickedHandles );
 
-    if( m_origins.empty() || !collectTargets() )
+    if( ( grabPoint && m_origins.empty() ) || !collectTargets() )
         return restorePicks();
 
     bool overrideLocksNow = m_editFrame->GetOverrideLocks();
@@ -3695,6 +3816,28 @@ bool BLOCK_DRAG_SESSION::Begin( const VECTOR2I& aOrigin, bool aPressInFlight )
         std::set<PAD*>                 independentPads;
         std::unordered_set<FOOTPRINT*> carriedFootprints;
 
+        // A reshaped generator re-places its members, so they must not obstruct the dragged
+        // copper. Ones selected in their own right stay for the router to carry.
+        std::unordered_set<const BOARD_ITEM*> selected( m_editor.m_expandedSelection.begin(),
+                                                        m_editor.m_expandedSelection.end() );
+
+        for( auto& [targetPoints, behavior] : m_targets )
+        {
+            BOARD_ITEM* target = static_cast<BOARD_ITEM*>( targetPoints->GetParent() );
+
+            if( target->Type() != PCB_GENERATOR_T )
+                continue;
+
+            for( BOARD_ITEM* member : static_cast<PCB_GENERATOR*>( target )->GetBoardItems() )
+            {
+                if( selected.count( member ) )
+                    continue;
+
+                for( PNS::ITEM* pnsItem : world->FindItemsByParent( member ) )
+                    world->Remove( pnsItem );
+            }
+        }
+
         for( BOARD_ITEM* routerItem : routerItems )
         {
             if( routerItem->Type() == PCB_FOOTPRINT_T )
@@ -3789,11 +3932,21 @@ bool BLOCK_DRAG_SESSION::Begin( const VECTOR2I& aOrigin, bool aPressInFlight )
             }
         }
 
+        // An obstacle the router synced at the start has to move in its world too, or the
+        // drag is tested against where it used to be
+        for( BOARD_ITEM* rigidItem : m_rigidItems )
+        {
+            for( PNS::ITEM* pnsItem : world->FindItemsByParent( rigidItem ) )
+                routerSet.Add( pnsItem );
+        }
+
         if( routerSet.Size() > 0 )
         {
             routerTool->GetInterface()->SetIndependentPads( independentPads );
 
-            if( !router->StartDragging( grabPoint->GetPosition(), routerSet, PNS::DM_BLOCK ) )
+            int dragMode = PNS::DM_BLOCK | ( aFreeAngle ? PNS::DM_FREE_ANGLE : 0 );
+
+            if( !router->StartDragging( grabOrigin, routerSet, dragMode ) )
             {
                 routerTool->GetInterface()->SetIndependentPads( {} );
                 return refuse( _( "The copper in the selection cannot be dragged." ) );
@@ -3849,14 +4002,25 @@ bool BLOCK_DRAG_SESSION::Begin( const VECTOR2I& aOrigin, bool aPressInFlight )
 
             // The first move hands the carried copper over to the router preview, so
             // the first snap cannot land on copper that is about to move
-            router->Move( grabPoint->GetPosition(), nullptr );
+            router->Move( grabOrigin, nullptr );
         }
     }
 
-    m_refParent = static_cast<BOARD_ITEM*>( grabCollection->GetParent() );
-    m_refGrid = m_grid.GetItemGrid( m_refParent );
-    m_snapConstraint = grabPoint->GetSnapConstraint();
-    m_grabStart = grabPoint->GetPosition();
+    if( grabPoint )
+    {
+        m_refParent = static_cast<BOARD_ITEM*>( grabCollection->GetParent() );
+        m_refGrid = m_grid.GetItemGrid( m_refParent );
+        m_snapConstraint = grabPoint->GetSnapConstraint();
+    }
+    else
+    {
+        m_refParent = m_rigidItems.empty() ? static_cast<BOARD_ITEM*>( m_targets.front().first->GetParent() )
+                                           : m_rigidItems.front();
+        m_refGrid = GRID_CURRENT;
+        m_snapConstraint = OBJECT_LAYERS;
+    }
+
+    m_grabStart = grabOrigin;
 
     // Keep everything that moves with the cursor out of the snap targets, the
     // way the move tool does, or the block chases its own geometry
@@ -4334,7 +4498,10 @@ bool BLOCK_DRAG_SESSION::ApplyCursor( const TOOL_EVENT& aEvent )
         if( m_routerActive && m_appliedDelta != accepted )
         {
             if( ROUTER_TOOL* routerTool = m_editor.m_toolMgr->GetTool<ROUTER_TOOL>() )
+            {
+                resyncReshapedObstacles( *routerTool );
                 routerTool->Router()->Move( m_grabStart + m_appliedDelta, nullptr );
+            }
         }
 
         // Say it while the cursor is still down, so the user hears why before the
@@ -4618,6 +4785,8 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
 
     REENTRANCY_GUARD guard( &m_inPointEditorTool );
 
+    std::optional<SHAPE_LINE_CHAIN> areaOutline = m_selectionTool->TakeLastAreaOutline();
+
     PCB_BASE_EDIT_FRAME* editFrame = getEditFrame<PCB_BASE_EDIT_FRAME>();
     const PCB_SELECTION& selection = m_selectionTool->GetSelection();
 
@@ -4708,12 +4877,23 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
     }
 
     if( blockAnchorEditingEnabled() )
+    {
         buildBlockHandles( selection );
 
-    if( !m_editPoints && m_blockHandles.empty() )
+        if( areaOutline )
+        {
+            std::set<PCB_HANDLE_KEY> picked;
+            BlockDragLassoPick( pickableCollections(), *areaOutline, false, picked );
+            setPickedHandles( std::move( picked ) );
+        }
+    }
+
+    if( nothingToEdit() )
         return 0;
 
     PCB_SHAPE* graphicItem = dynamic_cast<PCB_SHAPE*>( item );
+    bool       isPoly = item->Type() == PCB_ZONE_T
+                        || ( item->Type() == PCB_SHAPE_T && graphicItem->GetShape() == SHAPE_T::POLY );
 
     // Only add the angle_item if we are editing a polygon or zone
     if( m_editPoints && ( item->Type() == PCB_ZONE_T || ( graphicItem && graphicItem->GetShape() == SHAPE_T::POLY ) ) )
@@ -4737,7 +4917,7 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
     setEditedPoint( nullptr );
     updateEditedPoint( aEvent );
     bool inDrag = false;
-    bool isConstrained = false;
+    std::optional<LEADER_MODE> appliedMode;
     bool haveSnapLineDirections = false;
 
     auto updateSnapLineDirections = [&]()
@@ -4791,6 +4971,44 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
                 } );
     };
 
+    // Returns false when the revert deleted a selected item, as it does for a table cell or footprint
+    // child whose parent was staged and restored from its undo copy
+    auto cancelDrag = [&]() -> bool
+    {
+        const KIID itemId = item->m_Uuid;
+        std::vector<std::pair<KIID, EDA_ITEM*>> selected;
+
+        for( EDA_ITEM* selItem : m_selectionTool->GetSelection() )
+            selected.emplace_back( selItem->m_Uuid, selItem );
+
+        if( item->Type() == PCB_GENERATOR_T )
+        {
+            m_toolMgr->RunSynchronousAction( PCB_ACTIONS::genCancelEdit, &commit,
+                                             static_cast<PCB_GENERATOR*>( item ) );
+        }
+
+        commit.Revert();
+
+        BOARD_ITEM* liveItem = board()->ResolveItem( itemId, true );
+
+        if( PCB_SHAPE* shape = dynamic_cast<PCB_SHAPE*>( liveItem ) )
+        {
+            shape->ClearFlags( IS_MOVING );
+            shape->UpdateHatching();
+        }
+
+        inDrag = false;
+        getViewControls()->SetAutoPan( false );
+        m_constraintDragSession.reset();
+        frame()->UndoRedoBlock( false );
+
+        return std::ranges::all_of( selected,
+                                    [&]( const std::pair<KIID, EDA_ITEM*>& aEntry )
+                                    {
+                                        return board()->ResolveItem( aEntry.first, true ) == aEntry.second;
+                                    } );
+    };
+
     BLOCK_DRAG_SESSION block( *this, editFrame, grid, commit );
 
 
@@ -4806,8 +5024,7 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
         else
             m_arcEditMode = editFrame->GetFootprintEditorSettings()->m_ArcEditMode;
 
-        if( ( !m_editPoints && m_blockHandles.empty() ) || evt->IsSelectionEvent()
-            || evt->Matches( EVENTS::InhibitSelectionEditing ) )
+        if( nothingToEdit() || evt->IsSelectionEvent() || evt->Matches( EVENTS::InhibitSelectionEditing ) )
         {
             break;
         }
@@ -4828,8 +5045,9 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
         // A running gesture holds a staged commit, and with copper in it a live router
         // session. Refuse any command that could edit the board underneath it, because a
         // commit pushed now would record the gesture's half-dragged geometry as the state
-        // its own undo returns to. Undo is already held off while the gesture runs
-        if( block.IsActive() && evt->Category() == TC_COMMAND && !blockDragAllowsCommand( *evt ) )
+        // its own undo returns to. Undo is already held off while the gesture runs. A point
+        // drag also loses its handle when a nested edit rebuilds the item's points
+        if( ( inDrag || block.IsActive() ) && evt->Category() == TC_COMMAND && !gestureAllowsCommand( *evt ) )
         {
             wxBell();
             continue;
@@ -4841,14 +5059,15 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
         {
             // An edit already running owns D. Passing it on would start the edit tool's own
             // drag of the same selection on top of this one, and that tool refilters the
-            // selection, which ends this gesture through its selection event. With the
-            // feature off the key is not ours to swallow
-            if( blockAnchorEditingEnabled() && ( inDrag || block.IsActive() ) )
+            // selection, which ends this gesture through its selection event
+            if( inDrag || block.IsActive() )
                 continue;
 
             block.ClearRefused();
 
-            if( blockAnchorEditingEnabled() && block.Begin( getViewControls()->GetCursorPosition( false ), false ) )
+            if( blockAnchorEditingEnabled()
+                && block.Begin( getViewControls()->GetCursorPosition( false ), false,
+                                evt->IsAction( &PCB_ACTIONS::dragFreeAngle ) ) )
             {
                 // Handled here, so the loop's catch-all does not pass it on as well
                 continue;
@@ -4962,19 +5181,21 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
 
                 clones.emplace_back( clone );
                 grid.AddConstructionItems( { clone }, false, true );
-
-                updateSnapLineDirections();
+                appliedMode.reset();
             }
 
             EDIT_LINE* line = dynamic_cast<EDIT_LINE*>( m_editedPoint );
             bool       ctrlHeld = evt->Modifier( MD_CTRL );
 
-            bool need_constraint = ( Is45Limited() || Is90Limited() ) && !ctrlHeld;
+            LEADER_MODE effectiveMode = ctrlHeld ? LEADER_MODE::DIRECT : GetAngleSnapMode();
+            bool        need_constraint = effectiveMode != LEADER_MODE::DIRECT;
+            double      snapStep = effectiveMode == LEADER_MODE::DEG90 ? 90.0 : 45.0;
 
-            if( isConstrained != need_constraint )
+            if( appliedMode != effectiveMode )
             {
                 setAltConstraint( need_constraint );
-                isConstrained = need_constraint;
+                appliedMode = effectiveMode;
+                m_angleSnapActive = false;
                 updateSnapLineDirections();
             }
 
@@ -4982,7 +5203,7 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
             {
                 VECTOR2I origin = m_altConstraint ? m_altConstrainer.GetPosition()
                                                   : m_original.GetPosition();
-                grid.SetAngleRestriction( origin, Is45Limited() ? 45.0 : 90.0 );
+                grid.SetAngleRestriction( origin, snapStep );
             }
             else
             {
@@ -4991,37 +5212,10 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
 
             // For polygon lines, Ctrl temporarily toggles between CONVERGING and FIXED_LENGTH modes
 
-            if( line )
+            if( line && isPoly )
             {
-                bool isPoly = false;
-
-                switch( item->Type() )
-                {
-                case PCB_ZONE_T:
-                    isPoly = true;
-                    break;
-
-                case PCB_SHAPE_T:
-                    isPoly = static_cast<PCB_SHAPE*>( item )->GetShape() == SHAPE_T::POLY;
-                    break;
-
-                default:
-                    break;
-                }
-
-                if( isPoly )
-                {
-                    POLYGON_EDGE_DRAG_POLICY* policy = line->GetDragPolicy();
-
-                    if( policy )
-                    {
-                        POLYGON_LINE_MODE targetMode = ctrlHeld ? POLYGON_LINE_MODE::FIXED_LENGTH
-                                                                : POLYGON_LINE_MODE::CONVERGING;
-
-                        if( policy->GetMode() != targetMode )
-                            policy->SetMode( targetMode );
-                    }
-                }
+                if( POLYGON_EDGE_DRAG_POLICY* policy = line->GetDragPolicy() )
+                    policy->SetMode( ctrlHeld ? POLYGON_LINE_MODE::FIXED_LENGTH : POLYGON_LINE_MODE::CONVERGING );
             }
 
             // Keep point inside of limits with some padding
@@ -5106,10 +5300,9 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
 
             if( m_angleSnapActive )
             {
-                m_stickyDisplacement = evt->Position() - m_angleSnapPos;
                 int stickyLimit = KiROUND( getView()->ToWorld( 5 ) );
 
-                if( m_stickyDisplacement.EuclideanNorm() > stickyLimit || evt->Modifier( MD_SHIFT ) )
+                if( ( evt->Position() - m_angleSnapPos ).EuclideanNorm() > stickyLimit || evt->Modifier( MD_SHIFT ) )
                 {
                     m_angleSnapActive = false;
                 }
@@ -5119,24 +5312,21 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
                 }
             }
 
-            bool isFreePolygon =
-                    item->Type() == PCB_ZONE_T
-                    || ( item->Type() == PCB_SHAPE_T && static_cast<PCB_SHAPE*>( item )->GetShape() == SHAPE_T::POLY );
-
-            if( isFreePolygon && !m_angleSnapActive && m_editPoints->PointsSize() > 2 && !evt->Modifier( MD_SHIFT ) )
+            if( need_constraint && isPoly && !m_angleSnapActive && m_editPoints->PointsSize() > 2
+                && !evt->Modifier( MD_SHIFT ) )
             {
                 int idx = getEditedPointIndex();
 
                 if( idx != wxNOT_FOUND )
                 {
-                    int prevIdx = ( idx + m_editPoints->PointsSize() - 1 ) % m_editPoints->PointsSize();
-                    int nextIdx = ( idx + 1 ) % m_editPoints->PointsSize();
+                    int prevIdx = m_editPoints->IsContourStart( idx ) ? m_editPoints->GetContourEndIdx( idx ) : idx - 1;
+                    int nextIdx = m_editPoints->IsContourEnd( idx ) ? m_editPoints->GetContourStartIdx( idx ) : idx + 1;
                     VECTOR2I prev = m_editPoints->Point( prevIdx ).GetPosition();
                     VECTOR2I next = m_editPoints->Point( nextIdx ).GetPosition();
                     SEG      segA( pos, prev );
                     SEG      segB( pos, next );
                     double   ang = segA.Angle( segB ).AsDegrees();
-                    double   snapAng = 45.0 * std::round( ang / 45.0 );
+                    double   snapAng = snapStep * std::round( ang / snapStep );
 
                     if( std::abs( ang - snapAng ) < 2.0 )
                     {
@@ -5156,7 +5346,6 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
                         {
                             m_angleSnapPos = snapped;
                             m_angleSnapActive = true;
-                            m_stickyDisplacement = evt->Position() - m_angleSnapPos;
                             pos = m_angleSnapPos;
                         }
                     }
@@ -5167,9 +5356,7 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
             std::vector<VECTOR2I> stationarySelfPoints;
             std::vector<SEG>      stationarySelfSegments;
 
-            if( item->Type() == PCB_ZONE_T
-                || ( item->Type() == PCB_SHAPE_T
-                     && static_cast<PCB_SHAPE*>( item )->GetShape() == SHAPE_T::POLY ) )
+            if( isPoly )
             {
                 const EDIT_LINE* editedLine = dynamic_cast<const EDIT_LINE*>( m_editedPoint );
 
@@ -5447,23 +5634,16 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
             }
             else if( inDrag ) // Restore the last change
             {
-                if( item->Type() == PCB_GENERATOR_T )
+                // The handles belong to the deleted item, so restart on the restored copies
+                if( !cancelDrag() )
                 {
-                    m_toolMgr->RunSynchronousAction( PCB_ACTIONS::genCancelEdit, &commit,
-                                                     static_cast<PCB_GENERATOR*>( item ) );
+                    // A restart would pull focus back from the tool being activated
+                    if( !evt->IsActivate() || evt->IsMoveTool() )
+                        m_toolMgr->PostEvent( EVENTS::SelectedEvent );
+
+                    break;
                 }
 
-                commit.Revert();
-
-                if( PCB_SHAPE* shape= dynamic_cast<PCB_SHAPE*>( item ) )
-                {
-                    shape->ClearFlags( IS_MOVING );
-                    shape->UpdateHatching();
-                }
-
-                inDrag = false;
-                m_constraintDragSession.reset();
-                frame()->UndoRedoBlock( false );
                 updateSnapLineDirections();
             }
             else if( evt->IsCancelInteractive() && !m_pickedHandles.empty() )
@@ -5488,6 +5668,11 @@ int PCB_POINT_EDITOR::OnSelectionChange( const TOOL_EVENT& aEvent )
             // Re-create the points for items which can have different behavior on different layers
             if( m_editPoints && item->Type() == PCB_PAD_T && m_isFootprintEditor )
             {
+                // Layer switches arrive as notifications the command gate never sees, and the
+                // rebuild below drops the dragged handle
+                if( inDrag )
+                    cancelDrag();
+
                 if( getView()->HasItem( m_editPoints.get() ) )
                     getView()->Remove( m_editPoints.get() );
 
@@ -5626,9 +5811,10 @@ void PCB_POINT_EDITOR::updateItem( BOARD_COMMIT& aCommit )
         groupBehavior && BoardHasConstraints( board() ) )
     {
         // A group edit writes its own shapes, so the neighbours still need re-solving
-        std::vector<PCB_SHAPE*> modified;
+        const std::vector<PCB_SHAPE*>& shapes = groupBehavior->GetShapes();
+        std::vector<PCB_SHAPE*>        modified;
 
-        ReSolveShapeClustersHoldingEdited( board(), groupBehavior->GetShapes(), &modified,
+        ReSolveShapeClustersHoldingEdited( board(), { shapes.begin(), shapes.end() }, &modified,
                                            [&]( BOARD_ITEM* aNeighbor )
                                            {
                                                aCommit.Modify( aNeighbor );
@@ -5906,6 +6092,8 @@ void PCB_POINT_EDITOR::updatePoints()
         groupBehavior->SetInflation( bboxHandleInflation() );
     }
 
+    const unsigned generation = m_editPoints->Generation();
+
     if( !m_editorBehavior->UpdatePoints( *m_editPoints ) )
     {
         if( getView()->HasItem( m_editPoints.get() ) )
@@ -5914,6 +6102,11 @@ void PCB_POINT_EDITOR::updatePoints()
         m_hoveredPoint = nullptr;
         m_editPoints = makePoints( item );
         getView()->Add( m_editPoints.get() );
+    }
+    else if( m_editPoints->Generation() != generation )
+    {
+        // Polygon behaviors rebuild their handles in place when the vertex count changes
+        m_hoveredPoint = nullptr;
     }
 
     if( editedIndex >= 0 )
@@ -5963,64 +6156,25 @@ void PCB_POINT_EDITOR::setEditedPoint( EDIT_POINT* aPoint )
 
 void PCB_POINT_EDITOR::setAltConstraint( bool aEnabled )
 {
-    EDA_ITEM*  parent = m_editPoints ? m_editPoints->GetParent() : nullptr;
-    EDIT_LINE* line = dynamic_cast<EDIT_LINE*>( m_editedPoint );
-    bool       isPoly = false;
+    EDA_ITEM* parent = m_editPoints ? m_editPoints->GetParent() : nullptr;
+    bool      polyEdge = dynamic_cast<EDIT_LINE*>( m_editedPoint ) && parent
+                         && ( parent->Type() == PCB_ZONE_T
+                              || ( parent->Type() == PCB_SHAPE_T
+                                   && static_cast<PCB_SHAPE*>( parent )->GetShape() == SHAPE_T::POLY ) );
 
-    if( parent )
-    {
-        switch( parent->Type() )
-        {
-        case PCB_ZONE_T:
-            isPoly = true;
-            break;
+    m_altConstraint.reset();
 
-        case PCB_SHAPE_T:
-            isPoly = static_cast<PCB_SHAPE*>( parent )->GetShape() == SHAPE_T::POLY;
-            break;
+    // Polygon edges switch their own drag policy in the drag loop
+    if( !aEnabled || polyEdge )
+        return;
 
-        default:
-            break;
-        }
-    }
+    // Find a proper constraining point for angle snapping mode
+    m_altConstrainer = get45DegConstrainer();
 
-    if( aEnabled )
-    {
-        if( line && isPoly )
-        {
-            // For polygon lines, toggle the mode on the existing constraint rather than
-            // creating a new one. This preserves the original reference positions.
-            POLYGON_EDGE_DRAG_POLICY* policy = line->GetDragPolicy();
-
-            if( policy )
-                policy->SetMode( POLYGON_LINE_MODE::FIXED_LENGTH );
-
-            // Don't set m_altConstraint - we're modifying the line's own constraint
-        }
-        else
-        {
-            // Find a proper constraining point for angle snapping mode
-            m_altConstrainer = get45DegConstrainer();
-
-            if( Is90Limited() )
-                m_altConstraint = EDIT_RELATION::Angle90( m_altConstrainer );
-            else
-                m_altConstraint = EDIT_RELATION::Angle45( m_altConstrainer );
-        }
-    }
+    if( Is90Limited() )
+        m_altConstraint = EDIT_RELATION::Angle90( m_altConstrainer );
     else
-    {
-        if( line && isPoly )
-        {
-            // Restore the line's constraint to CONVERGING mode
-            POLYGON_EDGE_DRAG_POLICY* policy = line->GetDragPolicy();
-
-            if( policy )
-                policy->SetMode( POLYGON_LINE_MODE::CONVERGING );
-        }
-
-        m_altConstraint.reset();
-    }
+        m_altConstraint = EDIT_RELATION::Angle45( m_altConstrainer );
 }
 
 

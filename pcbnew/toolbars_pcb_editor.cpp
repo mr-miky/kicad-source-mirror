@@ -210,7 +210,8 @@ std::optional<TOOLBAR_CONFIGURATION> PCB_EDIT_TOOLBAR_SETTINGS::DefaultToolbarCo
         config.AppendGroup( TOOLBAR_GROUP_CONFIG( _( "Selection modes" ) )
                             .AddAction( ACTIONS::selectSetRect )
                             .AddAction( ACTIONS::selectSetLasso ) )
-              .AppendAction( PCB_ACTIONS::localRatsnestTool );
+              .AppendAction( PCB_ACTIONS::localRatsnestTool )
+              .AppendAction( PCB_ACTIONS::showDiffPhaseSkew );
 
         config.AppendSeparator()
               .AppendAction( PCB_ACTIONS::placeFootprint )
@@ -236,7 +237,6 @@ std::optional<TOOLBAR_CONFIGURATION> PCB_EDIT_TOOLBAR_SETTINGS::DefaultToolbarCo
                             .AddAction( PCB_ACTIONS::tuneSingleTrack )
                             .AddAction( PCB_ACTIONS::tuneDiffPair )
                             .AddAction( PCB_ACTIONS::tuneSkew ) )
-              .AppendAction( PCB_ACTIONS::showDiffPhaseSkew )
               .AppendGroup( TOOLBAR_GROUP_CONFIG( _( "Via tools" ) )
                             .AddAction( PCB_ACTIONS::drawVia )
                             .AddAction( PCB_ACTIONS::placeViaStack )
@@ -316,7 +316,6 @@ std::optional<TOOLBAR_CONFIGURATION> PCB_EDIT_TOOLBAR_SETTINGS::DefaultToolbarCo
                             .AddAction( PCB_ACTIONS::drawCenterDimension )
                             .AddAction( PCB_ACTIONS::drawRadialDimension )
                             .AddAction( PCB_ACTIONS::drawLeader ) )
-              .AppendAction( PCB_ACTIONS::placeBarcode )
               .AppendAction( ACTIONS::deleteTool );
 
         config.AppendSeparator()
@@ -510,10 +509,8 @@ void PCB_EDIT_FRAME::configureToolbars()
     auto pluginControlFactory =
             [this]( ACTION_TOOLBAR* aToolbar )
             {
-                bool haveApiPlugins = Pgm().GetCommonSettings()->m_Api.enable_server
-                                        && !Pgm().GetPluginManager().GetActionsForScope( PluginActionScope() ).empty();
-
-                if( haveApiPlugins )
+                if( Pgm().GetCommonSettings()->m_Api.enable_server
+                    && !Pgm().GetPluginManager().GetActionsForScope( PluginActionScope(), true ).empty() )
                 {
                     aToolbar->AddScaledSeparator( aToolbar->GetParent() );
                     AddApiPluginTools( aToolbar );
@@ -568,8 +565,14 @@ void PCB_EDIT_FRAME::UpdateVariantSelectionCtrl()
 
 void PCB_EDIT_FRAME::SetCurrentVariant( const wxString& aVariantName )
 {
+    const wxString previousVariant = GetBoard()->GetCurrentVariant();
+
     GetBoard()->SetCurrentVariant( aVariantName );
     UpdateVariantSelectionCtrl();
+
+    // Rules expand ${VARIANT} and ${VARIANT_DESC} at compile time
+    if( GetBoard()->GetCurrentVariant() != previousVariant )
+        recompileDesignRules();
 
     if( PCB_DRAW_PANEL_GAL* canvas = dynamic_cast<PCB_DRAW_PANEL_GAL*>( GetCanvas() ) )
     {

@@ -63,6 +63,7 @@
 #include <kiplatform/environment.h>
 #include <core/kicad_algo.h>
 #include <paths.h>
+#include <project/project_file.h>
 #include <project/project_local_settings.h>
 #include <scoped_set_reset.h>
 #include <string_utils.h>
@@ -77,6 +78,8 @@
 #include <git/kicad_git_common.h>
 #include <git/kicad_git_memory.h>
 #include <git/kigit_platform.h>
+#include <git/kigit_remote_url.h>
+#include <mdw/client/mdw_library_sources.h>
 #include <git/kigit_ignore.h>
 #include <git/project_git_utils.h>
 
@@ -89,6 +92,7 @@
 #include "kicad_manager_frame.h"
 
 #include "project_tree_pane.h"
+#include "schematic_hierarchy.h"
 #include <widgets/kistatusbar.h>
 #include <widgets/mdw_editing.h>
 
@@ -330,6 +334,7 @@ wxDECLARE_EVENT( UPDATE_ICONS, wxCommandEvent );
 
 PROJECT_TREE_PANE::PROJECT_TREE_PANE( KICAD_MANAGER_FRAME* parent ) :
         wxSashLayoutWindow( parent, ID_LEFT_FRAME, wxDefaultPosition, wxDefaultSize, wxNO_BORDER | wxTAB_TRAVERSAL ),
+        m_gitSync( std::make_unique<KIGIT_TRANSFER>() ),
         m_branchQuery( std::make_unique<KIGIT_QUERY>() )
 {
     m_Parent = parent;
@@ -385,9 +390,6 @@ PROJECT_TREE_PANE::~PROJECT_TREE_PANE()
 
     if( std::shared_ptr<KIGIT_COMMON> common = m_gitListenerSession.lock() )
         common->RemoveRefreshListener( this );
-
-    if( m_gitSyncTask.valid() )
-        m_gitSyncTask.wait();
 
     if( m_gitStatusIconTask.valid() )
         m_gitStatusIconTask.wait();
@@ -542,6 +544,91 @@ std::vector<wxString> getProjects( const wxDir& dir )
 }
 
 
+/// Ends a walk a symlinked directory could otherwise spell out forever
+static constexpr size_t MAX_PROJECT_SHEETS = 5000;
+
+
+const std::set<wxString>& PROJECT_TREE_PANE::projectSchematics()
+{
+    if( m_projectSchematics )
+        return *m_projectSchematics;
+
+    // Prj() is the empty project until one is open, and it has no project file
+    if( !Pgm().GetSettingsManager().IsProjectOpen() )
+    {
+        static const std::set<wxString> none;
+        return none;
+    }
+
+    std::set<wxString>&   reached = m_projectSchematics.emplace();
+    std::vector<wxString> pending = Prj().GetProjectFile().ExistingTopLevelSheetFiles();
+
+    while( !pending.empty() && reached.size() < MAX_PROJECT_SHEETS )
+    {
+        wxString path = pending.back();
+        wxString key = SCH_HIERARCHY::PathKey( path );
+
+        pending.pop_back();
+
+        if( !reached.insert( key ).second )
+            continue;
+
+        auto cached = m_sheetRefs.find( key );
+
+        if( cached == m_sheetRefs.end() )
+            cached = m_sheetRefs.emplace( key, SCH_HIERARCHY::SheetRefs( path ) ).first;
+
+        pending.insert( pending.end(), cached->second.begin(), cached->second.end() );
+    }
+
+    return *m_projectSchematics;
+}
+
+
+// Keep a schematic the project reaches, or one named after a project in the same folder, which is
+// that project's root. A legacy hierarchy is not followed, so only its roots are kept.
+bool PROJECT_TREE_PANE::listsSchematic( const wxString& aPath, const std::vector<wxString>& aProjects )
+{
+    if( projectSchematics().count( SCH_HIERARCHY::PathKey( aPath ) ) )
+        return true;
+
+    return alg::contains( aProjects, wxFileName( aPath ).GetName() );
+}
+
+
+void PROJECT_TREE_PANE::pruneSchematicRows( const wxTreeItemId& aParent, const wxString& aDir )
+{
+    wxDir dir( aDir );
+
+    if( !dir.IsOpened() )
+        return;
+
+    std::vector<wxString>     projects = getProjects( dir );
+    std::vector<wxTreeItemId> stale;
+    wxTreeItemIdValue         cookie;
+
+    for( wxTreeItemId kid = m_TreeProject->GetFirstChild( aParent, cookie ); kid.IsOk();
+         kid = m_TreeProject->GetNextChild( aParent, cookie ) )
+    {
+        PROJECT_TREE_ITEM* itemData = GetItemIdData( kid );
+
+        if( !itemData )
+            continue;
+
+        TREE_FILE_TYPE type = itemData->GetType();
+
+        if( ( type == TREE_FILE_TYPE::LEGACY_SCHEMATIC || type == TREE_FILE_TYPE::SEXPR_SCHEMATIC )
+            && !listsSchematic( itemData->GetFileName(), projects ) )
+        {
+            stale.push_back( kid );
+        }
+    }
+
+    for( const wxTreeItemId& kid : stale )
+        m_TreeProject->Delete( kid );
+}
+
+
 TREE_FILE_TYPE PROJECT_TREE_PANE::FileType( const wxString& aPath )
 {
     wxRegEx reg;
@@ -610,7 +697,6 @@ wxTreeItemId PROJECT_TREE_PANE::addItemToProjectTree( const wxString& aName,
     wxString   file = wxFileNameFromPath( aName );
     wxFileName currfile( file );
     wxFileName project( m_Parent->GetProjectFileName() );
-    bool       showAllSchematics = gitRepo() != nullptr;
 
     // Ignore legacy projects with the same name as the current project
     if( ( type == TREE_FILE_TYPE::LEGACY_PROJECT )
@@ -619,27 +705,17 @@ wxTreeItemId PROJECT_TREE_PANE::addItemToProjectTree( const wxString& aName,
         return wxTreeItemId();
     }
 
-    if( !showAllSchematics && ( currfile.GetExt() == GetFileExt( TREE_FILE_TYPE::LEGACY_SCHEMATIC )
-                                || currfile.GetExt() == GetFileExt( TREE_FILE_TYPE::SEXPR_SCHEMATIC ) ) )
+    if( type == TREE_FILE_TYPE::LEGACY_SCHEMATIC || type == TREE_FILE_TYPE::SEXPR_SCHEMATIC )
     {
+        std::vector<wxString> siblings;
+
         if( aProjectNames )
-        {
-            if( !alg::contains( *aProjectNames, currfile.GetName() ) )
-                return wxTreeItemId();
-        }
-        else
-        {
-            PROJECT_TREE_ITEM* parentTreeItem = GetItemIdData( aParent );
+            siblings = *aProjectNames;
+        else if( PROJECT_TREE_ITEM* parentTreeItem = GetItemIdData( aParent ) )
+            siblings = getProjects( wxDir( parentTreeItem->GetDir() ) );
 
-            if( !parentTreeItem )
-                return wxTreeItemId();
-
-            wxDir                 parentDir( parentTreeItem->GetDir() );
-            std::vector<wxString> projects = getProjects( parentDir );
-
-            if( !alg::contains( projects, currfile.GetName() ) )
-                return wxTreeItemId();
-        }
+        if( !listsSchematic( aName, siblings ) )
+            return wxTreeItemId();
     }
 
     // also check to see if it is already there.
@@ -774,6 +850,9 @@ wxTreeItemId PROJECT_TREE_PANE::addItemToProjectTree( const wxString& aName,
 
 void PROJECT_TREE_PANE::ReCreateTreePrj()
 {
+    m_projectSchematics.reset();
+    m_sheetRefs.clear();
+
     std::lock_guard<std::mutex> lock1( m_gitStatusMutex );
     std::lock_guard<std::mutex> lock2( m_gitTreeCacheMutex );
 
@@ -1615,6 +1694,21 @@ void PROJECT_TREE_PANE::onFileSystemEvent( wxFileSystemWatcherEvent& event )
     if( pathModified.GetFullPath().Contains( wxS( ".history" ) ) )
         return;
 
+    // A schematic changes what it references, and the project file changes which sheets are roots
+    TREE_FILE_TYPE modifiedType = FileType( pathModified.GetFullPath() );
+    bool           schematicChanged =
+            modifiedType == TREE_FILE_TYPE::SEXPR_SCHEMATIC || modifiedType == TREE_FILE_TYPE::LEGACY_SCHEMATIC;
+
+    if( schematicChanged )
+    {
+        m_sheetRefs.erase( SCH_HIERARCHY::PathKey( pathModified.GetFullPath() ) );
+        m_projectSchematics.reset();
+    }
+    else if( pathModified.GetExt() == FILEEXT::ProjectFileExtension )
+    {
+        m_projectSchematics.reset();
+    }
+
     wxString subdir = pathModified.GetPath();
     wxString fn = pathModified.GetFullPath();
 
@@ -1629,6 +1723,9 @@ void PROJECT_TREE_PANE::onFileSystemEvent( wxFileSystemWatcherEvent& event )
 
     if( !root_id.IsOk() )
         return;
+
+    if( !m_projectSchematics )
+        pruneSchematicRows( root_id, subdir );
 
     CallAfter( [this] ()
     {
@@ -1712,9 +1809,32 @@ void PROJECT_TREE_PANE::onFileSystemEvent( wxFileSystemWatcherEvent& event )
     }
         break;
 
-    default:
-        return;
-    }
+        case wxFSW_EVENT_MODIFY:
+        {
+            // The parent did not name this sheet when its file appeared, so offer the directory again
+            wxDir dir( subdir );
+
+            if( !schematicChanged || !dir.IsOpened() )
+                return;
+
+            std::vector<wxString> projects = getProjects( dir );
+            wxString              entry;
+
+            for( bool haveFile = dir.GetFirst( &entry ); haveFile; haveFile = dir.GetNext( &entry ) )
+            {
+                wxString name = subdir + wxFileName::GetPathSeparator() + entry;
+
+                if( FileType( name ) == TREE_FILE_TYPE::SEXPR_SCHEMATIC
+                    || FileType( name ) == TREE_FILE_TYPE::LEGACY_SCHEMATIC )
+                {
+                    addItemToProjectTree( name, root_id, &projects, false );
+                }
+            }
+        }
+        break;
+
+        default: return;
+        }
 
     // Sort filenames by alphabetic order
     m_TreeProject->SortChildren( root_id );
@@ -1924,6 +2044,7 @@ void PROJECT_TREE_PANE::EmptyTreePrj()
 void PROJECT_TREE_PANE::WaitForGitOperations()
 {
     m_branchQuery->Cancel();
+    m_gitSync->Cancel();
 
     if( gitRepo() )
     {
@@ -2018,7 +2139,8 @@ void PROJECT_TREE_PANE::syncGitListener()
     if( m_gitListenerSession.lock() == common )
         return;
 
-    m_branchQuery->Cancel();
+    // A read stuck behind an abandoned fetch would queue this session's reads behind it forever
+    m_branchQuery = std::make_unique<KIGIT_QUERY>();
     m_gitMenuBranches.clear();
     m_gitMenuIgnoreTargets.clear();
     m_gitMenuSession.reset();
@@ -2093,6 +2215,21 @@ static void saveAcceptedRemoteSettings( PROJECT& aProject, KIGIT_COMMON& aCommon
             } );
     aProject.GetLocalSettings().m_GitRepoUsername = aConfig.username;
     aProject.GetLocalSettings().m_GitSSHKey = aConfig.sshKey;
+
+    // The login entered with this remote is for its server, so a workspace session sends it nowhere else
+    const wxString endpoint = KIGIT::RemoteEndpoint( aConfig.url );
+
+    if( endpoint != aProject.GetLocalSettings().m_WorkspaceLoginEndpoint )
+    {
+        aProject.GetLocalSettings().m_WorkspaceLoginEndpoint = endpoint;
+
+        const std::optional<MDW_BACKEND_CHOICE> backend =
+                MDW_SETUP::Backend( aProject.GetProjectFile().WorkspaceBinding().backend_id );
+
+        // An open session on the repository keeps the server its Hello named until it reopens
+        if( backend && backend->binds_project_repository )
+            MDW_SETUP::CloseProjectSession( aProject.GetProjectFullName(), false );
+    }
 
     if( aConfig.connType == KIGIT_COMMON::GIT_CONN_TYPE::GIT_CONN_SSH )
         aProject.GetLocalSettings().m_GitRepoType = "ssh";
@@ -2962,63 +3099,82 @@ void PROJECT_TREE_PANE::onGitSyncTimer( wxTimerEvent& aEvent )
     if( !gitSettings.enableGit || gitSettings.updatInterval <= 0 || !m_TreeProject )
         return;
 
-    // Skip the tick rather than stack a second fetch. Assigning over a running std::async
-    // future blocks in its destructor, here on the UI thread.
-    if( gitTaskStillRunning( m_gitSyncTask ) )
-    {
-        wxLogTrace( traceGit, "onGitSyncTimer: previous fetch still running, skipping" );
-        m_gitSyncTimer.Start( gitSettings.updatInterval * 60 * 1000, wxTIMER_ONE_SHOT );
-        return;
-    }
-
     // Pin the session on the UI thread, so a concurrent release cannot free it while
     // PerformFetch() is inside it.
     std::shared_ptr<KIGIT_COMMON> common = gitCommon();
 
-    // Never the shared compute pool. A libgit2 network read parked there stalls DRC, zone
-    // filling and library loading.
-    m_gitSyncTask = std::async( std::launch::async,
-                                [this, common]()
-                                {
-                                    if( !common->GetRepo() )
-                                    {
-                                        wxLogTrace( traceGit, "onGitSyncTimer: No git repository found" );
-                                        return;
-                                    }
-
-                                    // Check if cancellation was requested (e.g., during shutdown)
-                                    if( common->IsShuttingDown() )
-                                    {
-                                        wxLogTrace( traceGit, "onGitSyncTimer: Cancelled" );
-                                        return;
-                                    }
-
-                                    GIT_PULL_HANDLER handler( common.get() );
-                                    bool                         fetched = handler.PerformFetch();
-                                    std::optional<KIGIT_FAILURE> kind = handler.GetFailureKind();
-                                    wxString                     summary = handler.PopError().summary;
-
-                                    // Only schedule the follow-up work if not cancelled
-                                    if( !common->IsShuttingDown() )
-                                        CallAfter(
-                                                [this, common, fetched, kind, summary]()
-                                                {
-                                                    // The project may have closed or changed while queued
-                                                    if( common->IsShuttingDown() || common != gitCommon() )
-                                                        return;
-
-                                                    reportGitSyncResult( fetched, kind, summary );
-                                                    gitStatusTimerHandler();
-
-                                                    // The panels show whether the remote is ahead, and the fetch
-                                                    // just moved the remote refs.
-                                                    common->NotifyRefreshListeners();
-                                                } );
-                                } );
+    if( !common->GetRepo() )
+    {
+        wxLogTrace( traceGit, "onGitSyncTimer: No git repository found" );
+    }
+    else if( m_gitSync->IsBusy() && m_gitSyncSession.lock() == common )
+    {
+        // A fetch abandoned with an earlier project may never return, so only one on this
+        // session holds back the next
+        wxLogTrace( traceGit, "onGitSyncTimer: previous fetch still running, skipping" );
+    }
+    else
+    {
+        startGitSync( common );
+    }
 
     wxLogTrace( traceGit, "onGitSyncTimer: Restarting git sync timer" );
     // We store the timer interval in minutes but wxTimer uses milliseconds
     m_gitSyncTimer.Start( gitSettings.updatInterval * 60 * 1000, wxTIMER_ONE_SHOT );
+}
+
+
+void PROJECT_TREE_PANE::startGitSync( const std::shared_ptr<KIGIT_COMMON>& aCommon )
+{
+    struct SYNC_RESULT
+    {
+        bool                         fetched = false;
+        std::optional<KIGIT_FAILURE> kind;
+        wxString                     summary;
+    };
+
+    auto result = std::make_shared<SYNC_RESULT>();
+    m_gitSyncSession = aCommon;
+
+    // Never the shared compute pool. A libgit2 network read parked there stalls DRC, zone
+    // filling and library loading.
+    m_gitSync->Start(
+            "fetch " + Prj().GetProjectPath().utf8_string(),
+            [common = aCommon, result]( const KIGIT_COMMON::CANCEL_TOKEN& aToken )
+            {
+                if( common->IsShuttingDown() )
+                {
+                    wxLogTrace( traceGit, "startGitSync: Cancelled" );
+                    return;
+                }
+
+                // A throw would skip the completion and leave every later tick skipped as busy
+                try
+                {
+                    GIT_PULL_HANDLER handler( common.get() );
+                    handler.SetCancelToken( aToken );
+                    result->fetched = handler.PerformFetch();
+                    result->kind = handler.GetFailureKind();
+                    result->summary = handler.PopError().summary;
+                }
+                catch( ... )
+                {
+                    wxLogTrace( traceGit, "startGitSync: fetch threw" );
+                }
+            },
+            [this, common = aCommon, result]()
+            {
+                // The project may have closed or changed while queued
+                if( common->IsShuttingDown() || common != gitCommon() )
+                    return;
+
+                reportGitSyncResult( result->fetched, result->kind, result->summary );
+                gitStatusTimerHandler();
+
+                // The panels show whether the remote is ahead, and the fetch
+                // just moved the remote refs.
+                common->NotifyRefreshListeners();
+            } );
 }
 
 
@@ -3066,8 +3222,8 @@ void PROJECT_TREE_PANE::gitStatusTimerHandler()
     if( common->IsShuttingDown() )
         return;
 
-    // See onGitSyncTimer: overwriting a still-running task's future abandons a task that holds
-    // a raw pointer to this pane, and the destructor would no longer wait for it.
+    // Overwriting a still-running task's future abandons a task that holds a raw pointer to this
+    // pane, and the destructor would no longer wait for it.
     if( gitTaskStillRunning( m_gitStatusIconTask ) )
     {
         // The running pass may have read the status before this change, so look again after it

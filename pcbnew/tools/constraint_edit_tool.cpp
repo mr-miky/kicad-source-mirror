@@ -761,19 +761,19 @@ void CONSTRAINT_EDIT_TOOL::SolveAfterMove( const std::vector<PCB_SHAPE*>& aShape
     if( !commit.Empty() )
         commit.Push( _( "Apply Geometric Constraint" ), APPEND_UNDO );
 
-    DiagnoseAfterMove( aShapes );
+    DiagnoseAfterMove( { aShapes.begin(), aShapes.end() } );
 }
 
 
-void CONSTRAINT_EDIT_TOOL::SolveAfterEdit( const std::vector<PCB_SHAPE*>& aShapes )
+void CONSTRAINT_EDIT_TOOL::SolveAfterEdit( const std::vector<BOARD_ITEM*>& aItems )
 {
-    if( aShapes.empty() || !board() || !BoardHasConstraints( board() ) )
+    if( aItems.empty() || !board() || !BoardHasConstraints( board() ) )
         return;
 
     BOARD_COMMIT            commit( this );
     std::vector<PCB_SHAPE*> modified;
 
-    ReSolveShapeClustersHoldingEdited( board(), aShapes, &modified,
+    ReSolveShapeClustersHoldingEdited( board(), aItems, &modified,
                                        [&]( BOARD_ITEM* aItem )
                                        {
                                            commit.Modify( aItem );
@@ -782,13 +782,13 @@ void CONSTRAINT_EDIT_TOOL::SolveAfterEdit( const std::vector<PCB_SHAPE*>& aShape
     if( !commit.Empty() )
         commit.Push( _( "Apply Geometric Constraint" ), APPEND_UNDO );
 
-    DiagnoseAfterMove( aShapes );
+    DiagnoseAfterMove( aItems );
 }
 
 
-void CONSTRAINT_EDIT_TOOL::DiagnoseAfterMove( const std::vector<PCB_SHAPE*>& aShapes )
+void CONSTRAINT_EDIT_TOOL::DiagnoseAfterMove( const std::vector<BOARD_ITEM*>& aItems )
 {
-    if( aShapes.empty() || !board() || !BoardHasConstraints( board() ) )
+    if( aItems.empty() || !board() || !BoardHasConstraints( board() ) )
         return;
 
     // Diagnose once and use it for both the views and the warning below, so a transform does not
@@ -799,10 +799,10 @@ void CONSTRAINT_EDIT_TOOL::DiagnoseAfterMove( const std::vector<PCB_SHAPE*>& aSh
     applyDiagnostics( diag );
 
     // If the edit left a moved shape's constraint unsatisfiable, say so even when the overlay is off.
-    bool overConstrained = std::ranges::any_of( aShapes,
-            [&]( const PCB_SHAPE* aShape )
+    bool overConstrained = std::ranges::any_of( aItems,
+            [&]( const BOARD_ITEM* aItem )
             {
-                auto it = diag.shapeStates.find( aShape->m_Uuid );
+                auto it = diag.shapeStates.find( aItem->m_Uuid );
                 return it != diag.shapeStates.end() && it->second == CONSTRAINT_STATE::OVER_CONSTRAINED;
             } );
 
@@ -1194,6 +1194,7 @@ int CONSTRAINT_EDIT_TOOL::pickShapeConstraint( PCB_CONSTRAINT_TYPE aType, const 
     picker->SetCursor( KICURSOR::BULLSEYE );
     picker->SetSnapping( true );
     picker->ClearHandlers();
+    frame()->SetStatusText( ConstraintSelectionHint( aType ) );
 
     picker->SetClickHandler(
             [&]( const VECTOR2D& aPoint ) -> bool
@@ -1262,6 +1263,7 @@ int CONSTRAINT_EDIT_TOOL::pickShapeConstraint( PCB_CONSTRAINT_TYPE aType, const 
             [&]( const int& )
             {
                 done = true;
+                frame()->SetStatusText( wxEmptyString );
             } );
 
     m_toolMgr->RunAction( ACTIONS::pickerTool, &aEvent );
@@ -1298,6 +1300,7 @@ int CONSTRAINT_EDIT_TOOL::pickLinearConstraint( PCB_CONSTRAINT_TYPE aType, const
     picker->SetCursor( KICURSOR::BULLSEYE );
     picker->SetSnapping( true );
     picker->ClearHandlers();
+    frame()->SetStatusText( ConstraintSelectionHint( aType ) );
 
     auto commitPointPair = [&]()
     {
@@ -1387,6 +1390,7 @@ int CONSTRAINT_EDIT_TOOL::pickLinearConstraint( PCB_CONSTRAINT_TYPE aType, const
             [&]( const int& )
             {
                 done = true;
+                frame()->SetStatusText( wxEmptyString );
             } );
 
     m_toolMgr->RunAction( ACTIONS::pickerTool, &aEvent );
@@ -1437,6 +1441,7 @@ int CONSTRAINT_EDIT_TOOL::AddPointConstraint( const TOOL_EVENT& aEvent )
     picker->SetCursor( KICURSOR::BULLSEYE );
     picker->SetSnapping( true );
     picker->ClearHandlers();
+    frame()->SetStatusText( ConstraintSelectionHint( type ) );
 
     picker->SetClickHandler(
             [&]( const VECTOR2D& aPoint ) -> bool
@@ -1537,6 +1542,7 @@ int CONSTRAINT_EDIT_TOOL::AddPointConstraint( const TOOL_EVENT& aEvent )
             [&]( const int& aFinalState )
             {
                 done = true;
+                frame()->SetStatusText( wxEmptyString );
             } );
 
     m_toolMgr->RunAction( ACTIONS::pickerTool, &aEvent );

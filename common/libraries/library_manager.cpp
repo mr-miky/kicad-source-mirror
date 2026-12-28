@@ -714,6 +714,9 @@ void LIBRARY_MANAGER::maintainPcmLibraries()
     const ENV_VAR_MAP& vars = Pgm().GetLocalEnvVariables();
     std::optional<wxString> packagesPath = ENV_VAR::GetVersionedEnvVarValue( vars, wxT( "3RD_PARTY" ) );
 
+    if( packagesPath )
+        packagesPath = ExpandEnvVarSubstitutions( *packagesPath, nullptr );
+
     if( packagesPath && settings->m_PcmLibAutoAdd )
     {
         // Scan for libraries in PCM packages directory
@@ -1073,9 +1076,8 @@ std::optional<LIBRARY_TABLE_ROW*> LIBRARY_MANAGER::GetRow( LIBRARY_TABLE_TYPE  a
 }
 
 
-std::optional<LIBRARY_TABLE_ROW*> LIBRARY_MANAGER::FindRowByURI( LIBRARY_TABLE_TYPE aType,
-        const wxString& aUri,
-        LIBRARY_TABLE_SCOPE aScope ) const
+std::optional<LIBRARY_TABLE_ROW*> LIBRARY_MANAGER::FindRowByURI( LIBRARY_TABLE_TYPE aType, const wxString& aUri,
+                                                                 LIBRARY_TABLE_SCOPE aScope ) const
 {
     for( LIBRARY_TABLE_ROW* row : Rows( aType, aScope, true ) )
     {
@@ -2258,9 +2260,28 @@ bool LIBRARY_MANAGER_ADAPTER::IsWritable( const wxString& aNickname ) const
 }
 
 
-bool LIBRARY_MANAGER_ADAPTER::CreateLibrary( const wxString& aNickname )
+bool LIBRARY_MANAGER_ADAPTER::CreateLibrary( const wxString& aNickname, LIBRARY_TABLE_SCOPE aScope )
 {
-    if( LIBRARY_RESULT<LIB_DATA*> result = loadIfNeeded( aNickname ); result.has_value() )
+    LIBRARY_RESULT<LIB_DATA*> result;
+
+    switch( aScope )
+    {
+    case LIBRARY_TABLE_SCOPE::PROJECT:
+        result = loadFromScope( aNickname, LIBRARY_TABLE_SCOPE::PROJECT, m_libraries, m_librariesMutex );
+        break;
+
+    case LIBRARY_TABLE_SCOPE::GLOBAL:
+        result = loadFromScope( aNickname, LIBRARY_TABLE_SCOPE::GLOBAL, globalLibs(), globalLibsMutex() );
+        break;
+
+    case LIBRARY_TABLE_SCOPE::BOTH:
+    case LIBRARY_TABLE_SCOPE::UNINITIALIZED:
+    default:
+        result = loadIfNeeded( aNickname );
+        break;
+    }
+
+    if( result.has_value() && *result )
     {
         LIB_DATA* data = *result;
         std::map<std::string, UTF8> options = data->row->GetOptionsMap();

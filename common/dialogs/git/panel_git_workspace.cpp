@@ -1270,11 +1270,7 @@ bool PANEL_GIT_WORKSPACE::canReadDesign() const
     if( !m_frame->HasKiway() || m_frame->Prj().IsNullProject() )
         return false;
 
-    return std::ranges::any_of( MdwDesignWriteTimes( m_frame->Prj() ),
-                                []( const std::filesystem::file_time_type& aTime )
-                                {
-                                    return aTime != std::filesystem::file_time_type::min();
-                                } );
+    return MdwDesignExists( m_frame->Prj() );
 }
 
 
@@ -1284,7 +1280,7 @@ bool PANEL_GIT_WORKSPACE::designPartsCurrent() const
 
     // A save since the read may have placed or removed parts
     return m_designParts && m_designParts->project == project.GetProjectFullName()
-           && m_designParts->savedAt == MdwDesignWriteTimes( project );
+           && m_designParts->read.savedAt == MdwWriteTimes( m_designParts->read.files );
 }
 
 
@@ -1293,10 +1289,10 @@ wxString PANEL_GIT_WORKSPACE::whereUsedText() const
     if( !designPartsCurrent() )
         return wxString();
 
-    if( !m_designParts->unread.IsEmpty() )
-        return m_designParts->unread;
+    if( !m_designParts->read.unread.IsEmpty() )
+        return m_designParts->read.unread;
 
-    return WorkspaceWhereUsedText( MdwWhereUsed( m_designParts->inputs, selectedRef() ) );
+    return WorkspaceWhereUsedText( MdwWhereUsed( m_designParts->read.inputs, selectedRef() ) );
 }
 
 
@@ -1306,11 +1302,9 @@ void PANEL_GIT_WORKSPACE::findWhereUsed()
     if( m_readingDesign || !memberLibrary() || !canReadDesign() )
         return;
 
-    // Read every time, since saving only a child sheet leaves the root files' times unchanged
-    PROJECT& project = m_frame->Prj();
-
-    // Times taken first, so a save during the read leaves the result stale rather than current
-    DESIGN_PARTS                       parts{ project.GetProjectFullName(), MdwDesignWriteTimes( project ), {}, {} };
+    // Read every time, since a library row change can match the parts to other members
+    PROJECT&                           project = m_frame->Prj();
+    DESIGN_PARTS                       parts{ project.GetProjectFullName(), {} };
     std::weak_ptr<PANEL_GIT_WORKSPACE> alive = m_lifetime;
 
     m_readingDesign = true;
@@ -1318,7 +1312,7 @@ void PANEL_GIT_WORKSPACE::findWhereUsed()
     try
     {
         // Not on a worker, since the schematic read borrows the live PROJECT's settings an open editor uses
-        parts.unread = MdwCollectPlacedParts( this, m_frame->Kiway(), project, parts.inputs );
+        parts.read = MdwCollectPlacedParts( this, m_frame->Kiway(), project );
     }
     catch( ... )
     {
@@ -1358,7 +1352,7 @@ void PANEL_GIT_WORKSPACE::readTransitions()
 
     m_permissionsOp = MDW_OP();
     m_permissionsReading = false;
-    m_transitionPermission = kiapi::workspace::Permission();
+    m_transitionPermission = kicad::mdw::Permission();
 
     // A member never released has no revision to name, and naming none lets a release landing meanwhile be changed
     if( !source || !source->Has( MDW_CAPABILITY_GROUP::LIFECYCLE ) || ( m_member && selectedRevision().IsEmpty() ) )
@@ -1369,7 +1363,7 @@ void PANEL_GIT_WORKSPACE::readTransitions()
         return;
     }
 
-    using TRANSITIONS = std::vector<kiapi::workspace::LifecycleTransition>;
+    using TRANSITIONS = std::vector<kicad::mdw::LifecycleTransition>;
 
     MDW_PART part( source, selectedRef() );
 
@@ -1391,7 +1385,7 @@ void PANEL_GIT_WORKSPACE::readTransitions()
     if( !source->Has( MDW_CAPABILITY_GROUP::PERMISSIONS ) )
         return;
 
-    using PERMISSIONS = std::vector<kiapi::workspace::Permission>;
+    using PERMISSIONS = std::vector<kicad::mdw::Permission>;
 
     // A refusal the transitions do not carry would otherwise show only once the change is submitted
     m_permissionsReading = true;
@@ -1405,7 +1399,7 @@ void PANEL_GIT_WORKSPACE::readTransitions()
                 m_permissionsReading = false;
 
                 auto it = std::ranges::find_if( aPermissions,
-                                                []( const kiapi::workspace::Permission& aPermission )
+                                                []( const kicad::mdw::Permission& aPermission )
                                                 {
                                                     return aPermission.name() == "transition";
                                                 } );
@@ -1858,7 +1852,7 @@ void PANEL_GIT_WORKSPACE::hideDetail()
     m_transitions.clear();
     m_permissionsOp = MDW_OP();
     m_permissionsReading = false;
-    m_transitionPermission = kiapi::workspace::Permission();
+    m_transitionPermission = kicad::mdw::Permission();
     m_versions->Clear();
 
     if( m_workspaceSplitter->IsSplit() )
@@ -1922,12 +1916,12 @@ void PANEL_GIT_WORKSPACE::onChangeState()
     const std::optional<MEMBER_TARGET>                       shown = shownMemberTarget();
     const bool                                               member = m_member.has_value();
     const wxString name = member ? m_member->entry.member.name : m_selectedItem.display_name;
-    const std::vector<kiapi::workspace::LifecycleTransition> transitions = m_transitions;
+    const std::vector<kicad::mdw::LifecycleTransition> transitions = m_transitions;
     std::vector<MDW_PART_ACTION>                             actions;
 
-    for( const kiapi::workspace::LifecycleTransition& transition : transitions )
+    for( const kicad::mdw::LifecycleTransition& transition : transitions )
     {
-        bool denied = transition.permission().state() == kiapi::workspace::PS_DENIED;
+        bool denied = transition.permission().state() == kicad::mdw::PS_DENIED;
 
         MDW_PART_ACTION action( MDW_PART_ACTION::ID::TRANSITION,
                                 denied ? MDW_PART_ACTION::STATE::DENIED : MDW_PART_ACTION::STATE::ALLOWED,
@@ -1964,7 +1958,7 @@ void PANEL_GIT_WORKSPACE::onChangeState()
         return;
     }
 
-    if( m_transitionPermission.state() == kiapi::workspace::PS_DENIED )
+    if( m_transitionPermission.state() == kicad::mdw::PS_DENIED )
     {
         MdwReportFailure( this, failed, wxString::FromUTF8( m_transitionPermission.reason() ) );
         return;

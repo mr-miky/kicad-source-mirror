@@ -53,6 +53,7 @@
 #include <text_eval/text_eval_vcs.h>
 #include <wildcards_and_files_ext.h>
 #include <env_vars.h>
+#include <common.h>
 #include <libraries/library_manager.h>
 
 
@@ -269,8 +270,11 @@ void SETTINGS_MANAGER::FlushAndRelease( JSON_SETTINGS* aSettings, bool aSave )
 }
 
 
-COLOR_SETTINGS* SETTINGS_MANAGER::GetColorSettings( const wxString& aName )
+COLOR_SETTINGS* SETTINGS_MANAGER::GetColorSettings( const wxString& aName, bool* aFound )
 {
+    if( aFound )
+        *aFound = true;
+
     // Find settings the fast way
     if( m_color_settings.count( aName ) )
         return m_color_settings.at( aName );
@@ -287,6 +291,15 @@ COLOR_SETTINGS* SETTINGS_MANAGER::GetColorSettings( const wxString& aName )
         return it->second;
     }
 
+    // Serve repeat misses from memory since redraws look the theme up per layer
+    if( m_knownMissingColorThemes.count( aName ) )
+    {
+        if( aFound )
+            *aFound = false;
+
+        return m_missingColorSettings.at( aName ).get();
+    }
+
     // No match? See if we can load it
     if( !aName.empty() )
     {
@@ -294,6 +307,27 @@ COLOR_SETTINGS* SETTINGS_MANAGER::GetColorSettings( const wxString& aName )
 
         if( !ret )
         {
+            if( aFound )
+                *aFound = false;
+
+            // Create only the user theme on demand so a missing name never joins the theme list
+            // Others get a private copy so in-session color tweaks cannot reach the shared built-in
+            if( aName != DEFAULT_THEME )
+            {
+                auto missing = m_missingColorSettings.find( aName );
+
+                if( missing == m_missingColorSettings.end() )
+                {
+                    auto fallback = std::make_unique<COLOR_SETTINGS>(
+                            *m_color_settings.at( COLOR_SETTINGS::COLOR_BUILTIN_DEFAULT ) );
+                    fallback->SetReadOnly( true );
+                    missing = m_missingColorSettings.emplace( aName, std::move( fallback ) ).first;
+                }
+
+                m_knownMissingColorThemes.insert( aName );
+                return missing->second.get();
+            }
+
             ret = registerColorSettings( aName );
             *ret = *m_color_settings.at( COLOR_SETTINGS::COLOR_BUILTIN_DEFAULT );
             ret->SetFilename( DEFAULT_THEME );
@@ -302,6 +336,9 @@ COLOR_SETTINGS* SETTINGS_MANAGER::GetColorSettings( const wxString& aName )
 
         return ret;
     }
+
+    if( aFound )
+        *aFound = false;
 
     // This had better work
     return m_color_settings.at( COLOR_SETTINGS::COLOR_BUILTIN_DEFAULT );
@@ -377,13 +414,15 @@ public:
 };
 
 
-COLOR_SETTINGS* SETTINGS_MANAGER::registerColorSettings( const wxString& aName, bool aAbsolutePath )
+COLOR_SETTINGS* SETTINGS_MANAGER::registerColorSettings( const wxString& aName, bool aAbsolutePath, bool aReadOnly )
 {
     if( !m_color_settings.count( aName ) )
     {
-        COLOR_SETTINGS* colorSettings = RegisterSettings( new COLOR_SETTINGS( aName,
-                                                                              aAbsolutePath ) );
-        m_color_settings[aName] = colorSettings;
+        COLOR_SETTINGS* colorSettings = new COLOR_SETTINGS( aName, aAbsolutePath );
+
+        // Set before loading, or migration writes the upgraded theme over the read-only original
+        colorSettings->SetReadOnly( aReadOnly );
+        m_color_settings[aName] = RegisterSettings( colorSettings );
     }
 
     return m_color_settings.at( aName );
@@ -429,7 +468,7 @@ void SETTINGS_MANAGER::loadAllColorSettings()
     auto               it = env.find( ENV_VAR::GetVersionedEnvVarName( wxS( "3RD_PARTY" ) ) );
 
     if( it != env.end() && !it->second.GetValue().IsEmpty() )
-        third_party_path.SetPath( it->second.GetValue() );
+        third_party_path.SetPath( ExpandEnvVarSubstitutions( it->second.GetValue(), nullptr ) );
     else
         third_party_path.SetPath( PATHS::GetDefault3rdPartyPath() );
 
@@ -453,8 +492,7 @@ void SETTINGS_MANAGER::loadAllColorSettings()
     JSON_DIR_TRAVERSER readOnlyLoader(
             [&]( const wxFileName& aFilename )
             {
-                COLOR_SETTINGS* settings = registerColorSettings( aFilename.GetFullPath(), true );
-                settings->SetReadOnly( true );
+                registerColorSettings( aFilename.GetFullPath(), true, true );
             } );
 
     if( system_colors_dir.IsOpened() )
@@ -499,6 +537,13 @@ void SETTINGS_MANAGER::ReloadColorSettings()
 {
     m_color_settings.clear();
     loadAllColorSettings();
+
+    // Missing themes may exist now, so probe them again
+    m_knownMissingColorThemes.clear();
+
+    // Frames keep pointers to the copies, so refresh them in place
+    for( auto& entry : m_missingColorSettings )
+        *entry.second = *m_color_settings.at( COLOR_SETTINGS::COLOR_BUILTIN_DEFAULT );
 }
 
 

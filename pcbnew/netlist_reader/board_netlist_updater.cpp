@@ -33,10 +33,12 @@
 #include <component_classes/component_class_manager.h>
 #include <netinfo.h>
 #include <footprint.h>
+#include <generators/pcb_via_stitch.h>
 #include <netlist_reader/pcb_netlist_utils.h>
 #include <pad.h>
 #include <pcb_group.h>
 #include <pcb_track.h>
+#include <spread_footprints.h>
 #include <zone.h>
 #include <string_utils.h>
 #include <algorithm>
@@ -170,16 +172,29 @@ VECTOR2I BOARD_NETLIST_UPDATER::estimateFootprintInsertionPosition()
 {
     VECTOR2I bestPosition;
 
-    if( !m_board->IsEmpty() )
-    {
-        // Position new components below any existing board features.
-        BOX2I bbox = m_board->GetBoardEdgesBoundingBox();
+    // The outline, plus everything that can carry a net, whatever layer it is on and whether or
+    // not that layer is visible. New footprints go below all of it.
+    BOX2I occupied = m_board->GetBoardEdgesBoundingBox();
 
-        if( bbox.GetWidth() || bbox.GetHeight() )
-        {
-            bestPosition.x = bbox.Centre().x;
-            bestPosition.y = bbox.GetBottom() + pcbIUScale.mmToIU( 10 );
-        }
+    for( PCB_TRACK* track : m_board->Tracks() )
+        occupied.Merge( track->GetBoundingBox() );
+
+    for( ZONE* zone : m_board->Zones() )
+        occupied.Merge( zone->GetBoundingBox() );
+
+    for( FOOTPRINT* footprint : m_board->Footprints() )
+        occupied.Merge( footprint->GetBoundingBox() );
+
+    for( BOARD_ITEM* item : m_board->Drawings() )
+    {
+        if( item->IsOnCopperLayer() )
+            occupied.Merge( item->GetBoundingBox() );
+    }
+
+    if( occupied.GetWidth() || occupied.GetHeight() )
+    {
+        bestPosition.x = occupied.GetLeft();
+        bestPosition.y = occupied.GetBottom() + pcbIUScale.mmToIU( 10 );
     }
     else
     {
@@ -254,13 +269,6 @@ FOOTPRINT* BOARD_NETLIST_UPDATER::addNewFootprint( COMPONENT* aComponent, const 
 
         footprint->SetParent( m_board );
         footprint->SetPosition( estimateFootprintInsertionPosition() );
-
-        // This flag is used to prevent connectivity from considering the footprint during its
-        // initial build after the footprint is committed, because we're going to immediately start
-        // a move operation on the footprint and don't want its pads to drive nets onto vias/tracks
-        // it happens to land on at the initial position.
-        if( m_willDrag )
-            footprint->SetAttributes( footprint->GetAttributes() | FP_JUST_ADDED );
 
         m_addedFootprints.push_back( footprint );
         m_commit.Add( footprint );
@@ -1415,9 +1423,8 @@ bool BOARD_NETLIST_UPDATER::fpidsEquivalent( const LIB_ID& aBoardFpid, const LIB
 }
 
 
-void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent,
-                                                    const std::vector<FOOTPRINT*>& aFootprints,
-                                                    const LIB_ID& aBaseFpid )
+void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent, const std::vector<FOOTPRINT*>& aFootprints,
+                                                    const LIB_ID& aBaseFpid, FOOTPRINT* aBaseFootprint )
 {
     wxString    msg;
     const auto& variants = aComponent->GetVariants();
@@ -1522,7 +1529,10 @@ void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent,
                     }
                 };
 
-        bool isBaseFootprint = fpidsEquivalent( footprint->GetFPID(), aBaseFpid );
+        // The caller resolved which board footprint stands for the symbol's own footprint. Its
+        // FPID can still be the old one
+        bool isBaseFootprint =
+                aBaseFootprint ? footprint == aBaseFootprint : fpidsEquivalent( footprint->GetFPID(), aBaseFpid );
 
         // The footprint's own DNP flag before this pass forces the default-variant hiding below.
         // The per-variant target for a footprint that IS the active choice must fall back to this
@@ -1535,7 +1545,7 @@ void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent,
         // sees the correct effective DNP when deciding whether an explicit per-variant override is
         // needed; otherwise a footprint kept populated for its own variant would not converge until
         // a second netlist update.
-        if( !isBaseFootprint && !effectiveFootprintDnp )
+        if( !isBaseFootprint && !effectiveFootprintDnp && aFootprints.size() > 1 )
         {
             msg.Printf( m_isDryRun ? _( "Add %s 'Do not place' fabrication attribute." )
                                    : _( "Added %s 'Do not place' fabrication attribute." ),
@@ -1564,8 +1574,11 @@ void BOARD_NETLIST_UPDATER::applyComponentVariants( COMPONENT* aComponent,
             // During dry run, just read current state. During actual run, create variant if needed.
             FOOTPRINT_VARIANT* currentVariant = footprint->GetVariant( info.name );
 
-            // Check if this footprint is the active one for this variant
-            bool isAssociatedFootprint = fpidsEquivalent( footprint->GetFPID(), info.variantFPID );
+            // Check if this footprint is the active one for this variant. A variant that does
+            // not override the footprint selects the symbol's own footprint, whatever FPID that
+            // board footprint currently carries.
+            const LIB_ID& selectedFpid = isBaseFootprint ? aBaseFpid : footprint->GetFPID();
+            bool          isAssociatedFootprint = fpidsEquivalent( selectedFpid, info.variantFPID );
 
             // If this footprint is not active, and it's not one of multiple footprints that share
             // a RefDes (one per variant), then it doesn't need variant info for it.
@@ -2040,6 +2053,55 @@ bool BOARD_NETLIST_UPDATER::updateCopperZoneNets( NETLIST& aNetlist )
                 m_reporter->Report( msg, RPT_SEVERITY_WARNING );
                 ++m_warningCount;
             }
+        }
+    }
+
+    auto renamed =
+            [&]( const wxString& aNetName ) -> wxString
+            {
+                if( aNetName.IsEmpty() || netlistNetnames.count( aNetName ) )
+                    return aNetName;
+
+                auto it = m_oldToNewNets.find( aNetName );
+                return it != m_oldToNewNets.end() ? it->second : aNetName;
+            };
+
+    // Via stitch areas follow a renamed net the same way their loose vias do
+    for( PCB_GENERATOR* generator : m_board->Generators() )
+    {
+        PCB_VIA_STITCH* stitch = dynamic_cast<PCB_VIA_STITCH*>( generator );
+
+        if( !stitch )
+            continue;
+
+        const wxString netName = stitch->GetNetName();
+        const wxString guardedName = stitch->GetGuardedNetName();
+        const wxString newNetName = renamed( netName );
+        const wxString newGuardedName = renamed( guardedName );
+
+        if( newNetName == netName && newGuardedName == guardedName )
+            continue;
+
+        if( !m_isDryRun )
+        {
+            m_commit.Modify( stitch );
+
+            if( newNetName != netName )
+                stitch->SetNetName( newNetName );
+
+            if( newGuardedName != guardedName )
+                stitch->SetGuardedNetName( newGuardedName );
+        }
+
+        for( const auto& [from, to] : { std::pair( netName, newNetName ), std::pair( guardedName, newGuardedName ) } )
+        {
+            if( from == to )
+                continue;
+
+            msg.Printf( m_isDryRun ? _( "Reconnect via stitching from %s to %s." )
+                                   : _( "Reconnected via stitching from %s to %s." ),
+                        EscapeHTML( UnescapeString( from ) ), EscapeHTML( UnescapeString( to ) ) );
+            m_reporter->Report( msg, RPT_SEVERITY_ACTION );
         }
     }
 
@@ -2537,7 +2599,7 @@ bool BOARD_NETLIST_UPDATER::UpdateNetlist( NETLIST& aNetlist )
         }
 
         if( !componentFootprints.empty() )
-            applyComponentVariants( component, componentFootprints, baseFpid );
+            applyComponentVariants( component, componentFootprints, baseFpid, baseFootprint );
     }
 
     updateCopperZoneNets( aNetlist );
@@ -2742,6 +2804,8 @@ bool BOARD_NETLIST_UPDATER::UpdateNetlist( NETLIST& aNetlist )
             if( !updatedVariantNames.empty() )
                 m_board->SetVariantNames( updatedVariantNames );
         }
+
+        SpreadFootprints( &m_addedFootprints, estimateFootprintInsertionPosition(), true );
 
         // When new footprints are added, the automatic zone refill is disabled because:
         // * it creates crashes when calculating dynamic ratsnests if auto refill is enabled.

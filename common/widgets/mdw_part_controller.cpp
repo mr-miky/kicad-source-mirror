@@ -46,6 +46,7 @@
 #include <string_utils.h>
 #include <wildcards_and_files_ext.h>
 #include <mdw/mdw_claim_text.h>
+#include <mdw_runtime/mdw_file_io.h>
 #include <widgets/mdw_editing.h>
 
 #include <wx/choicdlg.h>
@@ -55,8 +56,7 @@
 #include <wx/textdlg.h>
 
 #include <algorithm>
-#include <fstream>
-#include <iterator>
+#include <optional>
 
 
 namespace
@@ -143,10 +143,10 @@ FOOTPRINT_FACT footprintFact( const MDW_RELEASE_ITEM& aItem )
     std::optional<MDW_PART_FACTS> facts =
             MDW_MEMBER_INDEX::Get().LatestFacts( MDW_LIBRARY_TYPE::FOOTPRINT, footprintId );
 
-    if( !facts || facts->statuses.front() == kiapi::mdw::PPS_RELEASED )
+    if( !facts || facts->statuses.front() == kicad::mdw::PPS_RELEASED )
         return {};
 
-    const bool exists = facts->statuses.front() != kiapi::mdw::PPS_UNKNOWN || footprintFileExists( footprintId );
+    const bool exists = facts->statuses.front() != kicad::mdw::PPS_UNKNOWN || footprintFileExists( footprintId );
 
     return { wxString::Format( _( "%s uses the footprint %s." ), aItem.name, footprintId.GetUniStringLibId() )
                      + wxS( " " ) + MdwFootprintFactText( *facts, exists ),
@@ -158,15 +158,15 @@ FOOTPRINT_FACT footprintFact( const MDW_RELEASE_ITEM& aItem )
 
 wxString MdwFootprintFactText( const MDW_PART_FACTS& aFacts, bool aExists )
 {
-    const kiapi::mdw::PlacedPartStatus status = aFacts.statuses.front();
+    const kicad::mdw::PlacedPartStatus status = aFacts.statuses.front();
 
-    if( status == kiapi::mdw::PPS_UNKNOWN && !aExists )
+    if( status == kicad::mdw::PPS_UNKNOWN && !aExists )
         return _( "It does not exist." );
 
-    if( status == kiapi::mdw::PPS_UNVERIFIED )
+    if( status == kicad::mdw::PPS_UNVERIFIED )
         return wxString::Format( _( "Its release could not be checked (%s)." ), MdwPlacedStatusText( aFacts ) );
 
-    if( status == kiapi::mdw::PPS_NOT_FOR_NEW_DESIGNS )
+    if( status == kicad::mdw::PPS_NOT_FOR_NEW_DESIGNS )
         return wxString::Format( _( "Its revision %s is not for new designs." ), aFacts.matched_revision_label );
 
     return wxString::Format( _( "It is not released (%s)." ), MdwPlacedStatusText( aFacts ) );
@@ -432,11 +432,10 @@ MDW_OP MdwRestorePart( const MDW_PART_TARGET& aTarget, const wxString& aRevision
                     return;
                 }
 
-                std::ifstream in( ToFsPath( released ), std::ios::binary );
-                std::string   text( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+                std::optional<std::string> text = MDW_ReadFile( ToFsPath( released ) );
 
                 // The source sends a file holding only this part, which takes the edited one's place
-                if( !in.is_open() || !MDW_SETUP::WriteMember( member.relative_path, member, text, upgrade ) )
+                if( !text || !MDW_SETUP::WriteMember( member.relative_path, member, *text, upgrade ) )
                 {
                     done( MDW_RESULT::Fail( MDW_ERROR_CODE::INTERNAL, member.relative_path ), MDW_NONE() );
                     return;
@@ -568,7 +567,7 @@ void MDW_PART_CONTROLLER::read()
         {
             m_reads.push_back( source->Permissions(
                     MDW_ITEM_REF(), wxEmptyString,
-                    [this]( const MDW_RESULT& aResult, const std::vector<kiapi::workspace::Permission>& aPermissions )
+                    [this]( const MDW_RESULT& aResult, const std::vector<kicad::mdw::Permission>& aPermissions )
                     {
                         if( !aResult.IsOk() )
                             return;
@@ -611,7 +610,7 @@ void MDW_PART_CONTROLLER::read()
         // Read each time, so a new sign-in is seen without a restart
         m_reads.push_back( source->Permissions(
                 MDW_ITEM_REF(), wxEmptyString,
-                [this]( const MDW_RESULT& aResult, const std::vector<kiapi::workspace::Permission>& aPermissions )
+                [this]( const MDW_RESULT& aResult, const std::vector<kicad::mdw::Permission>& aPermissions )
                 {
                     if( !aResult.IsOk() )
                         return;
@@ -622,7 +621,7 @@ void MDW_PART_CONTROLLER::read()
 
         m_reads.push_back( source->Permissions(
                 m_target->item, wxEmptyString,
-                [this]( const MDW_RESULT& aResult, const std::vector<kiapi::workspace::Permission>& aPermissions )
+                [this]( const MDW_RESULT& aResult, const std::vector<kicad::mdw::Permission>& aPermissions )
                 {
                     if( !aResult.IsOk() )
                         return;
@@ -635,7 +634,7 @@ void MDW_PART_CONTROLLER::read()
     if( m_state.lifecycle )
     {
         m_reads.push_back( part.Definition(
-                [this]( const MDW_RESULT& aResult, const kiapi::workspace::LifecycleDefinition& aDefinition )
+                [this]( const MDW_RESULT& aResult, const kicad::mdw::LifecycleDefinition& aDefinition )
                 {
                     if( !aResult.IsOk() )
                         return;
@@ -648,7 +647,7 @@ void MDW_PART_CONTROLLER::read()
                 wxEmptyString,
                 [this, alive = std::weak_ptr<bool>( m_lifetime )](
                         const MDW_RESULT&                                         aResult,
-                        const std::vector<kiapi::workspace::LifecycleTransition>& aTransitions )
+                        const std::vector<kicad::mdw::LifecycleTransition>& aTransitions )
                 {
                     m_transitionsRead = true;
 
@@ -1011,7 +1010,7 @@ wxString MDW_PART_CONTROLLER::Message() const
     MDW_PART_STATE state = m_state;
 
     auto named = std::find_if( m_states.begin(), m_states.end(),
-                               [&]( const kiapi::workspace::CustomState& aState )
+                               [&]( const kicad::mdw::CustomState& aState )
                                {
                                    return aState.state_id() == state.state.state_id.utf8_string();
                                } );
@@ -1046,7 +1045,7 @@ wxString MDW_PART_CONTROLLER::Label( const MDW_PART_ACTION& aAction )
     case MDW_PART_ACTION::ID::CANCEL_REVISION: return _( "Cancel Revision" );
     case MDW_PART_ACTION::ID::RELEASE:         return _( "Release..." );
     case MDW_PART_ACTION::ID::RELEASE_CLAIM:
-        return aAction.label.IsEmpty() ? wxString( _( "Release Editing Claim..." ) ) : aAction.label;
+        return aAction.label.IsEmpty() ? wxString( _( "Clear Editing Claim..." ) ) : aAction.label;
     case MDW_PART_ACTION::ID::HISTORY:         return _( "History..." );
     case MDW_PART_ACTION::ID::TRANSITION:
         return aAction.label.IsEmpty() ? wxString( _( "Change State..." ) ) : aAction.label;
@@ -1070,7 +1069,12 @@ wxString MDW_PART_CONTROLLER::Refusal( const MDW_PART_ACTION& aAction )
         return wxString::Format( _( "You may not release it: %s" ), aAction.reason );
 
     case MDW_PART_ACTION::ID::RELEASE_CLAIM:
-        return wxString::Format( _( "You may not release the editing claim: %s" ), aAction.reason );
+    {
+        // The command names a claim or a lock, so the refusal quotes it
+        wxString command = Label( aAction );
+        command.EndsWith( wxS( "..." ), &command );
+        return wxString::Format( _( "%s is not allowed: %s" ), command, aAction.reason );
+    }
 
     default:
         return wxString::Format( _( "%s is not allowed: %s" ), Label( aAction ), aAction.reason );
@@ -1389,8 +1393,10 @@ void MDW_PART_CONTROLLER::ReleaseClaim()
 
                 if( !aResult.IsOk() )
                 {
-                    failed( key, wxString::Format( _( "Could not release %s's claim on %s: %s" ), holder, name,
-                                                   MdwErrorText( aResult ) ) );
+                    wxString what = advisory ? _( "Could not clear %s's claim on %s: %s" )
+                                             : _( "Could not break %s's lock on %s: %s" );
+
+                    failed( key, wxString::Format( what, holder, name, MdwErrorText( aResult ) ) );
                 }
 
                 if( !m_target || partKey() != key )
@@ -1399,7 +1405,7 @@ void MDW_PART_CONTROLLER::ReleaseClaim()
                 if( aResult.IsOk() )
                 {
                     m_state.lock = aLock;
-                    setOutcome( advisory ? wxString::Format( _( "Released %s's claim on %s." ), holder, name )
+                    setOutcome( advisory ? wxString::Format( _( "Cleared %s's claim on %s." ), holder, name )
                                          : wxString::Format( _( "Broke %s's lock on %s." ), holder, name ) );
                 }
 
@@ -1434,11 +1440,11 @@ void MDW_PART_CONTROLLER::Transition( const wxString& aTargetStateId )
 
 
 std::optional<wxString> MdwTransitionComment( wxWindow* aParent, const wxString& aName,
-                                              const std::vector<kiapi::workspace::LifecycleTransition>& aTransitions,
+                                              const std::vector<kicad::mdw::LifecycleTransition>& aTransitions,
                                               const wxString&                                           aTargetStateId )
 {
     auto chosen = std::ranges::find_if( aTransitions,
-                                        [&]( const kiapi::workspace::LifecycleTransition& aTransition )
+                                        [&]( const kicad::mdw::LifecycleTransition& aTransition )
                                         {
                                             return aTransition.target_state_id() == aTargetStateId.utf8_string();
                                         } );
@@ -1867,7 +1873,7 @@ void MDW_PART_CONTROLLER::release( const MDW_RELEASE_ITEM& aItem, const wxString
                 }
                 else if( pending )
                 {
-                    outcome = aChange.pending.reason;
+                    outcome = MdwScrubBackendText( aChange.pending.reason );
 
                     if( stillOpen )
                         m_state.pending = aChange.pending;

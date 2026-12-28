@@ -63,6 +63,9 @@ public:
     /// The private key the project's git remote signs in with, empty for the default keys, or none when not asked
     std::optional<wxString> GetSSHKey() const;
 
+    /// The server the project repository's login was entered for, empty for a backend that reads no remote
+    wxString GetLoginEndpoint() const { return m_remoteEndpoint; }
+
 private:
     bool TransferDataToWindow() override;
     bool TransferDataFromWindow() override;
@@ -72,6 +75,7 @@ private:
     void OnSSHKeyCheck( wxCommandEvent& aEvent ) override;
     void OnTestConnection( wxCommandEvent& aEvent ) override;
     void OnFindProduct( wxCommandEvent& aEvent ) override;
+    void OnLoginText( wxCommandEvent& aEvent ) override;
 
     /// Stop the backend a passing test left running, since what it was tested with may have changed
     void dropTested();
@@ -81,23 +85,35 @@ private:
 
     MDW_PROJECT_BINDING collectBinding() const;
 
+    /// The server the backend and binding fields name, which a login typed now is held for
+    MDW_HELD_LOGIN::DESTINATION loginDestination() const;
+
     /// Enable the sign-in fields the project's git remote uses, as the git remote dialog does
     void updateAuthControls();
 
     /// The key a sign-in sends, empty for the default keys
     wxString sshKeyFile() const;
 
+    /// The remote is reached over SSH and the backend's sign-in form takes its key
+    bool keyAuth() const;
+
     /// True, with the reason in the status line, when the picked key cannot be offered
     bool reportUnusableKey();
+
+    /// Put back the SSH username the remote's address names, which a refused login clears from its disabled field
+    void refillAddressUsername();
 
     wxString            m_projectPath;
     MDW_PROJECT_BINDING m_binding;
     MDW_PROJECT_BINDING m_result;
     wxString            m_username;
+    MDW_HELD_LOGIN      m_heldLogin;
 
     /// The transport of the project's git remote when the backend signs in through it, else none
     std::optional<KIGIT::GIT_CONN_TYPE> m_remoteType;
     wxString                            m_remoteUsername; ///< The SSH username the remote's address names
+    wxString                            m_remoteEndpoint; ///< The server the remote's address reaches
+    bool                                m_asksKeyFile = false; ///< The backend's sign-in form takes the key
 
     /// The session of the last passing test, which lists products without a second login
     std::shared_ptr<MDW_SESSION> m_tested;

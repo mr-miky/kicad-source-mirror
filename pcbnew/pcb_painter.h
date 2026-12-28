@@ -43,6 +43,7 @@ class PCB_DISPLAY_OPTIONS;
 class PCBNEW_SETTINGS;
 class PCB_VIEWERS_SETTINGS_BASE;
 class BOARD_ITEM;
+class BOARD_CONNECTED_ITEM;
 class PCB_ARC;
 class BOARD;
 class PCB_VIA;
@@ -130,6 +131,27 @@ public:
     bool HasCanvasFadedLayers() const { return m_canvasFadedLayers.any(); }
 
     /**
+     * Let the canvas apply only the net highlight fade to these VIEW layers. High contrast still
+     * recolors their items, as it depends on the item there.
+     */
+    void SetHighlightFadedLayers( const std::bitset<MAX_LAYERS_FOR_VIEW>& aLayers )
+    {
+        m_highlightFadedLayers = aLayers;
+    }
+
+    /**
+     * @return true if the canvas applies the net highlight fade to \a aLayer, either alone or with
+     *         the high contrast fade.
+     */
+    bool IsHighlightFadedLayer( int aLayer ) const;
+
+    /**
+     * @return the color of a mark drawn in the color of \a aCopperLayer inside a group on hole layer
+     *         \a aHoleLayer, such as a blind via layer pair half or a backdrill dash.
+     */
+    COLOR4D GetHoleMarkColor( const BOARD_ITEM* aItem, int aCopperLayer, int aHoleLayer ) const;
+
+    /**
      * @copydoc RENDER_SETTINGS::GetLayerDim()
      */
     bool GetLayerDim( int aLayer, COLOR4D& aToward, double& aKeep ) const override;
@@ -138,6 +160,11 @@ public:
      * @copydoc RENDER_SETTINGS::IsDimExempt()
      */
     bool IsDimExempt( const VIEW_ITEM* aItem ) const override;
+
+    /**
+     * @return true if items on \a aLayer keep their color whatever nets are highlighted.
+     */
+    bool IgnoresNetHighlight( int aLayer ) const;
 
     bool GetShowPageLimits() const override;
 
@@ -179,9 +206,26 @@ public:
     std::set<int>& GetHiddenNets() { return m_hiddenNets; }
     const std::set<int>& GetHiddenNets() const { return m_hiddenNets; }
 
-    // Net chain highlight support (grouped nets).  Empty when no chain highlight active.
-    const wxString& GetHighlightedNetChain() const { return m_highlightedNetChain; }
-    void SetHighlightedNetChain( const wxString& aNetChain ) { m_highlightedNetChain = aNetChain; }
+    // Net chain highlight support (grouped nets).  Empty unless exactly the chain's nets are highlighted.
+    wxString GetHighlightedNetChain() const;
+
+    /**
+     * @param aChainNets the net codes of \a aNetChain. The chain shows only while exactly these
+     *                   nets are highlighted.
+     */
+    void SetHighlightedNetChain( const wxString& aNetChain, const std::set<int>& aChainNets = {} )
+    {
+        m_highlightedNetChain = aNetChain;
+        m_highlightedNetChainNets = aNetChain.IsEmpty() ? std::set<int>() : aChainNets;
+    }
+
+    const std::set<int>& GetHighlightedNetChainNets() const { return m_highlightedNetChainNets; }
+
+    /**
+     * @return true if \a aItem draws in the chain color, i.e. exactly the highlighted chain's nets
+     *         are highlighted and the item is on one of them.
+     */
+    bool IsInHighlightedNetChain( const BOARD_CONNECTED_ITEM* aItem ) const;
 
     // Items referenced by geometric constraint shadow layer draws only for these
     // refreshed each board-wide diagnosis
@@ -239,7 +283,11 @@ protected:
 
     bool isInEnteredGroup( const BOARD_ITEM* aItem ) const;
 
+    /// True if the canvas fades \a aLayer towards the background share dimmed high contrast mixes into holes
+    bool holeFadesTowardsBackground( int aLayer ) const;
+
     wxString m_highlightedNetChain;  ///< Active highlighted chain name (if any)
+    std::set<int> m_highlightedNetChainNets;
 
     /// Gates the constraint-shadow draw
     std::unordered_set<KIID> m_constrainedItems;
@@ -249,6 +297,9 @@ protected:
 
     /** Layers the canvas fades for high contrast, see SetCanvasFadedLayers() */
     std::bitset<MAX_LAYERS_FOR_VIEW> m_canvasFadedLayers;
+
+    /** Layers the canvas fades for net highlight only, see SetHighlightFadedLayers() */
+    std::bitset<MAX_LAYERS_FOR_VIEW> m_highlightFadedLayers;
 };
 
 
@@ -316,7 +367,7 @@ protected:
     void draw( const PCB_BARCODE* aBarcode, int aLayer );
     void draw( const PCB_DIMENSION_BASE* aDimension, int aLayer );
     void draw( const PCB_POINT* aPoint, int aLayer );
-    void draw( const PCB_TARGET* aTarget );
+    void draw( const PCB_TARGET* aTarget, int aLayer );
     void draw( const PCB_MARKER* aMarker, int aLayer );
     void draw( const PCB_BOARD_OUTLINE* aBoardOutline, int aLayer );
     void draw( const PCB_GRID_ITEM* aGridItem, int aLayer );
@@ -357,9 +408,10 @@ protected:
      * @param aBackdrillSize diameter of the backdrill
      * @param aMustCutLayer layer the backdrill must cut
      * @param aOffset dash offset (so that top and bottom backdrills at the same radius will alternate colors)
+     * @param aHoleLayer hole layer the indicator is drawn on
      */
     void drawBackdrillIndicator( const BOARD_ITEM* aItem, const VECTOR2D& aCenter, int aBackdrillSize,
-                                 PCB_LAYER_ID aMustCutLayer, int aOffset );
+                                 PCB_LAYER_ID aMustCutLayer, int aOffset, int aHoleLayer );
 
     /**
      * Draw post-machining indicator (dashed circle) at the given center point.

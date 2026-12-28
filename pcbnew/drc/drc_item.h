@@ -27,7 +27,7 @@
 
 class PCB_BASE_FRAME;
 class DRC_RULE;
-class DRC_TEST_PROVIDER;
+class DRC_PROVIDER;
 class PCB_MARKER;
 class BOARD;
 
@@ -188,13 +188,13 @@ public:
         return itemsWithSeveritiesAll;
     }
 
-    void SetViolatingRule ( DRC_RULE *aRule ) { m_violatingRule = aRule; }
-    DRC_RULE* GetViolatingRule() const { return m_violatingRule; }
+    void SetViolatingRule( DRC_RULE* aRule );
+    DRC_RULE* GetViolatingRule() const { return m_violatingRule.get(); }
 
     wxString GetViolatingRuleDesc( bool aTranslate ) const override;
 
-    void SetViolatingTest( DRC_TEST_PROVIDER *aProvider ) { m_violatingTest = aProvider; }
-    DRC_TEST_PROVIDER* GetViolatingTest() const { return m_violatingTest; }
+    void SetViolatingTest( DRC_PROVIDER *aProvider ) { m_violatingTest = aProvider; }
+    DRC_PROVIDER* GetViolatingTest() const { return m_violatingTest; }
 
     KIID GetAuxItem2ID() const override;
     KIID GetAuxItem3ID() const override;
@@ -301,8 +301,8 @@ private:
     static DRC_ITEM viaStitchOverlap;
 
 private:
-    DRC_RULE*          m_violatingRule = nullptr;
-    DRC_TEST_PROVIDER* m_violatingTest = nullptr;
+    std::shared_ptr<DRC_RULE> m_violatingRule;
+    DRC_PROVIDER*             m_violatingTest = nullptr;
 };
 
 

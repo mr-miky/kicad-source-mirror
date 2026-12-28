@@ -237,7 +237,7 @@ bool SEG::checkCollinearOverlap( const SEG& aSeg, bool useXAxis, bool aIgnoreEnd
         // Find midpoint of overlap region
         const int overlap_start = std::max( seg1_min, seg2_min );
         const int overlap_end = std::min( seg1_max, seg2_max );
-        const int intersection_proj = ( overlap_start + overlap_end ) / 2;
+        const int intersection_proj = static_cast<int>( ( ecoord( overlap_start ) + overlap_end ) / 2 );
 
         // Calculate corresponding coordinate on the other axis
         int intersection_other;
@@ -285,6 +285,15 @@ bool SEG::intersects( const SEG& aSeg, bool aIgnoreEndpoints, bool aLines, VECTO
         {
             return false;
         }
+
+        if( aSeg.A == aSeg.B && this->A == this->B && this->A != aSeg.A )
+            return false;
+
+        if( aSeg.A == aSeg.B && !this->Contains( aSeg.A ) )
+            return false;
+
+        if( this->A == this->B && !aSeg.Contains( this->A ) )
+            return false;
     }
 
     // Calculate direction vectors and offset vector using VECTOR2 operations
@@ -330,7 +339,9 @@ bool SEG::intersects( const SEG& aSeg, bool aIgnoreEndpoints, bool aLines, VECTO
         }
 
         // For segments, check overlap using the axis with larger coordinate range
-        const bool use_x_axis = std::abs( dir1.x ) >= std::abs( dir1.y );
+        // A zero-length segment has no direction, so use the other one
+        const VECTOR2L& dir = A == B ? dir2 : dir1;
+        const bool      use_x_axis = std::abs( dir.x ) >= std::abs( dir.y );
         return checkCollinearOverlap( aSeg, use_x_axis, aIgnoreEndpoints, aPt );
     }
 

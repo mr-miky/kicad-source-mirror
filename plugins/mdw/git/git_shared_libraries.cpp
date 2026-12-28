@@ -19,6 +19,7 @@
 
 #include "git_shared_libraries.h"
 #include "mdw_git_checkouts.h"
+#include "mdw_git_copy_writes.h"
 #include "mdw_git_remote.h"
 #include "mdw_git_repo.h"
 
@@ -35,22 +36,16 @@
 #include <mdw_runtime/mdw_paging.h>
 #include <mdw_runtime/mdw_paths.h>
 #include <mdw_runtime/mdw_staged_folder.h>
+#include <mdw_runtime/mdw_strings.h>
 
-#include <api/mdw/backend_revisions.pb.h>
-#include <api/mdw/backend_shared_libs.pb.h>
+#include <kicad/mdw/backend_revisions.pb.h>
+#include <kicad/mdw/backend_shared_libs.pb.h>
 
 #include <git2.h>
 #include <wx/datetime.h>
 
-#ifdef _WIN32
-#include <direct.h>
-#else
-#include <unistd.h>
-#endif
-
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <ctime>
 #include <functional>
 #include <initializer_list>
@@ -60,8 +55,8 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace mdw = kiapi::mdw;
-namespace ws = kiapi::workspace;
+namespace mdw = kicad::mdw;
+namespace ws = kicad::mdw;
 
 namespace
 {
@@ -261,9 +256,8 @@ MDW_GIT_RELEASES::VALID partRelease( const std::string& aId )
     {
         auto digest = aManifest.find( "content_digest" );
 
-        return aManifest.value( "item_id", nlohmann::json() ) == aId
-               && aManifest.value( "revision", nlohmann::json() ) == aNumber && digest != aManifest.end()
-               && digest->is_string() && !digest->get<std::string>().empty();
+        return MdwGitRecordIs( aManifest, "item_id", aId ) && MdwGitRecordIs( aManifest, "revision", aNumber )
+               && digest != aManifest.end() && digest->is_string() && !digest->get<std::string>().empty();
     };
 }
 
@@ -275,24 +269,36 @@ bool settled( const MDW_GIT_RELEASE& aRelease )
 }
 
 
-/// The newest settled release of aReleases, oldest first, or nothing before the first
-const MDW_GIT_RELEASE* newestSettled( const std::vector<MDW_GIT_RELEASE>& aReleases )
+/// True for a record the remote holds, as this copy does or not
+bool mirrored( const MDW_GIT_RELEASE& aRecord )
 {
-    auto newest = std::find_if( aReleases.rbegin(), aReleases.rend(), settled );
+    return aRecord.published || aRecord.tampered;
+}
+
+
+/// The newest of aReleases, oldest first, that aKeep accepts, or nothing before the first
+const MDW_GIT_RELEASE* newestSettled( const std::vector<MDW_GIT_RELEASE>& aReleases,
+                                      bool ( *aKeep )( const MDW_GIT_RELEASE& ) = settled )
+{
+    auto newest = std::find_if( aReleases.rbegin(), aReleases.rend(), aKeep );
 
     return newest == aReleases.rend() ? nullptr : &*newest;
 }
 
 
-/// Member aId's newest settled release, or nothing before its first
-std::optional<MDW_GIT_RELEASE> newestRelease( const MDW_GIT_RELEASES& aReleases, const std::string& aId )
+/// True for a record this build cannot read, written by a newer one or held differently by the remote
+bool unreadableRecord( const MDW_GIT_RELEASE* aRecord )
 {
-    const std::vector<MDW_GIT_RELEASE> releases = aReleases.List( releaseScope( aId ), partRelease( aId ) );
+    return aRecord && ( aRecord->newer || aRecord->tampered );
+}
 
-    if( const MDW_GIT_RELEASE* newest = newestSettled( releases ) )
-        return *newest;
 
-    return std::nullopt;
+/// The newest of aRecords the remote holds when this build cannot read it, else nothing
+const MDW_GIT_RELEASE* unreadableNewest( const std::vector<MDW_GIT_RELEASE>& aRecords )
+{
+    const MDW_GIT_RELEASE* newest = newestSettled( aRecords, mirrored );
+
+    return unreadableRecord( newest ) ? newest : nullptr;
 }
 
 
@@ -303,18 +309,54 @@ std::string stateScope( const std::string& aId, int aNumber )
 }
 
 
-/// Accepts a state tag only when it moves release aNumber of member aId to a state git knows, at the tag's own number
+/// Accepts a state tag only when it moves release aNumber of member aId, at the tag's own number. A state this build
+/// does not know is accepted, so the move still stands and reads as unknown rather than leaving an older state
 MDW_GIT_RELEASES::VALID stateMove( const std::string& aId, int aNumber )
 {
     return [aId, aNumber]( const nlohmann::json& aManifest, int aSequence )
     {
         auto state = aManifest.find( "state" );
 
-        return aManifest.value( "item_id", nlohmann::json() ) == aId
-               && aManifest.value( "revision", nlohmann::json() ) == aNumber
-               && aManifest.value( "sequence", nlohmann::json() ) == aSequence && state != aManifest.end()
-               && state->is_string() && MdwGitState( state->get<std::string>() );
+        return MdwGitRecordIs( aManifest, "item_id", aId ) && MdwGitRecordIs( aManifest, "revision", aNumber )
+               && MdwGitRecordIs( aManifest, "sequence", aSequence ) && state != aManifest.end() && state->is_string();
     };
+}
+
+
+/// Member aId's state tags in aStates that move aRelease, oldest first. One on another commit moved a withdrawn
+/// release of that number, so a newer KiCad's unknown move there must not stick to this one
+std::vector<MDW_GIT_RELEASE> releaseMoves( const MDW_GIT_RELEASES& aStates, const std::string& aId,
+                                           const MDW_GIT_RELEASE& aRelease )
+{
+    std::vector<MDW_GIT_RELEASE> moves =
+            aStates.List( stateScope( aId, aRelease.number ), stateMove( aId, aRelease.number ) );
+
+    std::erase_if( moves,
+                   [&]( const MDW_GIT_RELEASE& aMove )
+                   {
+                       return aMove.commit != aRelease.commit;
+                   } );
+
+    return moves;
+}
+
+
+/// The state aRelease was last moved to, as the newest settled of its state tags aMoves says
+ws::LifecycleState releaseState( const MDW_GIT_RELEASE& aRelease, const std::vector<MDW_GIT_RELEASE>& aMoves )
+{
+    if( unreadableRecord( &aRelease ) )
+        return MdwGitUnknownState();
+
+    // A move the remote holds differently from this copy's tag is the team's, and unread here
+    if( const MDW_GIT_RELEASE* newest = newestSettled( aMoves, mirrored ) )
+    {
+        if( unreadableRecord( newest ) )
+            return MdwGitUnknownState();
+
+        return MdwGitState( MdwGitRecordText( newest->manifest, "state" ) ).value_or( MdwGitUnknownState() );
+    }
+
+    return MdwGitReleasedState();
 }
 
 
@@ -322,13 +364,15 @@ MDW_GIT_RELEASES::VALID stateMove( const std::string& aId, int aNumber )
 ws::LifecycleState releaseState( const MDW_GIT_RELEASES& aStates, const std::string& aId,
                                  const MDW_GIT_RELEASE& aRelease )
 {
-    const std::vector<MDW_GIT_RELEASE> moves =
-            aStates.List( stateScope( aId, aRelease.number ), stateMove( aId, aRelease.number ) );
+    return releaseState( aRelease, releaseMoves( aStates, aId, aRelease ) );
+}
 
-    if( const MDW_GIT_RELEASE* newest = newestSettled( moves ) )
-        return *MdwGitState( newest->manifest["state"].get<std::string>() );
 
-    return MdwGitReleasedState();
+ws::WorkspaceError unreadableFail( int aNumber )
+{
+    const std::string why = " was changed by a newer KiCad, or this copy's record of it differs from the team's";
+
+    return MdwFail( ws::WE_NOT_SUPPORTED, "Rev " + std::to_string( aNumber ) + why );
 }
 
 
@@ -340,12 +384,23 @@ void readStates( const MDW_GIT_RELEASES& aStates, const std::string& aId, std::v
 }
 
 
-/// The state of member aId's newest release while the member at aRevision is what it holds, editable otherwise
-ws::LifecycleState memberState( const MDW_GIT_RELEASES& aStates, const std::string& aId,
-                                const std::optional<MDW_GIT_RELEASE>& aNewest, const std::string& aRevision )
+/// The state aStateOf reads for the newest release in aFound while the member at aRevision is what it holds, editable
+/// otherwise. Past a newest this build cannot read, the newest team release at aRevision decides
+ws::LifecycleState memberState( const std::vector<MDW_GIT_RELEASE>& aFound, const std::string& aRevision,
+                                const std::function<ws::LifecycleState( const MDW_GIT_RELEASE& )>& aStateOf )
 {
-    if( aNewest && aNewest->commit == aRevision )
-        return releaseState( aStates, aId, *aNewest );
+    if( unreadableNewest( aFound ) )
+    {
+        for( auto it = aFound.rbegin(); it != aFound.rend(); ++it )
+        {
+            if( mirrored( *it ) && it->commit == aRevision )
+                return it->tampered ? MdwGitUnknownState() : aStateOf( *it );
+        }
+    }
+    else if( const MDW_GIT_RELEASE* newest = newestSettled( aFound ); newest && newest->commit == aRevision )
+    {
+        return aStateOf( *newest );
+    }
 
     ws::LifecycleState state;
     state.set_category( ws::LC_EDITABLE );
@@ -353,15 +408,11 @@ ws::LifecycleState memberState( const MDW_GIT_RELEASES& aStates, const std::stri
 }
 
 
-/// Member aId's every release, oldest first, as a placed part is weighed against them
-void addMemberReleases( const MDW_GIT_RELEASES& aReleases, const MDW_GIT_RELEASES& aStates, const std::string& aId,
+/// Every release aFound lists, oldest first and its states read, as a placed part is weighed against them
+void addMemberReleases( const std::vector<MDW_GIT_RELEASE>&                     aFound,
                         google::protobuf::RepeatedPtrField<mdw::MemberRelease>& aOut )
 {
-    std::vector<MDW_GIT_RELEASE> found = aReleases.List( releaseScope( aId ), partRelease( aId ) );
-
-    readStates( aStates, aId, found );
-
-    for( const MDW_GIT_RELEASE& release : found )
+    for( const MDW_GIT_RELEASE& release : aFound )
     {
         const ws::Revision  revision = MdwGitPartRevision( release );
         mdw::MemberRelease* out = aOut.Add();
@@ -944,8 +995,12 @@ std::string checkInDenial( const MDW_GIT_RELEASES& aReleases, const CONTENT& aBe
 {
     const std::optional<std::string> was = aBefore.Member( aId );
 
-    if( !was || was == aNow.Member( aId ) || !newestRelease( aReleases, aId ) || ( aHoldsClaim && aHoldsClaim( aId ) ) )
+    if( !was || was == aNow.Member( aId )
+        || !newestSettled( aReleases.List( releaseScope( aId ), partRelease( aId ) ), mirrored )
+        || ( aHoldsClaim && aHoldsClaim( aId ) ) )
+    {
         return std::string();
+    }
 
     return "Released; Revise it, then Release";
 }
@@ -1001,9 +1056,8 @@ void stageLineEnds( git_repository* aRepo, const std::string& aHead,
 }
 
 
-/// What commit aCommit holds as libraries below aFolder. With aNamesOnly only the library list, which reads no blob
-CONTENT contentAt( git_repository* aRepo, const std::string& aCommit, const std::string& aFolder = std::string(),
-                   bool aNamesOnly = false )
+/// What commit aCommit holds as libraries below aFolder
+CONTENT contentAt( git_repository* aRepo, const std::string& aCommit, const std::string& aFolder = std::string() )
 {
     CONTENT content;
 
@@ -1026,12 +1080,6 @@ CONTENT contentAt( git_repository* aRepo, const std::string& aCommit, const std:
         if( aEntry.mode == GIT_FILEMODE_LINK )
         {
             content.links.insert( aEntry.path );
-            return KIGIT_WALK::CONTINUE;
-        }
-
-        if( aNamesOnly )
-        {
-            content.AddLibrary( aEntry.path );
             return KIGIT_WALK::CONTINUE;
         }
 
@@ -1138,10 +1186,14 @@ bool holdsChanges( const std::string& aBase, const std::string& aOurs, const std
 }
 
 
-/// The library file at aPath below aRoot, as aRepo would store it
-std::optional<std::string> diskFile( git_repository* aRepo, const fs::path& aRoot, const std::string& aPath )
+/// The library file at aPath below aRoot, as aRepo would store it. aBytes, when given, receives its bytes as read
+std::optional<std::string> diskFile( git_repository* aRepo, const fs::path& aRoot, const std::string& aPath,
+                                     MDW_GIT_FILE_BYTES* aBytes = nullptr )
 {
     std::optional<std::string> text = MDW_ReadFile( aRoot / MdwFsPath( aPath ) );
+
+    if( text && aBytes )
+        ( *aBytes )[aPath] = text;
 
     return text ? GetGitBackend()->FilterText( aRepo, aPath, *text, true ) : std::nullopt;
 }
@@ -1149,7 +1201,7 @@ std::optional<std::string> diskFile( git_repository* aRepo, const fs::path& aRoo
 
 /// False when the file at aPath below aRoot exists but cannot be read; aText is left empty when it is absent
 bool presentFile( git_repository* aRepo, const fs::path& aRoot, const std::string& aPath,
-                  std::optional<std::string>& aText )
+                  std::optional<std::string>& aText, MDW_GIT_FILE_BYTES* aBytes = nullptr )
 {
     std::error_code ec;
 
@@ -1159,7 +1211,7 @@ bool presentFile( git_repository* aRepo, const fs::path& aRoot, const std::strin
     if( fs::symlink_status( aRoot / MdwFsPath( aPath ), ec ).type() == fs::file_type::not_found )
         return true;
 
-    aText = diskFile( aRepo, aRoot, aPath );
+    aText = diskFile( aRepo, aRoot, aPath, aBytes );
     return aText.has_value();
 }
 
@@ -1180,7 +1232,7 @@ std::optional<std::string> attributeRules( std::optional<std::string> aText )
 /// What the copy at aRoot holds as libraries, with each file's text as aRepo would store it. With aNamesOnly only
 /// the library list, which reads no file, and with aFolder only what lies below that folder of the copy
 CONTENT contentOnDisk( git_repository* aRepo, const fs::path& aRoot, bool aNamesOnly = false,
-                       const std::string& aFolder = std::string() )
+                       const std::string& aFolder = std::string(), MDW_GIT_FILE_BYTES* aBytes = nullptr )
 {
     CONTENT         content;
     std::error_code ec;
@@ -1224,7 +1276,7 @@ CONTENT contentOnDisk( git_repository* aRepo, const fs::path& aRoot, bool aNames
         }
 
         // A checkout may have changed line endings, which would otherwise read as a local edit to every member
-        std::optional<std::string> text = diskFile( aRepo, aRoot, generic );
+        std::optional<std::string> text = diskFile( aRepo, aRoot, generic, aBytes );
 
         if( !text )
         {
@@ -1598,31 +1650,6 @@ bool emptyOrAbsent( const fs::path& aRoot )
         return true;
 
     return fs::is_directory( aRoot, ec ) && fs::directory_iterator( aRoot, ec ) == fs::directory_iterator();
-}
-
-
-/// Remove aPath only when it is an empty folder; true when nothing is left there
-bool removeEmptyFolder( const fs::path& aPath )
-{
-#ifdef _WIN32
-    return _wrmdir( aPath.c_str() ) == 0 || errno == ENOENT;
-#else
-    return ::rmdir( aPath.c_str() ) == 0 || errno == ENOENT;
-#endif
-}
-
-
-/// Empty on success, else why aPath could not be written
-std::string writeFile( const fs::path& aPath, const std::string& aText )
-{
-    std::error_code ec;
-    fs::create_directories( aPath.parent_path(), ec );
-
-    if( ec )
-        return ec.message();
-
-    ec = MDW_ReplaceFile( aPath, aText );
-    return ec ? ec.message() : std::string();
 }
 
 
@@ -2017,7 +2044,7 @@ GIT_IDENTITY MDW_GIT_SHARED_LIBRARIES::identity( git_repository* aRepo ) const
 
 std::string MDW_GIT_SHARED_LIBRARIES::NormalisedLocator( const std::string& aLocator )
 {
-    const wxString          locator = wxString::FromUTF8( aLocator );
+    const wxString          locator = wxString::FromUTF8( MdwUrlWithoutSecrets( aLocator ) );
     const KIGIT::REMOTE_URL parsed = KIGIT::ParseRemoteURL( locator );
     std::string             url = parsed.url.utf8_string();
 
@@ -2386,11 +2413,14 @@ static ws::WorkspaceError cloneStaged( MDW_GIT_REMOTE& aRemote, const std::strin
 {
     git_repository* repo = nullptr;
 
+    // libgit2 writes the address it clones from into the config and reflog, so a token in it would stay there
+    const std::string stored = MdwUrlWithoutSecrets( aUrl );
+
     ws::WorkspaceError result = aRemote.Transfer(
             nullptr, std::string(),
             [&]( KIGIT::REMOTE_TRANSPORT& aTransport )
             {
-                return aTransport.Clone( wxString::FromUTF8( aUrl ), wxString::FromUTF8( MdwUtf8Path( aStaging ) ),
+                return aTransport.Clone( wxString::FromUTF8( stored ), wxString::FromUTF8( MdwUtf8Path( aStaging ) ),
                                          &repo, aBare, MdwGitCommittedBytes );
             } );
 
@@ -2676,16 +2706,17 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
         const MDW_GIT_RELEASE*             newest = newestSettled( known );
         std::optional<MDW_GIT_RELEASE>     release;
 
+        // Reusing or numbering past a release this build cannot read could contradict what that release means
+        if( const MDW_GIT_RELEASE* team = unreadableNewest( known ) )
+            return unreadableFail( team->number );
+
         for( const MDW_GIT_RELEASE& candidate : known )
         {
-            if( candidate.tampered )
+            if( candidate.tampered || candidate.newer )
                 continue;
 
             // A tag that recorded its whole member is matched on that, so a metadata edit is a release of its own
-            auto              found = candidate.manifest.find( "member_digest" );
-            const std::string recorded = found != candidate.manifest.end() && found->is_string()
-                                                 ? found->get<std::string>()
-                                                 : std::string();
+            const std::string recorded = MdwGitRecordText( candidate.manifest, "member_digest" );
             const bool        same = !recorded.empty() && !memberDigest.empty()
                                              ? recorded == memberDigest
                                              : candidate.manifest.at( "content_digest" ) == digest;
@@ -2704,16 +2735,22 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
 
         std::string tip = *head;
 
+        // The edit began from the release the client lists, so one made since would be published over unseen
+        auto releasedSince = [&]( const MDW_GIT_RELEASE* aNewest ) -> std::optional<ws::WorkspaceError>
+        {
+            if( aRequest.base_revision_id() == ( aNewest ? aNewest->commit : std::string() ) )
+                return std::nullopt;
+
+            return MdwFail( ws::WE_VERSION_CONFLICT,
+                            aNewest ? "Rev " + std::to_string( aNewest->number ) + " of " + name + " was released by "
+                                              + aNewest->releasedBy + " since this edit began"
+                                    : name + " has none of the releases this edit began from" );
+        };
+
         if( !release )
         {
-            // The edit began from the release the client lists, so one made since would be published over unseen
-            if( aRequest.base_revision_id() != ( newest ? newest->commit : std::string() ) )
-            {
-                return MdwFail( ws::WE_VERSION_CONFLICT,
-                                newest ? "Rev " + std::to_string( newest->number ) + " of " + name + " was released by "
-                                                 + newest->releasedBy + " since this edit began"
-                                       : name + " has none of the releases this edit began from" );
-            }
+            if( std::optional<ws::WorkspaceError> refused = releasedSince( newest ) )
+                return *refused;
 
             if( std::optional<ws::WorkspaceError> refused = upstreamChange( copy, *head, id, m_revisions ) )
                 return *refused;
@@ -2824,7 +2861,16 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
                 release,
                 [&]( MDW_GIT_RELEASE& aOut ) -> ws::WorkspaceError
                 {
-                    const int next = releases.Next( scope );
+                    // Numbered first, so a release adopted meanwhile is either seen below or collides with this one
+                    const int                          next = releases.Next( scope );
+                    const std::vector<MDW_GIT_RELEASE> now = releases.List( scope, partRelease( id ) );
+
+                    // A number lost to another client fetched its release, which this edit never saw
+                    if( const MDW_GIT_RELEASE* team = unreadableNewest( now ) )
+                        return unreadableFail( team->number );
+
+                    if( std::optional<ws::WorkspaceError> refused = releasedSince( newestSettled( now ) ) )
+                        return *refused;
 
                     if( std::optional<ws::WorkspaceError> refused = MdwRequireNextLabel(
                                 aStore, "release", aRequest.requested_label(), std::to_string( next ) ) )
@@ -2932,9 +2978,10 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
 
         const std::string revision =
                 memberRevisions( copy.Handle(), *head, { aItemId }, m_revisions, &content )[aItemId];
-        MDW_GIT_RELEASES                     releases( copy.Handle(), m_remote, REMOTE, "rel" );
-        const std::optional<MDW_GIT_RELEASE> release = newestRelease( releases, aItemId );
-        const MDW_GIT_RELEASES               states( copy.Handle(), m_remote, REMOTE, STATE_KIND );
+        const MDW_GIT_RELEASES             releases( copy.Handle(), m_remote, REMOTE, "rel" );
+        const std::vector<MDW_GIT_RELEASE> found = releases.List( releaseScope( aItemId ), partRelease( aItemId ) );
+        const MDW_GIT_RELEASE*             release = nullptr;
+        const MDW_GIT_RELEASES             states( copy.Handle(), m_remote, REMOTE, STATE_KIND );
 
         aOut.set_item_id( aItemId );
         aOut.set_display_name( name );
@@ -2943,7 +2990,13 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
         aOut.set_kind( MdwDocumentKind( file ) );
         aOut.set_revision_id( revision );
         aOut.set_revision_kind( ws::RK_CHECKIN );
-        *aOut.mutable_state() = memberState( states, aItemId, release, revision );
+        aOut.clear_revision_label();
+        *aOut.mutable_state() = memberState( found, revision,
+                                             [&]( const MDW_GIT_RELEASE& aRelease )
+                                             {
+                                                 release = &aRelease;
+                                                 return releaseState( states, aItemId, aRelease );
+                                             } );
 
         if( release && release->commit == revision )
         {
@@ -3008,16 +3061,24 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
         if( ws::WorkspaceError error = view( copy ); error.code() != ws::WE_OK )
             return error;
 
-        const std::optional<MDW_GIT_RELEASE> release =
-                newestRelease( MDW_GIT_RELEASES( copy.Handle(), m_remote, REMOTE, "rel" ), id );
+        const MDW_GIT_RELEASES             parts( copy.Handle(), m_remote, REMOTE, "rel" );
+        const std::vector<MDW_GIT_RELEASE> releases = parts.List( releaseScope( id ), partRelease( id ) );
+        const MDW_GIT_RELEASE*             release = newestSettled( releases );
 
-        // Only the newest release moves, and a member never released has no state to leave
-        if( !release || ( !aRequest.revision_id().empty() && aRequest.revision_id() != release->commit ) )
+        // Only the team's newest release moves, and a member never released has no state to leave
+        if( unreadableNewest( releases ) || !release
+            || ( !aRequest.revision_id().empty() && aRequest.revision_id() != release->commit ) )
+        {
             return MdwOk();
+        }
 
         const std::string now =
                 releaseState( MDW_GIT_RELEASES( copy.Handle(), m_remote, REMOTE, STATE_KIND ), id, *release )
                         .state_id();
+
+        // No move out of a state this build does not know
+        if( !MdwGitState( now ) )
+            return MdwOk();
 
         for( const ws::CustomState& state : MdwGitStates() )
         {
@@ -3064,8 +3125,13 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
         if( ws::WorkspaceError error = fetch( copy ); error.code() != ws::WE_OK )
             return error;
 
-        const std::optional<MDW_GIT_RELEASE> release =
-                newestRelease( MDW_GIT_RELEASES( copy.Handle(), m_remote, REMOTE, "rel" ), id );
+        const MDW_GIT_RELEASES             parts( copy.Handle(), m_remote, REMOTE, "rel" );
+        const std::vector<MDW_GIT_RELEASE> releases = parts.List( releaseScope( id ), partRelease( id ) );
+        const MDW_GIT_RELEASE*             release = newestSettled( releases );
+
+        // Only the team's newest release moves, so one this build cannot read stops the move
+        if( const MDW_GIT_RELEASE* team = unreadableNewest( releases ) )
+            return unreadableFail( team->number );
 
         if( !release )
             return MdwFail( ws::WE_INVALID_STATE_TRANSITION, name + " has no release to change the state of" );
@@ -3073,22 +3139,32 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
         if( !aRequest.revision_id().empty() && aRequest.revision_id() != release->commit )
             return MdwFail( ws::WE_VERSION_CONFLICT, "Only the newest release of " + name + " changes state" );
 
-        MDW_GIT_RELEASES               states( copy.Handle(), m_remote, REMOTE, STATE_KIND );
-        const std::string              scope = stateScope( id, release->number );
-        std::optional<MDW_GIT_RELEASE> move;
+        MDW_GIT_RELEASES                   states( copy.Handle(), m_remote, REMOTE, STATE_KIND );
+        const std::string                  scope = stateScope( id, release->number );
+        const std::vector<MDW_GIT_RELEASE> moves = releaseMoves( states, id, *release );
+        const ws::LifecycleState           current = releaseState( *release, moves );
+        std::optional<MDW_GIT_RELEASE>     move;
 
         // A retry finishes the tag its first attempt made rather than moving the release again
-        for( const MDW_GIT_RELEASE& known : states.List( scope, stateMove( id, release->number ) ) )
+        for( const MDW_GIT_RELEASE& known : moves )
         {
             if( !known.tampered && !aRequest.idempotency_id().empty()
-                && known.manifest.value( "operation", std::string() ) == aRequest.idempotency_id() )
+                && MdwGitRecordText( known.manifest, "operation" ) == aRequest.idempotency_id() )
             {
+                // Finishing a move this build cannot read would publish a state it cannot vouch for
+                if( known.newer || !MdwGitState( MdwGitRecordText( known.manifest, "state" ) ) )
+                    return unreadableFail( release->number );
+
                 move = known;
             }
         }
 
+        // A retry whose move the team already holds needs no read of what followed it
+        if( !MdwGitState( current.state_id() ) && !( move && settled( *move ) ) )
+            return unreadableFail( release->number );
+
         // A move to the state it is in would only add a tag
-        if( !move && releaseState( states, id, *release ).state_id() == aRequest.target_state_id() )
+        if( !move && current.state_id() == aRequest.target_state_id() )
         {
             return MdwFail( ws::WE_INVALID_STATE_TRANSITION,
                             "Rev " + std::to_string( release->number ) + " of " + name + " is already "
@@ -3103,7 +3179,13 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
                 move,
                 [&]( MDW_GIT_RELEASE& aOut ) -> ws::WorkspaceError
                 {
-                    const int            next = states.Next( scope );
+                    // Numbered first, so a move adopted meanwhile is either seen below or collides with this one
+                    const int next = states.Next( scope );
+
+                    // A number lost to another client fetched its move, which may be one this build cannot read
+                    if( !MdwGitState( releaseState( states, id, *release ).state_id() ) )
+                        return unreadableFail( release->number );
+
                     const nlohmann::json manifest = { { "item_id", id },
                                                       { "member", name },
                                                       { "revision", release->number },
@@ -3172,7 +3254,11 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
             member->set_kind( isFootprintLibrary( library ) ? ws::MK_FOOTPRINT : ws::MK_SYMBOL );
             member->set_path_hint( aContent.File( id ) );
 
-            const std::optional<MDW_GIT_RELEASE> release = newestRelease( releases, id );
+            std::vector<MDW_GIT_RELEASE> found = releases.List( releaseScope( id ), partRelease( id ) );
+
+            readStates( states, id, found );
+
+            const MDW_GIT_RELEASE* release = newestSettled( found );
 
             if( release )
             {
@@ -3183,39 +3269,17 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
                 member->set_release_digest( revision.content_digest() );
             }
 
-            addMemberReleases( releases, states, id, *member->mutable_releases() );
+            addMemberReleases( found, *member->mutable_releases() );
 
             if( auto it = revisions.find( id ); it != revisions.end() )
             {
                 member->set_version( it->second );
-                *member->mutable_state() = memberState( states, id, release, it->second );
+                *member->mutable_state() = memberState( found, it->second, MdwGitPartState );
             }
         }
 
         return MdwOk();
     };
-
-    m_server.RegisterHandler<mdw::ListSharedLibrariesRequest, mdw::ListSharedLibrariesReply>(
-            [this, view, fetch, snapshot, latest]( const mdw::ListSharedLibrariesRequest&,
-                                                   mdw::ListSharedLibrariesReply& aReply )
-            {
-                std::lock_guard<std::mutex> lock( m_repoMutex );
-                COPY                        copy;
-                std::string                 head;
-
-                if( ws::WorkspaceError error = view( copy ); error.code() != ws::WE_OK )
-                    return error;
-
-                if( ws::WorkspaceError error = fetch( copy ); error.code() != ws::WE_OK )
-                    return error;
-
-                if( ws::WorkspaceError error = latest( copy, head ); error.code() != ws::WE_OK )
-                    return error;
-
-                addLibraries( contentAt( copy.Handle(), head, std::string(), true ), *aReply.mutable_libraries() );
-                snapshot( copy, head, std::string(), *aReply.mutable_latest() );
-                return MdwOk();
-            } );
 
     m_server.RegisterHandler<mdw::MaterializeSharedLibrariesRequest, mdw::MaterializeSharedLibrariesReply>(
             [this, open, fetch, snapshot, latest, memberRows]( const mdw::MaterializeSharedLibrariesRequest& aRequest,
@@ -3438,9 +3502,10 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
                 if( !baseId )
                     return gitFailure( "the copy shares no history with the library repository" );
 
-                const CONTENT base = contentAt( copy.Handle(), *baseId );
-                const CONTENT theirs = contentAt( copy.Handle(), theirsId );
-                CONTENT       ours = contentOnDisk( copy.Handle(), copy.root );
+                const CONTENT      base = contentAt( copy.Handle(), *baseId );
+                const CONTENT      theirs = contentAt( copy.Handle(), theirsId );
+                MDW_GIT_FILE_BYTES oursBytes;
+                CONTENT            ours = contentOnDisk( copy.Handle(), copy.root, false, std::string(), &oursBytes );
 
                 ours.Drop( base.links );
 
@@ -3553,7 +3618,7 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
                     {
                         std::optional<std::string> bytes = MDW_ReadFile( copy.root / MdwFsPath( fileOf( id ) ) );
 
-                        if( !bytes || KIGIT::BlobDigest( *bytes ) != resolution.whole_file_of() )
+                        if( !bytes || MdwFileDigest( *bytes ) != resolution.whole_file_of() )
                         {
                             resolved.erase( id );
                             stale.insert( id );
@@ -3859,7 +3924,7 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
                         std::optional<std::string>       diskText;
 
                         // A file that cannot be read cannot be shown unchanged, so it is never replaced
-                        if( !presentFile( copy.Handle(), copy.root, file, diskText ) )
+                        if( !presentFile( copy.Handle(), copy.root, file, diskText, &oursBytes ) )
                             return MdwFail( ws::WE_INTERNAL, "Cannot read " + file );
 
                         // Something else's file edited here stays as this copy has it
@@ -3983,22 +4048,6 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
                     writes[file] = std::move( text );
                 }
 
-                // Each file's bytes before the update, so a failure part way can put every earlier write back
-                std::map<std::string, std::optional<std::string>> originals;
-
-                for( const auto& [file, text] : writes )
-                {
-                    const fs::path  path = copy.root / MdwFsPath( file );
-                    std::error_code ec;
-
-                    if( fs::symlink_status( path, ec ).type() == fs::file_type::not_found )
-                        originals[file] = std::nullopt;
-                    else if( std::optional<std::string> bytes = MDW_ReadFile( path ) )
-                        originals[file] = std::move( bytes );
-                    else
-                        return MdwFail( ws::WE_INTERNAL, "Cannot read " + file );
-                }
-
                 // Local commits leave the branch with the fast-forward, so a ref keeps them reachable
                 std::string backup;
 
@@ -4010,47 +4059,15 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
                         return gitFailure( "cannot keep the copy's own commits" );
                 }
 
-                std::vector<std::string> written;
-                std::set<fs::path>       madeFolders;
+                MDW_GIT_COPY_WRITES copyWrites( copy.root, std::move( writes ), std::move( oursBytes ) );
 
                 auto putBack = [&]( ws::WorkspaceError aError, bool aIndexTouched ) -> ws::WorkspaceError
                 {
-                    std::string lost;
-
-                    auto note = [&lost]( const std::string& aWhat )
-                    {
-                        lost += ( lost.empty() ? "" : ", " ) + aWhat;
-                    };
-
-                    for( auto it = written.rbegin(); it != written.rend(); ++it )
-                    {
-                        const fs::path                    path = copy.root / MdwFsPath( *it );
-                        const std::optional<std::string>& original = originals.at( *it );
-                        const std::optional<std::string>& installed = writes.at( *it );
-                        std::error_code                   ec;
-
-                        const bool untouched =
-                                installed ? MDW_ReadFile( path ) == installed
-                                          : fs::symlink_status( path, ec ).type() == fs::file_type::not_found;
-
-                        // A file saved since this update wrote it is someone's newer work, so it stays
-                        if( !untouched || MdwLinkFreePath( copy.root, *it, true ).empty() )
-                        {
-                            note( *it );
-                            continue;
-                        }
-
-                        if( original ? !writeFile( path, *original ).empty() : !fs::remove( path, ec ) && ec )
-                            note( *it );
-                    }
-
-                    // Deepest first, as a set orders a folder before those inside it
-                    for( auto it = madeFolders.rbegin(); it != madeFolders.rend(); ++it )
-                        removeEmptyFolder( *it );
+                    std::string lost = copyWrites.Undo();
 
                     // The index matched HEAD before the update, so HEAD's tree is what it held
                     if( aIndexTouched && GetGitBackend()->ResetIndex( copy.Handle(), *head ) != 0 )
-                        note( "the index" );
+                        lost += lost.empty() ? "the index" : ", the index";
 
                     if( !backup.empty() )
                         GetGitBackend()->DeleteReference( copy.Handle(), backup, std::nullopt );
@@ -4061,39 +4078,8 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
                     return aError;
                 };
 
-                for( const auto& [file, text] : writes )
-                {
-                    const fs::path  path = copy.root / MdwFsPath( file );
-                    std::error_code ec;
-
-                    // Checked again just before the write, since a link made after planning would still be followed
-                    if( MdwLinkFreePath( copy.root, file, true ).empty() )
-                    {
-                        return putBack( MdwFail( ws::WE_VERSION_CONFLICT, file + " lies behind a link in the copy" ),
-                                        false );
-                    }
-
-                    for( fs::path folder = path.parent_path();
-                         folder != copy.root && folder.has_relative_path() && !fs::exists( folder, ec );
-                         folder = folder.parent_path() )
-                    {
-                        madeFolders.insert( folder );
-                    }
-
-                    if( text )
-                    {
-                        if( std::string failure = writeFile( path, *text ); !failure.empty() )
-                            return putBack( MdwFail( ws::WE_INTERNAL, "Cannot write " + file + ": " + failure ),
-                                            false );
-                    }
-                    else if( !fs::remove( path, ec ) && ec )
-                    {
-                        return putBack( MdwFail( ws::WE_INTERNAL, "Cannot remove " + file + ": " + ec.message() ),
-                                        false );
-                    }
-
-                    written.push_back( file );
-                }
+                if( ws::WorkspaceError wrote = copyWrites.Apply(); wrote.code() != ws::WE_OK )
+                    return putBack( wrote, false );
 
                 const std::string branchRef = "refs/heads/" + copy.branch;
 
@@ -4151,6 +4137,12 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
 
                 if( locator().empty() )
                     return noLibrarySource();
+
+                const bool named = !aRequest.item_ids().empty() || !aRequest.whole_files().empty();
+
+                // A request that lost its list must not read as every change
+                if( named == aRequest.all_changed() )
+                    return MdwFail( ws::WE_INVALID_PARAMETER, "A check-in names its members or sets all_changed" );
 
                 if( !IsCopy( aRequest.local_root() ) )
                     return MdwFail( ws::WE_INVALID_PARAMETER, aRequest.local_root() + " is not a copy of this source" );
@@ -4242,8 +4234,7 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
                     }
                 }
 
-                // Files named whole are all the caller asks for, so no member is added to them
-                if( wanted.empty() && aRequest.whole_files().empty() )
+                if( aRequest.all_changed() )
                 {
                     std::set<std::string> ids;
 
@@ -4369,7 +4360,7 @@ void MDW_GIT_SHARED_LIBRARIES::Register()
                     // One read is digested and then committed, so an edit saved since listing cannot go in unseen
                     std::optional<std::string> raw = MDW_ReadFile( copy.root / MdwFsPath( file ) );
 
-                    if( !raw || KIGIT::BlobDigest( *raw ) != digest )
+                    if( !raw || MdwFileDigest( *raw ) != digest )
                         return MdwFail( ws::WE_VERSION_CONFLICT, file + " changed since it was listed" );
 
                     // Only an edit to a released member keeps to the release rules, since the request vouches that the

@@ -160,9 +160,21 @@ int PCB_TABLECELL::GetColumn() const
 }
 
 
+// Column names run A to Z, then AA, AB and so on.
+static wxString columnName( int aColumn )
+{
+    wxString name;
+
+    for( int index = aColumn; index >= 0; index = index / 26 - 1 )
+        name.Prepend( wxUniChar( 'A' + index % 26 ) );
+
+    return name;
+}
+
+
 wxString PCB_TABLECELL::GetAddr() const
 {
-    return wxString::Format( wxT( "%c%d" ), 'A' + GetColumn() % 26, GetRow() + 1 );
+    return columnName( GetColumn() ) + wxString::Format( wxT( "%d" ), GetRow() + 1 );
 }
 
 
@@ -209,7 +221,10 @@ wxString PCB_TABLECELL::GetUnwrappedShownText( RESOLUTION_CONTEXT aContext, int 
     if( HasTextVars() && aContext != RAW_VALUE )
     {
         text = ResolveTextVars( text, &tableCellResolver, aDepth );
-        FinalizeTextVarExpansion( text, aContext );
+
+        // Only do this at the top level (aDepth == 0) to avoid premature unescaping in nested CELL() calls
+        if( aDepth == 0 )
+            FinalizeTextVarExpansion( text, aContext );
     }
 
     return text;

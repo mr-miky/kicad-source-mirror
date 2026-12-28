@@ -42,6 +42,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 
 #include <core/utf8.h>
 
@@ -94,6 +95,124 @@ BOOST_AUTO_TEST_CASE( GerberDrillBoardDefaultsCreateProtectionFiles )
     BOOST_CHECK_EQUAL( CountContaining( created, wxT( "-tenting-" ) ), 1 );
     BOOST_CHECK_EQUAL( CountContaining( created, wxT( "-tenting-front.gbr" ) ), 1 );
     BOOST_CHECK( frontTenting.find( "TF,FileFunction,Other,Tenting-Front" ) != std::string::npos );
+}
+
+
+// Plating belongs to TF.FileFunction, so only the bare Gerber drill functions may appear
+static std::set<std::string> ExcellonToolFunctions( const char* aBoard )
+{
+    std::unique_ptr<BOARD> board = KI_TEST::RequireBoardFromPcbnewQAData( aBoard );
+
+    KI_TEST::SCOPED_TEMP_DIR dir( wxT( "excellon_tool_attributes" ) );
+    EXCELLON_WRITER          excellon( board.get() );
+    excellon.SetOptions( false, false, VECTOR2I( 0, 0 ), false );
+    excellon.SetFormat( true );
+    BOOST_REQUIRE( excellon.CreateDrillandMapFilesSet( dir.PathStr(), true, false, nullptr ) );
+
+    const std::set<std::string> allowed = { "ViaDrill", "BackDrill", "ComponentDrill", "ComponentDrill,PressFit",
+                                            "CastellatedDrill", "MechanicalDrill" };
+    const std::string           prefix = "; #@! TA.AperFunction,";
+    std::set<std::string>       found;
+
+    for( const wxString& name : excellon.GetCreatedFiles() )
+    {
+        if( !name.EndsWith( wxT( ".drl" ) ) )
+            continue;
+
+        std::ifstream stream( std::filesystem::path( name.ToStdString() ), std::ios::binary );
+        std::string   line;
+
+        while( std::getline( stream, line ) )
+        {
+            if( line.rfind( prefix, 0 ) != 0 )
+                continue;
+
+            while( !line.empty() && ( line.back() == '\r' || line.back() == '\n' ) )
+                line.pop_back();
+
+            std::string function = line.substr( prefix.size() );
+            BOOST_CHECK_MESSAGE( allowed.count( function ), "Unexpected tool function " << function );
+            found.insert( function );
+        }
+    }
+
+    return found;
+}
+
+
+BOOST_AUTO_TEST_CASE( ExcellonToolAttributesUseGerberDrillFunctions )
+{
+    std::set<std::string> roles = ExcellonToolFunctions( "odbpp/pad_roles.kicad_pcb" );
+
+    BOOST_CHECK( roles.count( "ViaDrill" ) );
+    BOOST_CHECK( roles.count( "ComponentDrill" ) );
+    BOOST_CHECK( roles.count( "ComponentDrill,PressFit" ) );
+    BOOST_CHECK( roles.count( "MechanicalDrill" ) );
+
+    BOOST_CHECK( ExcellonToolFunctions( "issue19325/issue19325.kicad_pcb" ).count( "CastellatedDrill" ) );
+    BOOST_CHECK( ExcellonToolFunctions( "odbpp/pad_backdrill.kicad_pcb" ).count( "BackDrill" ) );
+}
+
+
+BOOST_AUTO_TEST_CASE( GerberPadBackdrillUsesBackDrillFunction )
+{
+    std::unique_ptr<BOARD> board = KI_TEST::RequireBoardFromPcbnewQAData( "odbpp/pad_backdrill.kicad_pcb" );
+
+    KI_TEST::SCOPED_TEMP_DIR dir( wxT( "gerber_pad_backdrill" ) );
+    std::vector<wxString>    created = ExportGerberDrill( *board, dir );
+    bool                     found = false;
+
+    for( const wxString& name : created )
+    {
+        if( !name.Contains( wxT( "Backdrill" ) ) || !name.EndsWith( wxT( "-drl.gbr" ) ) )
+            continue;
+
+        std::ifstream stream( std::filesystem::path( name.ToStdString() ), std::ios::binary );
+        std::string   contents( std::istreambuf_iterator<char>{ stream }, std::istreambuf_iterator<char>{} );
+
+        found = true;
+        BOOST_CHECK( contents.find( "TA.AperFunction,BackDrill" ) != std::string::npos );
+        BOOST_CHECK( contents.find( "TA.AperFunction,ComponentDrill" ) == std::string::npos );
+    }
+
+    BOOST_CHECK( found );
+}
+
+
+BOOST_AUTO_TEST_CASE( GerberNpthHolesUseMechanicalDrillFunction )
+{
+    std::unique_ptr<BOARD> board = KI_TEST::RequireBoardFromPcbnewQAData( "odbpp/pad_roles.kicad_pcb" );
+
+    KI_TEST::SCOPED_TEMP_DIR dir( wxT( "gerber_npth_mechanical" ) );
+    std::vector<wxString>    created = ExportGerberDrill( *board, dir );
+    bool                     found = false;
+
+    for( const wxString& name : created )
+    {
+        if( !name.Contains( wxT( "NPTH" ) ) || !name.EndsWith( wxT( "-drl.gbr" ) ) )
+            continue;
+
+        std::ifstream stream( std::filesystem::path( name.ToStdString() ), std::ios::binary );
+        std::string   contents( std::istreambuf_iterator<char>{ stream }, std::istreambuf_iterator<char>{} );
+
+        found = true;
+        BOOST_CHECK( contents.find( "TA.AperFunction,MechanicalDrill" ) != std::string::npos );
+        BOOST_CHECK( contents.find( "TA.AperFunction,ComponentDrill" ) == std::string::npos );
+
+        // pad_roles has one NPTH slot among its round NPTH holes
+        const std::string slotComment = "G04 aperture for slot hole*";
+        size_t            slotCount = 0;
+
+        for( size_t pos = contents.find( slotComment ); pos != std::string::npos;
+             pos = contents.find( slotComment, pos + 1 ) )
+        {
+            slotCount++;
+        }
+
+        BOOST_CHECK_EQUAL( slotCount, 1U );
+    }
+
+    BOOST_CHECK( found );
 }
 
 
@@ -169,12 +288,7 @@ BOOST_AUTO_TEST_CASE( BackdrillCamOutputs )
     BOOST_CHECK( excellonContents.Contains( wxT( "post-machining" ) ) );
 
     wxFileName layerPairFile( tempDir.PathStr(), wxT( "backdrill_board-front-in3-backdrill.drl" ) );
-    BOOST_REQUIRE( layerPairFile.FileExists() );
-
-    wxFFile layerPairStream( layerPairFile.GetFullPath(), wxT( "rb" ) );
-    wxString layerPairContents;
-    BOOST_REQUIRE( layerPairStream.ReadAll( &layerPairContents ) );
-    BOOST_CHECK( layerPairContents.Contains( wxT( "; backdrill" ) ) );
+    BOOST_CHECK( !layerPairFile.FileExists() );
 
     wxFileName pthFile( tempDir.PathStr(), wxT( "backdrill_board-PTH.drl" ) );
     BOOST_REQUIRE( pthFile.FileExists() );
@@ -199,13 +313,7 @@ BOOST_AUTO_TEST_CASE( BackdrillCamOutputs )
     BOOST_CHECK( gerberContents.Contains( wxT( "%TF.FileFunction,NonPlated,1,4,Blind,Drill*%" ) ) );
 
     wxFileName gerberLayerPairFile( tempDir.PathStr(), wxT( "backdrill_board-front-in3-backdrill-drl.gbr" ) );
-    BOOST_REQUIRE( gerberLayerPairFile.FileExists() );
-
-    wxFFile gerberLayerPairStream( gerberLayerPairFile.GetFullPath(), wxT( "rb" ) );
-    wxString gerberLayerPairContents;
-    BOOST_REQUIRE( gerberLayerPairStream.ReadAll( &gerberLayerPairContents ) );
-    BOOST_CHECK( gerberLayerPairContents.Contains( wxT( "%TF.FileFunction,NonPlated,1,4,Blind,Drill*%" ) ) );
-    BOOST_CHECK( gerberLayerPairContents.Contains( wxT( "%TA.AperFunction,BackDrill*%" ) ) );
+    BOOST_CHECK( !gerberLayerPairFile.FileExists() );
 
     wxFileName odbRoot( tempDir.PathStr(), wxEmptyString );
     odbRoot.AppendDir( wxT( "odb_out" ) );
@@ -246,9 +354,7 @@ BOOST_AUTO_TEST_CASE( BackdrillCamOutputs )
     matrixStream.Close();
     toolsStream.Close();
     gerberStream.Close();
-    gerberLayerPairStream.Close();
     excellonStream.Close();
-    layerPairStream.Close();
     pthStream.Close();
 }
 
@@ -348,6 +454,131 @@ BOOST_AUTO_TEST_CASE( DualBackdrillSameViaCamOutputs )
 
     wxFileName bottomBackdrillFile( tempDir.PathStr(), wxT( "dual_backdrill_board_Backdrills_Drill_6_4.drl" ) );
     BOOST_CHECK( bottomBackdrillFile.FileExists() );
+}
+
+
+// Regression test for https://gitlab.com/kicad/code/kicad/-/issues/26309
+// A backdrilled through-hole pad reached IPC-2581 and ODB++ but was dropped from the NC drill
+// output, so the fabricator was silently given drill data that did not match the design.
+BOOST_AUTO_TEST_CASE( PadBackdrillCamOutputs )
+{
+    KI_TEST::SCOPED_TEMP_DIR tempDir( wxT( "kicad_backdrill_cam_pad" ) );
+    wxFileName               boardFile( tempDir.PathStr(), wxT( "pad_backdrill_board.kicad_pcb" ) );
+
+    BOARD board;
+    board.SetCopperLayerCount( 4 );
+    board.SetFileName( boardFile.GetFullPath() );
+
+    FOOTPRINT* footprint = new FOOTPRINT( &board );
+    footprint->SetPosition( VECTOR2I( 0, 0 ) );
+    board.Add( footprint );
+
+    PAD* pad = new PAD( footprint );
+    pad->SetPadstackMode( PADSTACK::MODE::NORMAL );
+    pad->SetAttribute( PAD_ATTRIB::PTH );
+    pad->SetLayerSet( PAD::PTHMask() );
+    pad->SetPosition( VECTOR2I( pcbIUScale.mmToIU( 5.0 ), 0 ) );
+    pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
+    pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( pcbIUScale.mmToIU( 2.0 ), pcbIUScale.mmToIU( 2.0 ) ) );
+    pad->SetDrillSize( VECTOR2I( pcbIUScale.mmToIU( 1.475 ), pcbIUScale.mmToIU( 1.475 ) ) );
+    pad->SetTertiaryDrillSize( VECTOR2I( pcbIUScale.mmToIU( 2.0 ), pcbIUScale.mmToIU( 2.0 ) ) );
+    pad->SetTertiaryDrillStartLayer( B_Cu );
+    pad->SetTertiaryDrillEndLayer( B_Cu );
+    footprint->Add( pad );
+
+    // A via backdrilled over the same span, so the pad has to share the span's drill file
+    PCB_VIA* via = new PCB_VIA( &board );
+    via->SetPadstackMode( PADSTACK::MODE::NORMAL );
+    via->SetPosition( VECTOR2I( 0, 0 ) );
+    via->SetLayerPair( F_Cu, B_Cu );
+    via->SetDrill( pcbIUScale.mmToIU( 0.60 ) );
+    via->SetWidth( PADSTACK::ALL_LAYERS, pcbIUScale.mmToIU( 1.10 ) );
+    via->SetTertiaryDrillSize( pcbIUScale.mmToIU( 1.20 ) );
+    via->SetTertiaryDrillStartLayer( B_Cu );
+    via->SetTertiaryDrillEndLayer( B_Cu );
+    board.Add( via );
+
+    EXCELLON_WRITER excellon( &board );
+    excellon.SetOptions( false, false, VECTOR2I( 0, 0 ), false );
+    excellon.SetFormat( true );
+    BOOST_REQUIRE( excellon.CreateDrillandMapFilesSet( tempDir.PathStr(), true, false, nullptr ) );
+
+    wxFileName backdrillFile( tempDir.PathStr(), wxT( "pad_backdrill_board_Backdrills_Drill_4_4.drl" ) );
+    BOOST_REQUIRE( backdrillFile.FileExists() );
+
+    wxFFile  excellonStream( backdrillFile.GetFullPath(), wxT( "rb" ) );
+    wxString excellonContents;
+    BOOST_REQUIRE( excellonStream.ReadAll( &excellonContents ) );
+    BOOST_CHECK_MESSAGE( excellonContents.Contains( wxT( "C2.000" ) ),
+                         "The pad backdrill should be written to the span's drill file" );
+    BOOST_CHECK_MESSAGE( excellonContents.Contains( wxT( "C1.200" ) ),
+                         "The via backdrill should still share the span's drill file" );
+    BOOST_CHECK( excellonContents.Contains( wxT( "X5.0Y0.0" ) ) );
+    excellonStream.Close();
+
+    GERBER_WRITER gerber( &board );
+    gerber.SetOptions( VECTOR2I( 0, 0 ) );
+    gerber.SetFormat( 6 );
+    BOOST_REQUIRE( gerber.CreateDrillandMapFilesSet( tempDir.PathStr(), true, false, false, nullptr ) );
+
+    wxFileName gerberFile( tempDir.PathStr(), wxT( "pad_backdrill_board_Backdrills_Drill_4_4-drl.gbr" ) );
+    BOOST_REQUIRE( gerberFile.FileExists() );
+
+    wxFFile  gerberStream( gerberFile.GetFullPath(), wxT( "rb" ) );
+    wxString gerberContents;
+    BOOST_REQUIRE( gerberStream.ReadAll( &gerberContents ) );
+    BOOST_CHECK( gerberContents.Contains( wxT( "C,2.000000" ) ) );
+    BOOST_CHECK( gerberContents.Contains( wxT( "C,1.200000" ) ) );
+    gerberStream.Close();
+}
+
+
+// A pad keeps its backdrill layers when its footprint is placed on a shallower board, and an
+// endpoint outside the stackup must not reach the drill files as a layer the board lacks.
+BOOST_AUTO_TEST_CASE( OffStackPadBackdrillIsSkipped )
+{
+    KI_TEST::SCOPED_TEMP_DIR tempDir( wxT( "kicad_backdrill_cam_offstack" ) );
+    wxFileName               boardFile( tempDir.PathStr(), wxT( "offstack_board.kicad_pcb" ) );
+
+    BOARD board;
+    board.SetCopperLayerCount( 2 );
+    board.SetFileName( boardFile.GetFullPath() );
+
+    FOOTPRINT* footprint = new FOOTPRINT( &board );
+    footprint->SetPosition( VECTOR2I( 0, 0 ) );
+    board.Add( footprint );
+
+    auto addBackdrilledPad = [&]( const VECTOR2I& aPos, PCB_LAYER_ID aEndLayer )
+    {
+        PAD* pad = new PAD( footprint );
+        pad->SetPadstackMode( PADSTACK::MODE::NORMAL );
+        pad->SetAttribute( PAD_ATTRIB::PTH );
+        pad->SetLayerSet( PAD::PTHMask() );
+        pad->SetPosition( aPos );
+        pad->SetShape( PADSTACK::ALL_LAYERS, PAD_SHAPE::CIRCLE );
+        pad->SetSize( PADSTACK::ALL_LAYERS, VECTOR2I( pcbIUScale.mmToIU( 2.0 ), pcbIUScale.mmToIU( 2.0 ) ) );
+        pad->SetDrillSize( VECTOR2I( pcbIUScale.mmToIU( 1.475 ), pcbIUScale.mmToIU( 1.475 ) ) );
+        pad->SetTertiaryDrillSize( VECTOR2I( pcbIUScale.mmToIU( 2.0 ), pcbIUScale.mmToIU( 2.0 ) ) );
+        pad->SetTertiaryDrillStartLayer( B_Cu );
+        pad->SetTertiaryDrillEndLayer( aEndLayer );
+        footprint->Add( pad );
+    };
+
+    // Only the on-stack pad may be drilled, and it also keeps the case from passing green
+    // if pad backdrills ever go missing again
+    addBackdrilledPad( VECTOR2I( 0, 0 ), In2_Cu );
+    addBackdrilledPad( VECTOR2I( pcbIUScale.mmToIU( 5.0 ), 0 ), B_Cu );
+
+    EXCELLON_WRITER excellon( &board );
+    excellon.SetOptions( false, false, VECTOR2I( 0, 0 ), false );
+    excellon.SetFormat( true );
+    BOOST_REQUIRE( excellon.CreateDrillandMapFilesSet( tempDir.PathStr(), true, false, nullptr ) );
+
+    wxFileName onStackFile( tempDir.PathStr(), wxT( "offstack_board_Backdrills_Drill_2_2.drl" ) );
+    BOOST_CHECK_MESSAGE( onStackFile.FileExists(), "A backdrill inside the stackup should still be drilled" );
+
+    wxFileName offStackFile( tempDir.PathStr(), wxT( "offstack_board_Backdrills_Drill_2_3.drl" ) );
+    BOOST_CHECK_MESSAGE( !offStackFile.FileExists(), "A backdrill to a layer outside the stackup should be skipped" );
 }
 
 

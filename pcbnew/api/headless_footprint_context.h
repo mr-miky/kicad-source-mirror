@@ -54,15 +54,21 @@ public:
 
     LIB_ID GetLoadedFPID() const override;
 
+    bool IsContentModified() const override { return m_contentModified; }
+
+    void SetContentModified( bool aModified = true ) override { m_contentModified = aModified; }
+
     bool SaveFootprint( FOOTPRINT* aFootprint ) override;
 
-    bool SaveFootprintInLibrary( FOOTPRINT* aFootprint, const wxString& aLibraryName ) override;
+    bool SaveFootprintInLibrary( FOOTPRINT* aFootprint, const wxString& aLibraryName,
+                                 bool aOverwrite = true ) override;
 
 private:
     std::unique_ptr<BOARD> m_board;
     LIB_ID                 m_fpid;
     PROJECT*               m_project;
     KIWAY*                 m_kiway;
+    bool                   m_contentModified = false;
     std::unique_ptr<TOOL_MANAGER> m_toolManager;
 };
 

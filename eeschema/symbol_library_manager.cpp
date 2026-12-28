@@ -1103,6 +1103,16 @@ bool LIB_BUFFER::UpdateBuffer( SYMBOL_BUFFER& aSymbolBuf, const LIB_SYMBOL& aCop
     LIB_SYMBOL& bufferedSymbol = aSymbolBuf.GetSymbol();
 
     bufferedSymbol = aCopy;
+
+    // Children are looked up by recorded parent name, so a rename must reach them
+    for( const std::shared_ptr<SYMBOL_BUFFER>& buf : m_symbols )
+    {
+        LIB_SYMBOL& symbol = buf->GetSymbol();
+
+        if( symbol.GetParent().lock().get() == &bufferedSymbol )
+            symbol.SetParentName( bufferedSymbol.GetName() );
+    }
+
     ++m_hash;
 
     return true;
@@ -1339,15 +1349,6 @@ bool LIB_BUFFER::RemoveDeletedSymbols( const wxString& aFileName, SCH_IO* aPlugi
     }
 
     return res;
-}
-
-
-/// Name of the parent a buffered symbol inherits from, or empty if it is a root symbol.
-static wxString getParentName( const SYMBOL_BUFFER& aSymbolBuf )
-{
-    std::shared_ptr<LIB_SYMBOL> parent = aSymbolBuf.GetSymbol().GetParent().lock();
-
-    return parent ? parent->GetName() : wxString();
 }
 
 
@@ -1720,7 +1721,7 @@ bool LIB_BUFFER::SaveBuffer( SYMBOL_BUFFER& aSymbolBuf, const wxString& aFileNam
 
     for( const std::shared_ptr<SYMBOL_BUFFER>& buf : m_symbols )
     {
-        if( getParentName( *buf ) == libSymbol.GetName() )
+        if( buf->GetSymbol().GetParentName() == libSymbol.GetName() )
             derivedSymbols.push_back( buf->GetSymbol().GetName() );
     }
 
@@ -1990,7 +1991,7 @@ bool LIB_BUFFER::HasDerivedSymbols( const wxString& aParentName ) const
 
     for( const std::shared_ptr<SYMBOL_BUFFER>& entry : m_symbols )
     {
-        if( getParentName( *entry ) == aParentName )
+        if( entry->GetSymbol().GetParentName() == aParentName )
             return true;
     }
 
@@ -2026,7 +2027,7 @@ size_t LIB_BUFFER::GetDerivedSymbolNames( const wxString& aSymbolName, wxArraySt
     // Resolve every parent link up front so the walk below is only map lookups
     for( const std::shared_ptr<SYMBOL_BUFFER>& entry : m_symbols )
     {
-        const wxString parentName = getParentName( *entry );
+        const wxString parentName = entry->GetSymbol().GetParentName();
 
         if( !parentName.IsEmpty() )
             derivedMap[parentName].emplace_back( entry->GetSymbol().GetName() );

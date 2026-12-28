@@ -1077,7 +1077,8 @@ SNAP_RESULT PCB_GRID_HELPER::ResolveSnap( const VECTOR2I& aOrigin, const LSET& a
     frame.rankingHysteresis = ranges.rankingHysteresis;
     frame.feasibility = m_feasibilityCallback;
     frame.trace = snapTraceCallback( context );
-    emitAngleBranchCandidates( frame.candidates, aOrigin, snapScale );
+    emitAngleBranchCandidates( frame.candidates, aOrigin, snapScale,
+                               canUseGrid() ? std::optional( aGrid ) : std::nullopt );
 
     if( m_enableSnap && inferenceSettings.objectGeometry )
     {
@@ -1106,7 +1107,7 @@ SNAP_RESULT PCB_GRID_HELPER::ResolveSnap( const VECTOR2I& aOrigin, const LSET& a
             frame.candidates.push_back( std::move( candidate ) );
     }
 
-    emitSelfAndGridCandidates( frame.candidates, context, aOrigin, nearestGrid, snapScale, snapRange, m_enableGrid );
+    emitSelfAndGridCandidates( frame.candidates, context, aOrigin, nearestGrid, snapScale, snapRange, canUseGrid() );
 
     const int snapIn = ranges.in;
     const int snapOut = ranges.out;
@@ -1232,13 +1233,16 @@ SNAP_RESULT PCB_GRID_HELPER::ResolveSnap( const VECTOR2I& aOrigin, const LSET& a
         {
             wxLogTrace( traceSnap, "    Checking snap lines..." );
 
-            OPT_VECTOR2I snapLineSnap = snapLineManager.GetNearestSnapLinePoint( aOrigin, nearestGrid, snapDist,
-                                                                                 snapRange, gridSize, GetOrigin() );
+            // A zero grid keeps diagonal snap lines off grid intersections when grid snapping is off
+            const VECTOR2D snapLineGrid = canUseGrid() ? gridSize : VECTOR2D( 0, 0 );
+            OPT_VECTOR2I   snapLineSnap = snapLineManager.GetNearestSnapLinePoint( aOrigin, nearestGrid, snapDist,
+                                                                                   snapRange, snapLineGrid,
+                                                                                   GetOrigin() );
 
             if( !snapLineSnap && constructionEnabled )
             {
                 std::optional<VECTOR2I> constructionSnap =
-                        SnapToConstructionLines( aOrigin, nearestGrid, gridSize, snapRange );
+                        SnapToConstructionLines( aOrigin, nearestGrid, gridSize, snapRange, ranges.out );
 
                 if( constructionSnap )
                     snapLineSnap = *constructionSnap;
@@ -1875,24 +1879,28 @@ void PCB_GRID_HELPER::computeAnchors( BOARD_ITEM* aItem, const VECTOR2I& aRefPos
                 switch( aPad->GetShape( aLayer ) )
                 {
                 case PAD_SHAPE::CIRCLE:
-                {
-                    const CIRCLE circle( aPad->ShapePos( aLayer ), aPad->GetSize( aLayer ).x / 2 );
-
-                    for( const TYPED_POINT2I& pt : KIGEOM::GetCircleKeyPoints( circle, false ) )
-                        addAnchor( pt.m_point, OUTLINE | SNAPPABLE, aPad, pt.m_types );
-
-                    break;
-                }
                 case PAD_SHAPE::OVAL:
                 {
-                    const SHAPE_SEGMENT oval = SHAPE_SEGMENT::BySizeAndCenter(
-                            aPad->GetSize( aLayer ), aPad->GetPosition(), aPad->GetOrientation() );
+                    if( aPad->IsRound( aLayer ) )
+                    {
+                        const CIRCLE circle( aPad->ShapePos( aLayer ), aPad->GetSize( aLayer ).x / 2 );
 
-                    for( const TYPED_POINT2I& pt : KIGEOM::GetOvalKeyPoints( oval, ovalKeyPointFlags ) )
-                        addAnchor( pt.m_point, OUTLINE | SNAPPABLE, aPad, pt.m_types );
+                        for( const TYPED_POINT2I& pt : KIGEOM::GetCircleKeyPoints( circle, false ) )
+                            addAnchor( pt.m_point, OUTLINE | SNAPPABLE, aPad, pt.m_types );
+                    }
+                    else
+                    {
+                        const SHAPE_SEGMENT oval = SHAPE_SEGMENT::BySizeAndCenter( aPad->GetSize( aLayer ),
+                                                                                   aPad->GetPosition(),
+                                                                                   aPad->GetOrientation() );
+
+                        for( const TYPED_POINT2I& pt : KIGEOM::GetOvalKeyPoints( oval, ovalKeyPointFlags ) )
+                            addAnchor( pt.m_point, OUTLINE | SNAPPABLE, aPad, pt.m_types );
+                    }
 
                     break;
                 }
+
                 case PAD_SHAPE::RECTANGLE:
                 case PAD_SHAPE::TRAPEZOID:
                 case PAD_SHAPE::ROUNDRECT:
@@ -1930,7 +1938,7 @@ void PCB_GRID_HELPER::computeAnchors( BOARD_ITEM* aItem, const VECTOR2I& aRefPos
 
                 default:
                 {
-                    const auto& outline = aPad->GetEffectivePolygon( aLayer, ERROR_INSIDE );
+                    const std::shared_ptr<SHAPE_POLY_SET>& outline = aPad->GetEffectivePolygon( aLayer, ERROR_INSIDE );
 
                     if( !outline->IsEmpty() )
                     {
@@ -1950,7 +1958,7 @@ void PCB_GRID_HELPER::computeAnchors( BOARD_ITEM* aItem, const VECTOR2I& aRefPos
 
                     std::vector<TYPED_POINT2I> snap_pts;
 
-                    if( hole_size.x == hole_size.y )
+                    if( aPad->IsRoundDrill() )
                     {
                         // Circle
                         const CIRCLE circle( hole_pos, hole_size.x / 2 );
@@ -1963,8 +1971,8 @@ void PCB_GRID_HELPER::computeAnchors( BOARD_ITEM* aItem, const VECTOR2I& aRefPos
                         // For now there's no way to have an off-angle hole, so this is the
                         // same as the pad. In future, this may not be true:
                         // https://gitlab.com/kicad/code/kicad/-/issues/4124
-                        const SHAPE_SEGMENT oval =
-                                SHAPE_SEGMENT::BySizeAndCenter( hole_size, hole_pos, aPad->GetOrientation() );
+                        const SHAPE_SEGMENT oval = SHAPE_SEGMENT::BySizeAndCenter( hole_size, hole_pos,
+                                                                                   aPad->GetOrientation() );
                         snap_pts = KIGEOM::GetOvalKeyPoints( oval, ovalKeyPointFlags );
                     }
 

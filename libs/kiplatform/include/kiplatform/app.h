@@ -47,14 +47,6 @@ namespace KIPLATFORM
         bool AttachConsole( bool aTryAlloc );
 
         /**
-         * Checks if the Operating System is explicitly unsupported and we want to prevent
-         * users from sending bug reports and show them a disclaimer on startup.
-         *
-         * @return true if unsupported
-         */
-        bool IsOperatingSystemUnsupported();
-
-        /**
          * Registers the application for restart with the OS with the given command line string to pass as args
          *
          * @param aCommandLine is string the OS will invoke the application with
@@ -120,6 +112,21 @@ namespace KIPLATFORM
          * @return true if the priority was changed.
          */
         bool SetCurrentThreadPriority( bool aRaise );
+
+        /**
+         * Returns true if the process with the given PID currently has an on-screen window.
+         *
+         * @param aPid is the process ID to check
+         */
+        bool ProcessHasWindow( long aPid );
+
+        /**
+         * Attempts to bring the application owning the given process to the foreground.
+         *
+         * @param aPid is the process ID to activate
+         * @return true if the activation request was accepted
+         */
+        bool ActivateProcess( long aPid );
 
         /**
          * End the process at once with the given exit code, skipping static destruction, atexit handlers and

@@ -506,7 +506,7 @@ int KICAD_MANAGER_CONTROL::NewFromRepository( const TOOL_EVENT& aEvent )
     if( common )
     {
         common->SetUsername( dlg.GetUsername() );
-        common->SetSSHKey( dlg.GetRepoSSHPath() );
+        common->ReplaceSSHKey( dlg.GetRepoSSHPath() );
     }
 
     if( dlg.GetRepoType() == KIGIT_COMMON::GIT_CONN_TYPE::GIT_CONN_SSH )
@@ -763,7 +763,7 @@ int KICAD_MANAGER_CONTROL::ExportForOlderVersion( const TOOL_EVENT& aEvent )
     for( const wxString& name : foundVariants )
         variantNames.Add( name );
 
-    DIALOG_EXPORT_OLDER_VERSION setupDlg( m_frame, names, variantNames, m_frame->GetMruPath() );
+    DIALOG_EXPORT_OLDER_VERSION setupDlg( m_frame, names, variantNames );
 
     if( setupDlg.ShowModal() != wxID_OK )
         return 0;
@@ -925,8 +925,8 @@ int KICAD_MANAGER_CONTROL::SaveProjectAs( const TOOL_EVENT& aEvent )
     const wxString&   newProjectName = newProjectDir.GetDirs().Last();
     wxDir             currentProjectDir( currentProjectDirPath );
 
-    PROJECT_TREE_TRAVERSER traverser( m_frame, currentProjectDirPath, currentProjectName,
-                                     newProjectDirPath, newProjectName );
+    PROJECT_TREE_TRAVERSER traverser( m_frame, currentProjectDirPath, currentProjectName, newProjectDirPath,
+                                      newProjectName );
 
     currentProjectDir.Traverse( traverser );
 
@@ -1115,12 +1115,6 @@ int KICAD_MANAGER_CONTROL::ShowPluginManager( const TOOL_EVENT& aEvent )
     pcm.ShowModal();
 
     const std::unordered_set<PCM_PACKAGE_TYPE>& changed = pcm.GetChangedPackageTypes();
-
-    if( changed.count( PCM_PACKAGE_TYPE::PT_PLUGIN ) || changed.count( PCM_PACKAGE_TYPE::PT_FAB ) )
-    {
-        std::string payload = "";
-        m_frame->Kiway().ExpressMail( FRAME_PCB_EDITOR, MAIL_RELOAD_PLUGINS, payload );
-    }
 
     KICAD_SETTINGS* settings = GetAppSettings<KICAD_SETTINGS>( "kicad" );
 

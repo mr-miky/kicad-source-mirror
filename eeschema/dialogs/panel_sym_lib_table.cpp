@@ -629,7 +629,7 @@ void PANEL_SYM_LIB_TABLE::browseLibrariesHandler( wxCommandEvent& event )
     for( const wxString& filePath : files )
     {
         wxFileName fn( filePath );
-        wxString   nickname = LIB_ID::FixIllegalChars( fn.GetName(), true );
+        wxString   nickname = LIB_ID::FixIllegalLibNicknameChars( fn.GetName() );
         bool       doAdd    = true;
 
         if( cur_model()->ContainsNickname( nickname ) )
@@ -702,7 +702,7 @@ void PANEL_SYM_LIB_TABLE::newDatabaseLibraryHandler( wxCommandEvent& event )
     wxFileName fn( settingsDlg.GetSettingsPath() );
     *lastDir = fn.GetPath();
 
-    wxString nickname = LIB_ID::FixIllegalChars( fn.GetName(), true );
+    wxString nickname = LIB_ID::FixIllegalLibNicknameChars( fn.GetName() );
 
     if( cur_model()->ContainsNickname( nickname ) )
     {
@@ -915,7 +915,7 @@ void PANEL_SYM_LIB_TABLE::onConvertLegacyLibraries( wxCommandEvent& event )
 
         if( newLib.Exists() )
         {
-            msg.Printf( _( "File '%s' already exists. Do you want overwrite this file?" ), newLib.GetFullPath() );
+            msg.Printf( _( "File '%s' already exists. Do you want to overwrite this file?" ), newLib.GetFullPath() );
 
             switch( wxMessageBox( msg, _( "Migrate Library" ), wxYES_NO | wxCANCEL | wxICON_QUESTION, m_parent ) )
             {
@@ -1070,9 +1070,7 @@ void PANEL_SYM_LIB_TABLE::populateEnvironReadOnlyTable()
         m_path_subs_grid->SetCellValue( row, 0, wxT( "${" ) + evName + wxT( "}" ) );
         m_path_subs_grid->SetCellEditor( row, 0, new GRID_CELL_READONLY_TEXT_EDITOR() );
 
-        wxString evValue;
-        wxGetEnv( evName, &evValue );
-        m_path_subs_grid->SetCellValue( row, 1, evValue );
+        m_path_subs_grid->SetCellValue( row, 1, ResolveEnvVar( evName, m_project ) );
         m_path_subs_grid->SetCellEditor( row, 1, new GRID_CELL_READONLY_TEXT_EDITOR() );
     }
 

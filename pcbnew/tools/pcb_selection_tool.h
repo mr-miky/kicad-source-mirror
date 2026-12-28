@@ -26,6 +26,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include <tool/actions.h>
 #include <math/vector2d.h>
@@ -169,6 +170,10 @@ public:
      */
     std::vector<BOARD_ITEM*> CollectMultiple( KIGFX::PREVIEW::SELECTION_AREA& aArea );
 
+    /// The area of the last selection that added items. Reading it clears it, so a later
+    /// click cannot reuse it.
+    std::optional<SHAPE_LINE_CHAIN> TakeLastAreaOutline();
+
     /**
      * Selects multiple PCB items within a specified area.
      */
@@ -308,6 +313,36 @@ public:
                                    STOP_CONDITION                            aStopCondition );
 
     /**
+     * Turn off the locked item filter for as long as it is in scope.
+     *
+     * A lock protects an item where it sits on this board. Items that an append or a paste is
+     * still placing have no such position yet, so their locks, which describe the source they
+     * came from, must not block the placement.
+     */
+    class SCOPED_LOCK_FILTER_SUPPRESSION
+    {
+    public:
+        SCOPED_LOCK_FILTER_SUPPRESSION( PCB_SELECTION_TOOL* aTool ) :
+                m_tool( aTool )
+        {
+            if( m_tool )
+                m_tool->m_suppressLockFilter = true;
+        }
+
+        ~SCOPED_LOCK_FILTER_SUPPRESSION()
+        {
+            if( m_tool )
+                m_tool->m_suppressLockFilter = false;
+        }
+
+        SCOPED_LOCK_FILTER_SUPPRESSION( const SCOPED_LOCK_FILTER_SUPPRESSION& ) = delete;
+        SCOPED_LOCK_FILTER_SUPPRESSION& operator=( const SCOPED_LOCK_FILTER_SUPPRESSION& ) = delete;
+
+    private:
+        PCB_SELECTION_TOOL* m_tool;
+    };
+
+    /**
      * In the PCB editor strip out any locked items unless the OverrideLocks checkbox is set.
      */
     void FilterCollectorForLockedItems( GENERAL_COLLECTOR& aCollector );
@@ -383,8 +418,6 @@ public:
      */
     bool SelectionContains( const VECTOR2I& aPoint ) const;
 
-    SELECTION_MODE GetSelectionMode() const { return m_selectionMode; }
-
 protected:
     KIGFX::PCB_VIEW* view() const
     {
@@ -420,6 +453,9 @@ protected:
 
     SELECTION& selection() override { return m_selection; }
 
+    /// Return true when the double-click was handled by entering a group or selecting a table row.
+    bool selectOnDoubleClick( const TOOL_EVENT& aEvent );
+
 private:
     /**
      * Select the generated table row under a point, when the table itself is what is selected.
@@ -443,9 +479,9 @@ private:
      * @param aClientFilter a callback to allow tool- or action-specific filtering.
      * @return whether or not the selection is empty.
      */
-    bool selectPoint( const VECTOR2I& aWhere, bool aOnDrag = false,
-                      bool* aSelectionCancelledFlag = nullptr,
-                      CLIENT_SELECTION_FILTER aClientFilter = nullptr );
+    virtual bool selectPoint( const VECTOR2I& aWhere, bool aOnDrag = false,
+                              bool* aSelectionCancelledFlag = nullptr,
+                              CLIENT_SELECTION_FILTER aClientFilter = nullptr );
 
     /// What one point collection needs beyond the point, and the one count it reports back.
     struct POINT_COLLECT
@@ -672,11 +708,12 @@ private:
     PCB_GROUP*               m_enteredGroup;         ///< If non-null, selections are limited to members of this group
     KIGFX::VIEW_GROUP        m_enteredGroupOverlay;  ///< Overlay for the entered group's frame.
 
-    SELECTION_MODE           m_selectionMode;        ///< Current selection mode
-
     bool                     m_lockedItemsFiltered;
+    bool                     m_suppressLockFilter;
 
     PCB_TABLECELL*           m_previousFirstCell;    ///< Anchor cell for shift+click range selection in a PCB_TABLE.
+
+    std::optional<SHAPE_LINE_CHAIN> m_lastAreaOutline;
 
     class PRIV;                                      ///< Private state (opaque pointer/compilation firewall)
     std::unique_ptr<PRIV>    m_priv;

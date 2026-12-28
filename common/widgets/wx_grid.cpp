@@ -138,10 +138,14 @@ void WX_GRID::SetMinVisibleRows( wxWindow* aDialog, int aMinRows )
 
 wxColour getBorderColour()
 {
+#ifdef __WXGTK__
+    return wxSystemSettings::GetColour( wxSYS_COLOUR_3DSHADOW );
+#else
     KIGFX::COLOR4D bg = wxSystemSettings::GetColour( wxSYS_COLOUR_FRAMEBK );
     KIGFX::COLOR4D fg = wxSystemSettings::GetColour( wxSYS_COLOUR_ACTIVEBORDER );
     KIGFX::COLOR4D border = fg.Mix( bg, 0.50 );
     return border.ToColour();
+#endif
 }
 
 
@@ -153,10 +157,6 @@ public:
         wxDCBrushChanger SetBrush( dc, *wxTRANSPARENT_BRUSH );
         wxDCPenChanger   SetPen( dc, wxPen( getBorderColour(), 1 ) );
 
-        rect.SetTop( rect.GetTop() + 1 );
-        rect.SetLeft( rect.GetLeft() + 1 );
-        rect.SetBottom( rect.GetBottom() - 1 );
-        rect.SetRight( rect.GetRight() - 1 );
         dc.DrawRectangle( rect );
     }
 };
@@ -170,11 +170,12 @@ public:
         wxDCBrushChanger SetBrush( dc, *wxTRANSPARENT_BRUSH );
         wxDCPenChanger   SetPen( dc, wxPen( getBorderColour(), 1 ) );
 
-        rect.SetTop( rect.GetTop() + 1 );
-        rect.SetLeft( rect.GetLeft() );
-        rect.SetBottom( rect.GetBottom() - 1 );
-        rect.SetRight( rect.GetRight() - 1 );
-        dc.DrawRectangle( rect );
+        dc.DrawLine( rect.GetLeftTop(), rect.GetRightTop() );
+        dc.DrawLine( rect.GetRightTop(), rect.GetRightBottom() );
+        dc.DrawLine( rect.GetRightBottom(), rect.GetLeftBottom() );
+
+        if( rect.GetLeft() == 0 && grid.GetRowLabelSize() == 0 )
+            dc.DrawLine( rect.GetLeftBottom(), rect.GetLeftTop() );
     }
 };
 
@@ -187,11 +188,12 @@ public:
         wxDCBrushChanger SetBrush( dc, *wxTRANSPARENT_BRUSH );
         wxDCPenChanger   SetPen( dc, wxPen( getBorderColour(), 1 ) );
 
-        rect.SetTop( rect.GetTop() + 1 );
-        rect.SetLeft( rect.GetLeft() + 1 );
-        rect.SetBottom( rect.GetBottom() - 1 );
-        rect.SetRight( rect.GetRight() );
-        dc.DrawRectangle( rect );
+        dc.DrawLine( rect.GetRightTop(), rect.GetRightBottom() );
+        dc.DrawLine( rect.GetRightBottom(), rect.GetLeftBottom() );
+        dc.DrawLine( rect.GetLeftBottom(), rect.GetLeftTop() );
+
+        if( rect.GetTop() == 0 && grid.GetColLabelSize() == 0 )
+            dc.DrawLine( rect.GetLeftTop(), rect.GetRightTop() );
     }
 };
 
@@ -343,11 +345,14 @@ void WX_GRID::onDPIChanged(wxDPIChangedEvent& aEvt)
                 } );
     }
 
-    CallAfter(
-            [this]()
-            {
-                wxGrid::SetColLabelSize( wxGRID_AUTOSIZE );
-            } );
+    if( GetColLabelSize() > 0 )
+    {
+        CallAfter(
+                [this]()
+                {
+                    wxGrid::SetColLabelSize( wxGRID_AUTOSIZE );
+                } );
+    }
 }
 
 
@@ -670,7 +675,7 @@ void WX_GRID::DrawCornerLabel( wxDC& dc )
     {
         wxDCBrushChanger setBrush( dc, m_colLabelWin->GetBackgroundColour() );
         wxDCPenChanger   setPen( dc, m_colLabelWin->GetBackgroundColour() );
-        dc.DrawRectangle( rect.Inflate( 1 ) );
+        dc.DrawRectangle( rect );
     }
 
     rend.DrawBorder( *this, dc, rect );
@@ -693,7 +698,7 @@ void WX_GRID::DrawColLabel( wxDC& dc, int col )
     {
         wxDCBrushChanger setBrush( dc, m_colLabelWin->GetBackgroundColour() );
         wxDCPenChanger   setPen( dc, m_colLabelWin->GetBackgroundColour() );
-        dc.DrawRectangle( rect.Inflate( 1 ) );
+        dc.DrawRectangle( rect );
     }
 
     rend.DrawBorder( *this, dc, rect );
@@ -728,7 +733,7 @@ void WX_GRID::DrawRowLabel( wxDC& dc, int row )
     {
         wxDCBrushChanger setBrush( dc, m_colLabelWin->GetBackgroundColour() );
         wxDCPenChanger   setPen( dc, m_colLabelWin->GetBackgroundColour() );
-        dc.DrawRectangle( rect.Inflate( 1 ) );
+        dc.DrawRectangle( rect );
     }
 
     rend.DrawBorder( *this, dc, rect );

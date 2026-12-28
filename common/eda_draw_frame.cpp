@@ -54,6 +54,7 @@
 #include <tool/grid_helper.h>
 #include <tool/grid_menu.h>
 #include <tool/selection_conditions.h>
+#include <tool/selection_tool.h>
 #include <tool/tool_dispatcher.h>
 #include <tool/tool_manager.h>
 #include <tool/tool_menu.h>
@@ -855,6 +856,10 @@ void EDA_DRAW_FRAME::LoadSettings( APP_SETTINGS_BASE* aCfg )
         m_replaceStringHistoryList.Add( s );
 
     m_lastToolbarIconSize = cmnCfg->m_Appearance.toolbar_icon_size;
+
+    // Frames that build their toolbars before loading settings would otherwise keep the groups
+    // that mirror this state on their construction-time defaults
+    syncToolbarSelections();
 }
 
 
@@ -964,31 +969,7 @@ void EDA_DRAW_FRAME::SwitchCanvas( EDA_DRAW_PANEL_GAL::GAL_TYPE aCanvasType )
 
 EDA_DRAW_PANEL_GAL::GAL_TYPE EDA_DRAW_FRAME::loadCanvasTypeSetting()
 {
-    EDA_DRAW_PANEL_GAL::GAL_TYPE canvasType = EDA_DRAW_PANEL_GAL::GAL_TYPE_OPENGL;
-
-    if( COMMON_SETTINGS* cfg = Pgm().GetCommonSettings() )
-        canvasType = EDA_DRAW_PANEL_GAL::ResolveStoredCanvasType( cfg->m_Graphics.canvas_type );
-
-    wxString envCanvasType;
-
-    if( wxGetEnv( "KICAD_SOFTWARE_RENDERING", &envCanvasType ) )
-    {
-        if( envCanvasType.CmpNoCase( "1" ) == 0
-            || envCanvasType.CmpNoCase( "true" ) == 0
-            || envCanvasType.CmpNoCase( "yes" ) == 0 )
-        {
-            // Force software rendering if the environment variable is set
-            canvasType = EDA_DRAW_PANEL_GAL::GAL_TYPE_CAIRO;
-        }
-    }
-
-#ifdef __WXMAC__
-    // Cairo doesn't handle Retina displays, so it is not a valid screen backend on Mac
-    if( canvasType == EDA_DRAW_PANEL_GAL::GAL_TYPE_CAIRO )
-        canvasType = EDA_DRAW_PANEL_GAL::GAL_TYPE_OPENGL;
-#endif
-
-    return canvasType;
+    return EDA_DRAW_PANEL_GAL::PreferredCanvasType();
 }
 
 
@@ -1398,11 +1379,35 @@ void EDA_DRAW_FRAME::setArcModeConditions( const TOOL_ACTION&                   
 
 void EDA_DRAW_FRAME::syncToolbarSelections()
 {
+    // LoadSettings() runs before the tools exist in some frames
+    if( !m_toolManager )
+        return;
+
     APP_SETTINGS_BASE* cfg = config();
 
     // The arc group would otherwise start on its first entry and overwrite the saved mode
     if( const TOOL_ACTION* action = cfg ? drawArcAction( cfg->m_ArcDrawMode ) : nullptr )
         SelectToolbarAction( *action );
+
+    // The cursor and selection modes are owned elsewhere, so their groups follow that state
+    switch( GetGalDisplayOptions().GetCursorMode() )
+    {
+    case KIGFX::CROSS_HAIR_MODE::FULLSCREEN_CROSS: SelectToolbarAction( ACTIONS::cursorFullCrosshairs ); break;
+    case KIGFX::CROSS_HAIR_MODE::FULLSCREEN_DIAGONAL: SelectToolbarAction( ACTIONS::cursor45Crosshairs ); break;
+    case KIGFX::CROSS_HAIR_MODE::SMALL_CROSS:
+    default: SelectToolbarAction( ACTIONS::cursorSmallCrosshairs ); break;
+    }
+
+    if( SELECTION_TOOL* selTool =
+                dynamic_cast<SELECTION_TOOL*>( m_toolManager->FindTool( "common.InteractiveSelection" ) ) )
+    {
+        SELECTION_MODE mode = cfg ? cfg->m_SelectionMode : selTool->GetSelectionMode();
+        bool           lasso = mode == SELECTION_MODE::INSIDE_LASSO || mode == SELECTION_MODE::TOUCHING_LASSO;
+
+        selTool->SetSelectionMode( mode );
+
+        SelectToolbarAction( lasso ? ACTIONS::selectSetLasso : ACTIONS::selectSetRect );
+    }
 }
 
 
@@ -1549,7 +1554,7 @@ std::vector<const PLUGIN_ACTION*> EDA_DRAW_FRAME::GetOrderedPluginActions( PLUGI
     wxCHECK( aCfg, actions );
 
     API_PLUGIN_MANAGER& mgr = Pgm().GetPluginManager();
-    std::vector<const PLUGIN_ACTION*> unsorted = mgr.GetActionsForScope( aScope );
+    std::vector<const PLUGIN_ACTION*> unsorted = mgr.GetActionsForScope( aScope, true );
     std::map<wxString, const PLUGIN_ACTION*> actionMap;
     std::set<const PLUGIN_ACTION*> handled;
 
@@ -1615,6 +1620,9 @@ size_t EDA_DRAW_FRAME::AddApiPluginMenuItems( ACTION_MENU* aMenu )
 
         wxMenuItem* item = KIUI::AddMenuItem( aMenu, wxID_ANY, action->name, action->description, icon );
 
+        if( mgr.GetPluginStatus( action->plugin.Identifier() ) != PLUGIN_STATUS::READY )
+            item->Enable( false );
+
         Connect( item->GetId(), wxEVT_COMMAND_MENU_SELECTED,
                  wxCommandEventHandler( EDA_DRAW_FRAME::OnApiPluginInvoke ) );
 
@@ -1659,7 +1667,17 @@ void EDA_DRAW_FRAME::AddApiPluginTools( ACTION_TOOLBAR* aToolbar )
         if( !icon.IsOk() )
             continue;
 
-        wxAuiToolBarItem* button = aToolbar->AddTool( wxID_ANY, wxEmptyString, icon, action->name );
+        const wxString& pluginId = action->plugin.Identifier();
+        const PLUGIN_STATUS status = mgr.GetPluginStatus( pluginId );
+        wxString tooltip = action->name;
+
+        if( status != PLUGIN_STATUS::READY )
+            tooltip = mgr.GetPluginStatusMessage( pluginId );
+
+        wxAuiToolBarItem* button = aToolbar->AddTool( wxID_ANY, wxEmptyString, icon, tooltip );
+
+        if( status != PLUGIN_STATUS::READY )
+            aToolbar->EnableTool( button->GetId(), false );
 
         Connect( button->GetId(), wxEVT_COMMAND_MENU_SELECTED,
                  wxCommandEventHandler( EDA_DRAW_FRAME::OnApiPluginInvoke ) );

@@ -33,13 +33,12 @@
 #include <mdw_runtime/mdw_paths.h>
 #include <mdw_runtime/mdw_strings.h>
 
-#include <api/mdw/backend_base.pb.h>
-#include <api/mdw/backend_locking.pb.h>
-#include <api/mdw/backend_permissions.pb.h>
-#include <api/mdw/backend_revisions.pb.h>
+#include <kicad/mdw/backend_base.pb.h>
+#include <kicad/mdw/backend_locking.pb.h>
+#include <kicad/mdw/backend_permissions.pb.h>
+#include <kicad/mdw/backend_revisions.pb.h>
 
 #include <git2.h>
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <fstream>
@@ -51,8 +50,8 @@
 #include <utility>
 
 namespace fs = std::filesystem;
-namespace mdw = kiapi::mdw;
-namespace ws = kiapi::workspace;
+namespace mdw = kicad::mdw;
+namespace ws = kicad::mdw;
 
 namespace
 {
@@ -67,6 +66,20 @@ bool remoteAsksCredentials( const std::string& aUrl )
 {
     return !aUrl.empty()
            && KIGIT::ParseRemoteURL( wxString::FromUTF8( aUrl ) ).connType != KIGIT::GIT_CONN_TYPE::GIT_CONN_LOCAL;
+}
+
+
+/// Refused when a login entered for aPin would go to aUrl, as only the workspace settings can tie it to another
+ws::WorkspaceError movedLogin( const std::string& aPin, const std::string& aUrl )
+{
+    const wxString url = wxString::FromUTF8( aUrl );
+
+    if( MDW_GIT_REMOTE::LoginReaches( aPin, url ) )
+        return MdwOk();
+
+    return MdwFail( ws::WE_PERMISSION_DENIED,
+                    MDW_GIT_REMOTE::MovedLoginMessage( wxString::FromUTF8( aPin ), KIGIT::RemoteEndpoint( url ) )
+                            .utf8_string() );
 }
 
 
@@ -203,11 +216,15 @@ public:
         if( m_saved.empty() )
             return true;
 
-        // A save landing between this check and the rename is still lost; editors take no lock
-        std::optional<std::string> current = MDW_ReadFile( m_file );
         std::optional<std::string> saved = MDW_ReadFile( m_saved );
 
-        if( !current || *current != m_installed || !saved || MDW_ReplaceFile( m_file, *saved ) )
+        // Compared right before the rename, as a save can land while the saved copy is staged
+        auto unchanged = [&]()
+        {
+            return MDW_FileHolds( m_file, m_installed );
+        };
+
+        if( !saved || MDW_ReplaceFileIf( m_file, *saved, unchanged ) )
             return false;
 
         Keep();
@@ -335,6 +352,16 @@ MDW_GIT_BACKEND::MDW_GIT_BACKEND( MDW_BACKEND_SERVER& aServer, MDW_EVENT_PUBLISH
                 return ensureOpen() && m_claims && m_claims->Holds( aId );
             } );
 
+    // A project session transfers only its own repository, as library copies belong to library source sessions
+    m_remote.SetAdmission(
+            [this]( git_repository*, const char* aUrl )
+            {
+                if( !aUrl || !m_server.HelloContext().workspace().locator().empty() )
+                    return MdwOk();
+
+                return movedRemote( aUrl );
+            } );
+
     // Claims travel by refs of their own, whose refusal says nothing about writing the library
     m_remote.SetPushObserver(
             [this]( const std::vector<GIT_REF_UPDATE>& aUpdates, ws::PermissionState aState )
@@ -370,7 +397,7 @@ MDW_GIT_BACKEND::MDW_GIT_BACKEND( MDW_BACKEND_SERVER& aServer, MDW_EVENT_PUBLISH
 }
 
 
-MDW_BACKEND_DESCRIPTOR MDW_GIT_BACKEND::Descriptor()
+MDW_BACKEND_DESCRIPTOR MDW_GIT_BACKEND::Descriptor() const
 {
     MDW_BACKEND_DESCRIPTOR descriptor;
     descriptor.info.set_backend_id( BACKEND_ID );
@@ -381,6 +408,11 @@ MDW_BACKEND_DESCRIPTOR MDW_GIT_BACKEND::Descriptor()
     descriptor.info.mutable_version()->set_minor( 0 );
     descriptor.info.set_checkin_model( ws::CM_WORKING_COPY );
     descriptor.capabilities.add_groups( ws::CG_REVISIONS );
+
+    descriptor.capabilitiesFor = [this]( const mdw::Hello& aHello, ws::Capabilities& aCapabilities )
+    {
+        return capabilitiesFor( aHello, aCapabilities );
+    };
 
     // Journals of different repositories sharing one data directory stay apart
     descriptor.idempotency_scope = []( const mdw::Hello& aHello )
@@ -412,7 +444,10 @@ MDW_BACKEND_DESCRIPTOR MDW_GIT_BACKEND::Descriptor()
         KIGIT::REMOTE_URL parsed = KIGIT::ParseRemoteURL( wxString::FromUTF8( url ) );
         ws::AuthChallenge challenge = MdwGitAuthChallenge( parsed.username.utf8_string(),
                                                            parsed.connType == KIGIT::GIT_CONN_TYPE::GIT_CONN_SSH );
-        challenge.set_realm( KIGIT::CredentialRealm( wxString::FromUTF8( url ) ).utf8_string() );
+        const std::string& pin = aHello.workspace().login_endpoint();
+
+        // The stored login looked up is the pinned server's, never one for wherever the remote points now
+        challenge.set_realm( KIGIT::CredentialRealm( wxString::FromUTF8( pin.empty() ? url : pin ) ).utf8_string() );
         return challenge;
     };
 
@@ -420,76 +455,63 @@ MDW_BACKEND_DESCRIPTOR MDW_GIT_BACKEND::Descriptor()
 }
 
 
+ws::WorkspaceError MDW_GIT_BACKEND::capabilitiesFor( const mdw::Hello& aHello, ws::Capabilities& aCapabilities ) const
+{
+    const mdw::WorkspaceBinding& binding = aHello.workspace();
+    const fs::path               root = MdwFsPath( binding.local_root() );
+    MDW_GIT_REPO                 repo;
+    bool                         claims = true;
+
+    switch( binding.role() )
+    {
+    case mdw::BR_PROJECT:
+
+        if( !binding.locator().empty() || !root.is_absolute() )
+            return MdwFail( ws::WE_INVALID_PARAMETER, "A project binding names its working tree and no locator" );
+
+        if( !repo.Open( root ) )
+            return MdwFail( ws::WE_ITEM_NOT_FOUND, binding.local_root() + " is not in a git working tree" );
+
+        // Claims travel through the remote, so a repository without one cannot share editing
+        claims = repo.HasRemote();
+        break;
+
+    case mdw::BR_LIBRARY_SOURCE:
+    case mdw::BR_CONNECTION_TEST:
+        // A connection test is made before any copy exists, and a source's copy may not be made yet
+        if( binding.locator().empty()
+            || ( binding.role() == mdw::BR_CONNECTION_TEST ? !root.empty() : !root.is_absolute() ) )
+        {
+            return MdwFail( ws::WE_INVALID_PARAMETER, "The library binding's locator or copy does not fit its role" );
+        }
+
+        // This session keeps the source's copy and releases its members
+        aCapabilities.add_groups( ws::CG_SHARED_LIBRARIES );
+        aCapabilities.add_groups( ws::CG_PERMISSIONS );
+        aCapabilities.add_groups( ws::CG_LIFECYCLE );
+        aCapabilities.set_adopts_whole_files( true );
+
+        for( const ws::CustomState& state : MDW_GIT_LIFECYCLE::States() )
+            *aCapabilities.add_custom_states() = state;
+
+        break;
+
+    default: return MdwFail( ws::WE_NOT_SUPPORTED, "This backend serves no binding of that role" );
+    }
+
+    if( claims )
+        aCapabilities.add_groups( ws::CG_LOCKING );
+
+    // Claims and library changes are announced, and the host matches its own claims by their echoes
+    if( m_publisher && claims )
+        aCapabilities.add_groups( ws::CG_EVENTS );
+
+    return MdwOk();
+}
+
+
 void MDW_GIT_BACKEND::Register()
 {
-    m_server.SetRequestFilter(
-            [this]( const std::string& aType, const mdw::MdwRequest& aRequest ) -> std::optional<ws::WorkspaceError>
-            {
-                mdw::Hello hello;
-
-                if( aType != mdw::Hello::descriptor()->full_name() || !aRequest.payload().UnpackTo( &hello ) )
-                    return std::nullopt;
-
-                fs::path   root = MdwFsPath( hello.workspace().local_root() );
-                const bool source = !hello.workspace().locator().empty();
-
-                // A library source's connection is tested before it has a copy, so only its locator is known
-                if( root.empty() ? !source : !root.is_absolute() )
-                    return MdwFail( ws::WE_INVALID_PARAMETER, "The workspace names no local working tree" );
-
-                MDW_GIT_REPO repo;
-                bool         opened = !root.empty() && repo.Open( root );
-
-                // A source with a locator may not be cloned yet; anything else must already be a working tree
-                if( hello.workspace().locator().empty() && !opened )
-                {
-                    return MdwFail( ws::WE_ITEM_NOT_FOUND,
-                                    hello.workspace().local_root() + " is not in a git working tree" );
-                }
-
-                // The first Hello binds the workspace and a later one cannot rebind it
-                if( !m_server.HelloContext().workspace().local_root().empty() )
-                    return std::nullopt;
-
-                // Claims travel through the remote, so a repository without one cannot share editing
-                MDW_BACKEND_DESCRIPTOR descriptor = m_server.Descriptor();
-                ws::Capabilities&      capabilities = descriptor.capabilities;
-                auto*                  groups = capabilities.mutable_groups();
-
-                groups->erase( std::remove( groups->begin(), groups->end(), ws::CG_LOCKING ), groups->end() );
-                groups->erase( std::remove( groups->begin(), groups->end(), ws::CG_EVENTS ), groups->end() );
-                groups->erase( std::remove( groups->begin(), groups->end(), ws::CG_SHARED_LIBRARIES ), groups->end() );
-                groups->erase( std::remove( groups->begin(), groups->end(), ws::CG_LIFECYCLE ), groups->end() );
-                groups->erase( std::remove( groups->begin(), groups->end(), ws::CG_PERMISSIONS ), groups->end() );
-                capabilities.clear_custom_states();
-
-                // A locator names a library repository, whose copy this session keeps and whose members it releases
-                if( !hello.workspace().locator().empty() )
-                {
-                    capabilities.add_groups( ws::CG_SHARED_LIBRARIES );
-                    capabilities.add_groups( ws::CG_PERMISSIONS );
-                    capabilities.set_adopts_whole_files( true );
-
-                    capabilities.add_groups( ws::CG_LIFECYCLE );
-
-                    for( const ws::CustomState& state : MDW_GIT_LIFECYCLE::States() )
-                        *capabilities.add_custom_states() = state;
-                }
-
-                // Decided once per session, so a source whose copy is made after this Hello still shares editing
-                const bool claims = source || ( opened && repo.HasRemote() );
-
-                if( claims )
-                    capabilities.add_groups( ws::CG_LOCKING );
-
-                // Claims and library changes are announced, and the host matches its own claims by their echoes
-                if( m_publisher && claims )
-                    capabilities.add_groups( ws::CG_EVENTS );
-
-                m_server.SetDescriptor( descriptor );
-                return std::nullopt;
-            } );
-
     registerAuthHandlers();
     registerClaimHandlers();
     registerItemHandlers();
@@ -537,30 +559,36 @@ bool MDW_GIT_BACKEND::openBoundTree( MDW_GIT_REPO& aRepo ) const
 }
 
 
-ws::WorkspaceError MDW_GIT_BACKEND::checkConnection()
+ws::WorkspaceError MDW_GIT_BACKEND::checkConnection( const std::string& aUrl )
 {
-    const std::string url = remoteUrl();
+    // Claims go out by the push address too, and by the remote they were first read from after a branch switch
+    if( ws::WorkspaceError moved = movedAddresses(); moved.code() != ws::WE_OK )
+        return moved;
 
-    if( url.empty() )
+    if( aUrl.empty() )
         return MdwOk();
 
     // libgit2 calls a missing local path an unsupported protocol, which points the user the wrong way
-    if( url.find( "://" ) == std::string::npos && !remoteAsksCredentials( url ) )
+    if( aUrl.find( "://" ) == std::string::npos && !remoteAsksCredentials( aUrl ) )
     {
         std::error_code ec;
-        const bool      exists = fs::exists( MdwFsPath( url ), ec );
+        const bool      exists = fs::exists( MdwFsPath( aUrl ), ec );
 
         if( ec )
-            return MdwFail( ws::WE_NETWORK, url + ": " + ec.message() );
+            return MdwFail( ws::WE_NETWORK, aUrl + ": " + ec.message() );
 
         if( !exists )
-            return MdwFail( ws::WE_NETWORK, KIGIT::NoRepositoryAt( wxString::FromUTF8( url ) ).utf8_string() );
+            return MdwFail( ws::WE_NETWORK, KIGIT::NoRepositoryAt( wxString::FromUTF8( aUrl ) ).utf8_string() );
 
         return MdwOk();
     }
 
+    // Refused before reaching the server, so a reconnect is sent to the settings rather than asked to sign in
+    if( ws::WorkspaceError moved = movedRemote( aUrl ); moved.code() != ws::WE_OK )
+        return moved;
+
     // Well under the client's call timeout, so a silent remote reads as unreachable rather than as a refusal
-    return m_remote.Check( url, std::chrono::seconds( 5 ) );
+    return m_remote.Check( aUrl, std::chrono::seconds( 5 ) );
 }
 
 
@@ -621,7 +649,14 @@ bool MDW_GIT_BACKEND::ensureOpen()
 
     if( m_repo.HasRemote() )
     {
-        m_claims = std::make_unique<MDW_GIT_CHECKOUTS>( m_repo.Handle(), m_remote, m_repo.RemoteName() );
+        const std::string remoteName = m_repo.RemoteName();
+
+        m_claims = std::make_unique<MDW_GIT_CHECKOUTS>( m_repo.Handle(), m_remote, remoteName );
+
+        {
+            std::lock_guard<std::mutex> lock( m_claimsRemoteMutex );
+            m_claimsRemote = remoteName;
+        }
 
         // Every fetch announces the claim changes it finds, the poll's and a claim call's alike
         if( m_publisher )
@@ -658,35 +693,29 @@ ws::LockInfo lockInfoOf( const std::optional<MDW_GIT_CLAIM>& aClaim )
 }
 
 
-/// Every backend's lock event keys, so the tracker reads the owner a reply would give
-/// With aRelease the event says aLock went, and aRelease's keys say who removed it
+/// With aRelease the event says aLock went, and aRelease says who removed it
 ws::EventEnvelope claimEvent( const std::string& aWorkspaceId, const std::string& aItemId, const ws::LockInfo& aLock,
-                              const nlohmann::json& aRelease = nlohmann::json() )
+                              const std::optional<ws::LockRelease>& aRelease = std::nullopt )
 {
     ws::EventEnvelope event;
-    event.set_type( aLock.is_locked() && aRelease.is_null() ? ws::ET_ITEM_LOCKED : ws::ET_ITEM_UNLOCKED );
+    event.set_type( aLock.is_locked() && !aRelease ? ws::ET_ITEM_LOCKED : ws::ET_ITEM_UNLOCKED );
     event.set_workspace_id( aWorkspaceId );
     event.set_item_id( aItemId );
 
     if( !aLock.is_locked() )
         return event;
 
-    if( aRelease.is_null() )
+    if( !aRelease )
     {
         event.set_client_identity( aLock.owner_display_name().empty() ? aLock.owner_id() : aLock.owner_display_name() );
         event.set_timestamp_unix( aLock.lock_timestamp_unix() );
     }
 
-    nlohmann::json payload = { { "owner_id", aLock.owner_id() },
-                               { "owner_display_name", aLock.owner_display_name() },
-                               { "lock_timestamp_unix", aLock.lock_timestamp_unix() },
-                               { "locked_by_me", aLock.locked_by_me() },
-                               { "advisory", aLock.advisory() } };
+    *event.mutable_lock() = aLock;
 
-    if( aRelease.is_object() )
-        payload.update( aRelease );
+    if( aRelease )
+        *event.mutable_release() = *aRelease;
 
-    event.set_payload( payload.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace ) );
     return event;
 }
 } // namespace
@@ -712,16 +741,19 @@ void MDW_GIT_BACKEND::publishClaimChanges( const std::vector<MDW_GIT_CHECKOUTS::
         const MDW_GIT_CLAIM& claim = change.claim;
         lock.set_locked_by_me( claim.mine || me.Is( claim.owner, claim.email ) );
 
-        // With no record its holder gave it up, unless this repository still recorded it as ours
-        nlohmann::json release = { { "released_by", claim.mine ? std::string() : claim.user },
-                                   { "released_by_me", !claim.mine && me.Is( claim.owner, claim.email ) },
-                                   { "reason", "" } };
+        ws::LockRelease release;
 
         if( change.release )
         {
-            release = { { "released_by", change.release->user },
-                        { "released_by_me", me.Is( change.release->owner, change.release->email ) },
-                        { "reason", change.release->reason } };
+            release.set_released_by( change.release->user );
+            release.set_released_by_me( me.Is( change.release->owner, change.release->email ) );
+            release.set_reason( change.release->reason );
+        }
+        else
+        {
+            // With no record its holder gave it up, unless this repository still recorded it as ours
+            release.set_released_by( claim.mine ? std::string() : claim.user );
+            release.set_released_by_me( !claim.mine && me.Is( claim.owner, claim.email ) );
         }
 
         m_publisher->Publish( claimEvent( workspaceId, claim.item, lock, release ) );
@@ -729,11 +761,20 @@ void MDW_GIT_BACKEND::publishClaimChanges( const std::vector<MDW_GIT_CHECKOUTS::
 }
 
 
-void MDW_GIT_BACKEND::echoClaim( const std::string& aItemId, const std::string& aOperationId )
+void MDW_GIT_BACKEND::echoClaim( const std::string& aItemId, const std::string& aOperationId,
+                                 const std::optional<ws::LockInfo>& aTaken )
 {
     // Without an id the host cannot match the echo to its request and would take our claim for a teammate's
     if( aOperationId.empty() )
         return;
+
+    // The claim read under the claims lock, which a later Find can miss while the tracking ref lags behind it
+    if( aTaken )
+    {
+        m_publisher->Publish( claimEvent( m_server.HelloContext().workspace().workspace_id(), aItemId, *aTaken ),
+                              aOperationId );
+        return;
+    }
 
     std::optional<MDW_GIT_CLAIM> claim = m_claims->Find( aItemId );
 
@@ -811,6 +852,26 @@ bool changesClaim( const mdw::CancelCheckoutRequest& )
 {
     return true;
 }
+
+
+/// The claim a successful request took, as its reply names it
+std::optional<ws::LockInfo> takenLock( const mdw::LockReply& aReply )
+{
+    return aReply.lock();
+}
+
+
+std::optional<ws::LockInfo> takenLock( const mdw::CheckoutReply& aReply )
+{
+    return aReply.item().lock();
+}
+
+
+template <typename REPLY>
+std::optional<ws::LockInfo> takenLock( const REPLY& )
+{
+    return std::nullopt;
+}
 } // namespace
 
 
@@ -822,7 +883,7 @@ auto MDW_GIT_BACKEND::echoes( FN aFn )
         ws::WorkspaceError error = aFn( aRequest, aReply );
 
         if( error.code() == ws::WE_OK && m_claims && m_publisher && changesClaim( aRequest ) )
-            echoClaim( aRequest.item_id(), aRequest.idempotency_id() );
+            echoClaim( aRequest.item_id(), aRequest.idempotency_id(), takenLock( aReply ) );
 
         return error;
     };
@@ -837,11 +898,17 @@ void MDW_GIT_BACKEND::registerAuthHandlers()
                 std::map<std::string, std::string> fields( aRequest.credentials().fields().begin(),
                                                            aRequest.credentials().fields().end() );
                 std::string                        user = fields["username"];
+                const std::string                  pin = m_server.HelloContext().workspace().login_endpoint();
+                const std::string                  url = remoteUrl();
 
-                m_remote.SetCredentials( fields );
+                // Checked before keeping it, so a login for another server is neither held for later nor saved
+                if( ws::WorkspaceError moved = movedLogin( pin, url ); moved.code() != ws::WE_OK )
+                    return moved;
+
+                m_remote.SetCredentials( fields, pin );
 
                 // Kept even when unverified, so a remote that comes back takes them without another prompt
-                if( ws::WorkspaceError checked = answered( checkConnection(), true ); checked.code() != ws::WE_OK )
+                if( ws::WorkspaceError checked = answered( checkConnection( url ), true ); checked.code() != ws::WE_OK )
                     return checked;
 
                 aReply.set_authenticated( true );
@@ -871,9 +938,10 @@ void MDW_GIT_BACKEND::registerAuthHandlers()
 }
 
 
-MDW_GIT_CHECKOUTS::RESULT MDW_GIT_BACKEND::takeClaim( const std::string& aItemId, std::string* aCreated )
+MDW_GIT_CHECKOUTS::RESULT MDW_GIT_BACKEND::takeClaim( const std::string& aItemId, std::string* aCreated,
+                                                      std::optional<MDW_GIT_CLAIM>* aTaken )
 {
-    MDW_GIT_CHECKOUTS::RESULT result = m_claims->Take( aItemId, holder( m_repo ), aCreated );
+    MDW_GIT_CHECKOUTS::RESULT result = m_claims->Take( aItemId, holder( m_repo ), aCreated, aTaken );
 
     // The claim reached the remote, so an outage the last poll met is over
     if( result == MDW_GIT_CHECKOUTS::RESULT::OK )
@@ -888,8 +956,9 @@ ws::WorkspaceError MDW_GIT_BACKEND::settleClaims( MDW_GIT_CHECKOUTS::RESULT aRes
     ws::WorkspaceError outcome = aResult == MDW_GIT_CHECKOUTS::RESULT::OK ? MdwOk() : claimFailure( aResult );
 
     // A busy repository or a cancelled call says nothing of the remote, so the next read asks again
+    // A refusal is asked again too, so one the pin gave goes as soon as the address is back
     if( aResult == MDW_GIT_CHECKOUTS::RESULT::OK || aResult == MDW_GIT_CHECKOUTS::RESULT::NETWORK )
-        m_polled = outcome;
+        m_polled = outcome.code() == ws::WE_PERMISSION_DENIED ? std::nullopt : std::optional( outcome );
 
     return outcome;
 }
@@ -965,13 +1034,56 @@ ws::WorkspaceError MDW_GIT_BACKEND::answered( const ws::WorkspaceError& aChecked
 }
 
 
+ws::WorkspaceError MDW_GIT_BACKEND::movedAddresses()
+{
+    MDW_GIT_REPO repo;
+
+    if( !openBoundTree( repo ) )
+        return MdwOk();
+
+    std::string claimsRemote;
+
+    {
+        std::lock_guard<std::mutex> lock( m_claimsRemoteMutex );
+        claimsRemote = m_claimsRemote;
+    }
+
+    for( const std::string& name : { repo.HasRemote() ? repo.RemoteName() : std::string(), claimsRemote } )
+    {
+        if( name.empty() )
+            continue;
+
+        if( ws::WorkspaceError moved = m_remote.Admit( repo.Handle(), name ); moved.code() != ws::WE_OK )
+            return moved;
+    }
+
+    return MdwOk();
+}
+
+
+ws::WorkspaceError MDW_GIT_BACKEND::movedRemote( const std::string& aUrl )
+{
+    if( !remoteAsksCredentials( aUrl ) )
+        return MdwOk();
+
+    return movedLogin( m_server.HelloContext().workspace().login_endpoint(), aUrl );
+}
+
+
 ws::WorkspaceError MDW_GIT_BACKEND::readClaims()
 {
     // An unreachable remote is asked once per poll, yet a reconnect reads it again at once
     if( m_answered.exchange( false ) && m_polled && m_polled->code() != ws::WE_OK )
         m_polled.reset();
 
-    return m_polled ? *m_polled : settleClaims( m_claims->Refresh( { m_lifecycle.MirrorRefspec() } ) );
+    if( !m_polled )
+        return settleClaims( m_claims->Refresh( { m_lifecycle.MirrorRefspec() } ) );
+
+    // A poll kept from before the remote moved would hide the refusal a fetch now gets
+    if( ws::WorkspaceError moved = m_claims->Admitted(); moved.code() != ws::WE_OK )
+        return moved;
+
+    return *m_polled;
 }
 
 
@@ -1020,6 +1132,8 @@ ws::WorkspaceError MDW_GIT_BACKEND::checkoutMember( const mdw::CheckoutRequest& 
     if( ws::WorkspaceError error = check(); error.code() != ws::WE_OK )
         return error;
 
+    std::optional<MDW_GIT_CLAIM> taken;
+
     if( aRequest.lock() )
     {
         if( !m_claims )
@@ -1027,8 +1141,11 @@ ws::WorkspaceError MDW_GIT_BACKEND::checkoutMember( const mdw::CheckoutRequest& 
 
         std::string created;
 
-        if( MDW_GIT_CHECKOUTS::RESULT result = takeClaim( id, &created ); result != MDW_GIT_CHECKOUTS::RESULT::OK )
+        if( MDW_GIT_CHECKOUTS::RESULT result = takeClaim( id, &created, &taken );
+            result != MDW_GIT_CHECKOUTS::RESULT::OK )
+        {
             return claimFailure( result );
+        }
 
         // Checked again, since the copy may have changed while the remote was asked
         if( ws::WorkspaceError error = check(); error.code() != ws::WE_OK )
@@ -1040,8 +1157,9 @@ ws::WorkspaceError MDW_GIT_BACKEND::checkoutMember( const mdw::CheckoutRequest& 
         }
     }
 
+    // A claim just taken is the one held, while without one the reply shows a teammate's
     if( m_claims )
-        *aReply.mutable_item()->mutable_lock() = lockInfoOf( m_claims->Find( id ) );
+        *aReply.mutable_item()->mutable_lock() = lockInfoOf( taken ? taken : m_claims->Find( id ) );
 
     aReply.set_local_path( path );
     return MdwOk();
@@ -1101,10 +1219,12 @@ void MDW_GIT_BACKEND::registerClaimHandlers()
                 if( !m_repo.IsTracked( aRequest.item_id() ) )
                     return MdwFail( ws::WE_ITEM_NOT_FOUND, "No such tracked file" );
 
-                if( RESULT result = takeClaim( aRequest.item_id() ); result != RESULT::OK )
+                std::optional<MDW_GIT_CLAIM> taken;
+
+                if( RESULT result = takeClaim( aRequest.item_id(), nullptr, &taken ); result != RESULT::OK )
                     return claimFailure( result );
 
-                *aReply.mutable_lock() = lockInfoOf( m_claims->Find( aRequest.item_id() ) );
+                *aReply.mutable_lock() = lockInfoOf( taken );
                 return MdwOk();
             } ) ) );
 
@@ -1164,7 +1284,7 @@ void MDW_GIT_BACKEND::registerClaimHandlers()
         if( aRequest.force() )
         {
             aError = MdwFail( ws::WE_VERSION_CONFLICT,
-                              "A forced release was interrupted; check who is editing and release it again" );
+                              "A forced unlock was interrupted; check who is editing before trying again" );
             return MDW_RECOVERY::FAIL;
         }
 
@@ -1214,19 +1334,6 @@ void MDW_GIT_BACKEND::registerClaimHandlers()
 
     m_server.RegisterRecovery<mdw::LockRequest, mdw::LockReply>( noToken, rerun );
     m_server.RegisterRecovery<mdw::UnlockRequest, mdw::UnlockReply>( unlockToken, rerunUnlock );
-
-    m_server.RegisterHandler<mdw::GetLockInfoRequest, mdw::GetLockInfoReply>( withRepo(
-            [this, noRemote]( const mdw::GetLockInfoRequest& aRequest, mdw::GetLockInfoReply& aReply )
-            {
-                if( !m_claims )
-                    return noRemote();
-
-                if( ws::WorkspaceError error = readClaims(); error.code() != ws::WE_OK )
-                    return error;
-
-                *aReply.mutable_lock() = lockInfoOf( m_claims->Find( aRequest.item_id() ) );
-                return MdwOk();
-            } ) );
 
     m_server.RegisterHandler<mdw::ListLocksRequest, mdw::ListLocksReply>( withRepo(
             [this, noRemote]( const mdw::ListLocksRequest&, mdw::ListLocksReply& aReply )
@@ -1438,14 +1545,14 @@ void MDW_GIT_BACKEND::registerItemHandlers()
         if( m_claims )
             readClaims();
 
-        std::optional<MDW_GIT_VERSION> scope = repo.ScopeRevision( m_prefix, MdwCurrentRequestCancelled );
-        ws::ItemInfo                   item = describe( aPath, scope ? &*scope : nullptr );
-        std::map<std::string, int>     baselines = m_lifecycle.Baselines( aPath );
+        std::optional<MDW_GIT_VERSION>      scope = repo.ScopeRevision( m_prefix, MdwCurrentRequestCancelled );
+        ws::ItemInfo                        item = describe( aPath, scope ? &*scope : nullptr );
+        std::map<std::string, ws::Revision> baselines = m_lifecycle.Baselines( aPath );
 
         if( auto it = scope ? baselines.find( scope->oid ) : baselines.end(); it != baselines.end() )
         {
-            *item.mutable_state() = MdwGitReleasedState();
-            item.set_revision_label( MdwGitBaselineLabel( it->second ) );
+            *item.mutable_state() = it->second.state();
+            item.set_revision_label( it->second.label() );
             item.set_revision_kind( ws::RK_BASELINE );
         }
 
@@ -1598,14 +1705,15 @@ void MDW_GIT_BACKEND::registerItemHandlers()
                         return error;
                 }
 
-                std::string created;
+                std::string                  created;
+                std::optional<MDW_GIT_CLAIM> taken;
 
                 if( aRequest.lock() )
                 {
                     if( !m_claims )
                         return MdwFail( ws::WE_NOT_SUPPORTED, "The repository has no remote to share editing through" );
 
-                    if( MDW_GIT_CHECKOUTS::RESULT result = takeClaim( aRequest.item_id(), &created );
+                    if( MDW_GIT_CHECKOUTS::RESULT result = takeClaim( aRequest.item_id(), &created, &taken );
                         result != MDW_GIT_CHECKOUTS::RESULT::OK )
                     {
                         return claimFailure( result );
@@ -1624,15 +1732,9 @@ void MDW_GIT_BACKEND::registerItemHandlers()
 
                 *aReply.mutable_item() = itemInfo( aRequest.item_id() );
 
+                // The same claim the echo announces, since a reply arriving first stands in for it
                 if( aRequest.lock() )
-                {
-                    const MDW_GIT_HOLDER by = holder( repo );
-                    ws::LockInfo*        lock = aReply.mutable_item()->mutable_lock();
-                    lock->set_is_locked( true );
-                    lock->set_owner_id( by.owner );
-                    lock->set_owner_display_name( by.user );
-                    lock->set_locked_by_me( true );
-                }
+                    *aReply.mutable_item()->mutable_lock() = lockInfoOf( taken );
 
                 // The working tree is already the local copy unless the caller asked for it elsewhere
                 if( target.empty() )
@@ -2036,8 +2138,8 @@ void MDW_GIT_BACKEND::registerRevisionHandlers()
                 if( !repo.IsTracked( aRequest.item_id() ) )
                     return MdwFail( ws::WE_ITEM_NOT_FOUND, "No such tracked file" );
 
-                const bool                 project = isProjectItem( m_prefix, aRequest.item_id() );
-                std::map<std::string, int> baselines;
+                const bool                          project = isProjectItem( m_prefix, aRequest.item_id() );
+                std::map<std::string, ws::Revision> baselines;
 
                 if( project )
                     baselines = m_lifecycle.Baselines( aRequest.item_id() );
@@ -2050,8 +2152,8 @@ void MDW_GIT_BACKEND::registerRevisionHandlers()
                     if( auto it = baselines.find( version.oid ); it != baselines.end() )
                     {
                         revision.set_kind( ws::RK_BASELINE );
-                        revision.set_label( MdwGitBaselineLabel( it->second ) );
-                        *revision.mutable_state() = MdwGitReleasedState();
+                        revision.set_label( it->second.label() );
+                        *revision.mutable_state() = it->second.state();
                     }
 
                     *aReply.add_revisions() = std::move( revision );

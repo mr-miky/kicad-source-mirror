@@ -820,10 +820,11 @@ void PlotStandardLayer( BOARD* aBoard, PLOTTER* aPlotter, const LSET& aLayerMask
         else
             color = aPlotParams.ColorSettings()->GetColor( LAYER_VIAS + static_cast<int>( via->GetViaType() ) );
 
-        // Change UNSPECIFIED or WHITE to LIGHTGRAY because the white items are not seen on a
-        // white paper or screen
-        if( color == COLOR4D::UNSPECIFIED || color == WHITE )
+        // White is the drivers' knockout color in B&W mode, so a white via would plot invisible.
+        if( color == COLOR4D::UNSPECIFIED || ( aPlotParams.GetBlackAndWhite() && color == WHITE ) )
+        {
             color = LIGHTGRAY;
+        }
 
         aPlotter->SetColor( color );
         aPlotter->FlashPadCircle( via->GetStart(), diameter, getMetadata() );
@@ -946,12 +947,54 @@ void PlotLayerOutlines( BOARD* aBoard, PLOTTER* aPlotter, const LSET& aLayerMask
 
     int smallDrill = pcbIUScale.mmToIU( ADVANCED_CFG::GetCfg().m_SmallDrillMarkSize );
 
+    const wxString variantName = aBoard->GetCurrentVariant();
+
+    // Same footprint item rules as BRDITEMS_PLOTTER::PlotFootprintTextItems and PlotFootprintGraphicItems
+    auto plotFPItem =
+            [&]( const BOARD_ITEM& aItem )
+            {
+                const FOOTPRINT* footprint = aItem.GetParentFootprint();
+
+                if( itemplotter.hideDNPItems( aItem.GetLayer() ) && footprint
+                        && footprint->GetDNPForVariant( variantName ) )
+                {
+                    return false;
+                }
+
+                if( aItem.Type() != PCB_TEXT_T && aItem.Type() != PCB_FIELD_T )
+                    return true;
+
+                const PCB_TEXT& text = static_cast<const PCB_TEXT&>( aItem );
+
+                if( !aPlotParams.GetPlotFPText() )
+                    return false;
+
+                if( text.Type() == PCB_FIELD_T )
+                {
+                    const PCB_FIELD& field = static_cast<const PCB_FIELD&>( text );
+
+                    if( field.IsReference() )
+                        return aPlotParams.GetPlotReference();
+
+                    if( field.IsValue() )
+                        return aPlotParams.GetPlotValue();
+                }
+
+                if( text.GetText() == wxT( "${REFERENCE}" ) )
+                    return aPlotParams.GetPlotReference();
+
+                if( text.GetText() == wxT( "${VALUE}" ) )
+                    return aPlotParams.GetPlotValue();
+
+                return true;
+            };
+
     SHAPE_POLY_SET outlines;
 
     for( PCB_LAYER_ID layer : aLayerMask.Seq( aLayerMask.SeqStackupForPlotting() ) )
     {
         outlines.RemoveAllContours();
-        aBoard->ConvertBrdLayerToPolygonalContours( layer, outlines, aPlotter->RenderSettings() );
+        aBoard->ConvertBrdLayerToPolygonalContours( layer, outlines, aPlotter->RenderSettings(), plotFPItem );
 
         outlines.Simplify();
 
@@ -1089,22 +1132,24 @@ void GenerateLayerPoly( SHAPE_POLY_SET* aResult, BOARD *aBoard, PLOTTER* aPlotte
                 }
             };
 
+    // Returns false when the plot options hide the text
     auto handleFPTextItem =
-            [&]( const PCB_TEXT& aText )
+            [&]( const PCB_TEXT& aText ) -> bool
             {
                 if( !aPlotFPText )
-                    return;
+                    return false;
 
                 if( aText.GetText() == wxT( "${REFERENCE}" ) && !aPlotReferences )
-                    return;
+                    return false;
 
                 if( aText.GetText() == wxT( "${VALUE}" ) && !aPlotValues )
-                    return;
+                    return false;
 
                 if( inflate != 0 )
                     aText.TransformTextToPolySet( exactPolys, 0, maxError, ERROR_OUTSIDE );
 
                 aText.TransformTextToPolySet( *aResult, inflate, maxError, ERROR_OUTSIDE );
+                return true;
             };
 
     auto handleTextBoxItem =
@@ -1150,10 +1195,10 @@ void GenerateLayerPoly( SHAPE_POLY_SET* aResult, BOARD *aBoard, PLOTTER* aPlotte
                 if( field->IsValue() && !aPlotValues )
                     continue;
 
-                if( field->IsVisible() && field->IsOnLayer( aLayer ) )
+                if( field->IsVisible() && field->IsOnLayer( aLayer )
+                        && handleFPTextItem( static_cast<const PCB_TEXT&>( *field ) ) )
                 {
                     aPlotter->MarkFootprintPlotted( footprint );
-                    handleFPTextItem( static_cast<const PCB_TEXT&>( *field ) );
                 }
             }
 
@@ -1161,13 +1206,20 @@ void GenerateLayerPoly( SHAPE_POLY_SET* aResult, BOARD *aBoard, PLOTTER* aPlotte
             {
                 if( item->IsOnLayer( aLayer ) )
                 {
-                    aPlotter->MarkFootprintPlotted( footprint );
+                    if( item->Type() == PCB_REFERENCE_IMAGE_T )
+                        continue;
 
                     if( item->Type() == PCB_TEXT_T )
                     {
-                        handleFPTextItem( static_cast<const PCB_TEXT&>( *item ) );
+                        if( handleFPTextItem( static_cast<const PCB_TEXT&>( *item ) ) )
+                            aPlotter->MarkFootprintPlotted( footprint );
+
+                        continue;
                     }
-                    else if( item->Type() == PCB_TEXTBOX_T )
+
+                    aPlotter->MarkFootprintPlotted( footprint );
+
+                    if( item->Type() == PCB_TEXTBOX_T )
                     {
                         handleTextBoxItem( static_cast<const PCB_TEXTBOX&>( *item ) );
                     }

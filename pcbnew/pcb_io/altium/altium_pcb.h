@@ -98,6 +98,7 @@ class ZONE;
 class PCB_DIM_RADIAL;
 class PROGRESS_REPORTER;
 class NET_SETTINGS;
+struct STEP_SOLID;
 
 namespace CFB
 {
@@ -382,27 +383,90 @@ private:
      * @param aCompressedData
      * @param aIsNew is set when the model was embedded by this call and so still owes a
      *               CompressAndEncode(), which the caller may run inline or on the pool.
+     * @return the embedded model, or nullptr when @p aCompressedData does not inflate.
      */
     std::shared_ptr<EMBEDDED_FILES::EMBEDDED_FILE>
     HelperEmbedModel( FOOTPRINT* aFootprint, const wxString& aModelName,
                       const std::vector<char>& aCompressedData, bool& aIsNew );
 
+    /**
+     * Return the layer the outlines of extruded component bodies are drawn on, picking and
+     * naming one on the first call.
+     *
+     * @return the layer, or UNDEFINED_LAYER when the import left no user layer free.
+     */
+    PCB_LAYER_ID HelperGetBodyOutlineLayer();
+
+    /**
+     * Import a component body that carries its own shape as a KiCad extruded 3D body.
+     *
+     * The outline is drawn on the body outline layer and the footprint gains a body extruding
+     * that layer.
+     *
+     * @return true when the body was imported, false when KiCad cannot extrude this shape and
+     *         the caller has to fall back to a model.
+     */
+    bool HelperConvertBody6ToExtrusion( FOOTPRINT* aFootprint, const ACOMPONENTBODY6& aElem );
+
+    /**
+     * Import the bodies of one component that carry their own shape.
+     *
+     * A component is extruded where KiCad can extrude it, which it can where the component is
+     * a single body, or several of which one covers the rest. Anything else arrives as one
+     * model, with the bodies that touch fused together.
+     *
+     * @param aBodies the component's bodies, none of which names a model file.
+     * @param aOrigin what the body positions are measured from: the footprint's own position on
+     *                a board, and the origin in a library, where the footprint is built there.
+     * @param aBoardThickness how far down a body projected onto the other side goes, in mm.
+     * @param aNewFile is set to the model when this call embedded one, which then still owes a
+     *                 CompressAndEncode(), to be run inline or on the pool.
+     */
+    void HelperConvertShapedBodies( FOOTPRINT* aFootprint, const std::vector<ACOMPONENTBODY6>& aBodies,
+                                    const VECTOR2I& aOrigin, double aBoardThickness,
+                                    std::shared_ptr<EMBEDDED_FILES::EMBEDDED_FILE>& aNewFile );
+
+    /**
+     * Return the model of @p aSolids embedded in @p aFootprint, building and embedding it first
+     * if it is not there yet.
+     *
+     * @param aIsNew is set when the model was embedded by this call and so still owes a
+     *               CompressAndEncode(), which the caller may run inline or on the pool.
+     * @return the model, or nullptr when it could not be built.
+     */
+    std::shared_ptr<EMBEDDED_FILES::EMBEDDED_FILE>
+    HelperEmbedBody6Model( FOOTPRINT* aFootprint, const std::vector<STEP_SOLID>& aSolids, bool& aIsNew );
+
     void remapUnsureLayers( std::vector<ABOARD6_LAYER_STACKUP>& aStackup );
 
+private:
     BOARD*                               m_board;
     std::vector<FOOTPRINT*>              m_components;
     std::vector<ZONE*>                   m_polygons;
     std::vector<PCB_DIM_RADIAL*>         m_radialDimensions;
 
     // The outline waits for every board cutout, since a cutout can run over the board edge
-    SHAPE_LINE_CHAIN              m_boardOutline;
-    std::vector<SHAPE_LINE_CHAIN> m_boardCutouts;
-    int                           m_outlineJogCount = 0;
-    int                           m_outlineJogLargest = 0;
+    SHAPE_LINE_CHAIN                     m_boardOutline;
+    std::vector<SHAPE_LINE_CHAIN>        m_boardCutouts;
+    int                                  m_outlineJogCount = 0;
+    int                                  m_outlineJogLargest = 0;
     std::map<uint32_t, wxString>         m_unicodeStrings;
     std::vector<int>                     m_altiumToKicadNetcodes;
-    std::map<wxString, wxString>         m_schematicNetNames; // upper cased name to schematic casing
-    std::map<ALTIUM_LAYER, PCB_LAYER_ID> m_layermap; // used to correctly map layers
+    std::map<wxString, wxString>         m_schematicNetNames;      // upper cased name to schematic casing
+    std::map<wxString, wxString>         m_schematicSheetNameMap;  // sheet name to sheet KIID
+    std::map<ALTIUM_LAYER, PCB_LAYER_ID> m_layermap;               // used to correctly map layers
+
+    /// Models generated from component bodies, by name, so components built the same way do
+    /// not each build one of their own
+    std::map<wxString, std::vector<char>> m_generatedModels;
+
+    /// Layer holding the outlines the extruded 3D bodies are built from, and whether one has
+    /// been looked for: there may be none free, and the search is worth making once
+    PCB_LAYER_ID                         m_bodyOutlineLayer = UNDEFINED_LAYER;
+    bool                                 m_bodyOutlineLayerSearched = false;
+
+    /// Mechanical layers the file declares, which that outline layer has to stay clear of
+    std::vector<ALTIUM_LAYER>            m_mechanicalLayers;
     std::map<ALTIUM_LAYER, wxString>     m_layerNames;
     std::map<PCB_LAYER_ID, int>          m_padstackLayerIndex;
 
@@ -434,6 +498,7 @@ private:
     PROGRESS_REPORTER* m_progressReporter;   ///< optional; may be nullptr
     REPORTER*          m_reporter;           ///< optional; may be nullptr
     std::set<wxString> m_specialStrings;     ///< special strings in text that KiCad has no variable for
+    bool               m_reportedStalePath;  ///< flag so we only do this once
     unsigned           m_doneCount;
     unsigned           m_lastProgressCount;
     unsigned           m_totalCount;         ///< for progress reporting

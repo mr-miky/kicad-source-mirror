@@ -72,6 +72,32 @@ FOOTPRINT_EDIT_FRAME* API_HANDLER_FOOTPRINT::frame() const
 }
 
 
+void API_HANDLER_FOOTPRINT::onModified()
+{
+    footprintContext()->SetContentModified();
+
+    if( FOOTPRINT_EDIT_FRAME* f = frame() )
+    {
+        f->Refresh();
+        f->OnModify();
+        f->UpdateUserInterface();
+    }
+}
+
+
+HANDLER_RESULT<GetDocumentModifiedStateResponse>
+API_HANDLER_FOOTPRINT::handleGetDocumentModifiedState( const HANDLER_CONTEXT<GetDocumentModifiedState>& aCtx )
+{
+    if( HANDLER_RESULT<bool> documentValidation = validateDocument( aCtx.Request.document() ); !documentValidation )
+        return tl::unexpected( documentValidation.error() );
+
+    GetDocumentModifiedStateResponse response;
+    response.set_state( footprintContext()->IsContentModified() ? DocumentModifiedState::DMS_MODIFIED
+                                                                : DocumentModifiedState::DMS_UNMODIFIED );
+    return response;
+}
+
+
 tl::expected<bool, ApiResponseStatus> API_HANDLER_FOOTPRINT::validateDocumentInternal( const DocumentSpecifier& aDocument ) const
 {
     if( aDocument.type() != DocumentType::DOCTYPE_FOOTPRINT )
@@ -251,6 +277,8 @@ HANDLER_RESULT<Empty> API_HANDLER_FOOTPRINT::handleSaveDocument(
         return tl::unexpected( e );
     }
 
+    footprintContext()->SetContentModified( false );
+
     return Empty();
 }
 
@@ -263,33 +291,36 @@ HANDLER_RESULT<Empty> API_HANDLER_FOOTPRINT::handleSaveCopyOfDocument(
     if( !footprint )
         return tl::unexpected( footprint.error() );
 
-    wxString pathStr = wxString::FromUTF8( aCtx.Request.path() );
-
-    if( pathStr.IsEmpty() )
+    if( !aCtx.Request.has_library_id() )
     {
         ApiResponseStatus e;
         e.set_status( ApiStatusCode::AS_BAD_REQUEST );
-        e.set_error_message( "path must contain the new footprint name, "
-                             "optionally prefixed with a library nickname (e.g. \"lib:name\")" );
+        e.set_error_message( "save-copy of a footprint requires library_id" );
         return tl::unexpected( e );
     }
 
-    // path can be "NewName" (same library) or "LibNick:NewName" (different library)
-    LIB_ID targetId;
-    targetId.Parse( pathStr );
-
-    wxString libraryName = targetId.GetLibNickname();
+    wxString libraryName = wxString::FromUTF8( aCtx.Request.library_id().library_nickname() );
+    wxString newName = wxString::FromUTF8( aCtx.Request.library_id().entry_name() );
 
     if( libraryName.IsEmpty() )
         libraryName = footprintContext()->GetLoadedFPID().GetUniStringLibNickname();
 
-    wxString newName = targetId.GetLibItemName();
+    if( libraryName.IsEmpty() || newName.IsEmpty() )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_BAD_REQUEST );
+        e.set_error_message( "library_id requires a library nickname (or a library opened in the editor) "
+                             "and a non-empty entry_name" );
+        return tl::unexpected( e );
+    }
+
+    LIB_ID targetId( libraryName, newName );
 
     // Clone the footprint so we don't modify the one being edited
     std::unique_ptr<FOOTPRINT> copy( static_cast<FOOTPRINT*>( ( *footprint )->Clone() ) );
     copy->SetFPID( LIB_ID( libraryName, newName ) );
 
-    if( !footprintContext()->SaveFootprintInLibrary( copy.get(), libraryName ) )
+    if( !footprintContext()->SaveFootprintInLibrary( copy.get(), libraryName, aCtx.Request.options().overwrite() ) )
     {
         ApiResponseStatus e;
         e.set_status( ApiStatusCode::AS_BAD_REQUEST );

@@ -98,6 +98,18 @@ KICOMMON_API wxString JoinExtensions( const std::vector<std::string>& aExts );
 KICOMMON_API const wxString ExpandEnvVarSubstitutions( const wxString& aString, const PROJECT* aProject,
                                                        bool aAllowEscapes = true );
 
+/**
+ * Return the value of an environment variable, even an empty one, or else expand its name as in a library path.
+ *
+ * The expansion uses project text variables and the current location for old names like KICAD9_FOOTPRINT_DIR.
+ *
+ * @param aName the variable name, without ${}.
+ * @param aProject the project to get variable substitutions from.
+ *
+ * @return the value, or an empty string if the variable does not resolve.
+ */
+KICOMMON_API wxString ResolveEnvVar( const wxString& aName, const PROJECT* aProject );
+
 enum RESOLUTION_CONTEXT
 {
     FOR_CANVAS,
@@ -204,11 +216,3 @@ KICOMMON_API wxString ExpandPathVariables( const wxString& aPath, const PROJECT*
  */
 KICOMMON_API wxString ResolveProjectPath( const wxString& aPath, const PROJECT* aProject,
                                           const std::function<bool( wxString* )>* aTextResolver = nullptr );
-
-
-/**
- * Checks if the operating system is explicitly unsupported and displays a disclaimer message box
- *
- * @return true if the operating system is unsupported
- */
-KICOMMON_API bool WarnUserIfOperatingSystemUnsupported();

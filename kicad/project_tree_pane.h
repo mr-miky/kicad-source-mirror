@@ -28,6 +28,7 @@
 
 #include <atomic>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -52,6 +53,7 @@
 class MDW_SOURCE;
 class KICAD_MANAGER_FRAME;
 class KIGIT_QUERY;
+class KIGIT_TRANSFER;
 class PROJECT_TREE_ITEM;
 class PROJECT_TREE;
 
@@ -283,6 +285,13 @@ private:
      */
     void shutdownFileWatcher();
 
+    /// The schematics the project reaches, built on demand
+    const std::set<wxString>& projectSchematics();
+
+    bool listsSchematic( const wxString& aPath, const std::vector<wxString>& aProjects );
+
+    void pruneSchematicRows( const wxTreeItemId& aParent, const wxString& aDir );
+
     /**
      * @brief  Add the file or directory aName to the project tree
      * @param aName = the filename or the directory name to add in tree
@@ -314,6 +323,9 @@ private:
 
     void onGitSyncTimer( wxTimerEvent& event );
 
+    /// Fetch aCommon's remote on a thread this pane never waits for
+    void startGitSync( const std::shared_ptr<KIGIT_COMMON>& aCommon );
+
     void onGitStatusTimer( wxTimerEvent& event );
 
     void gitStatusTimerHandler();
@@ -330,6 +342,13 @@ private:
     bool                    m_isRenaming;       // Are we in the process of renaming a file
     wxTreeItemId            m_root;
     std::vector<wxString>   m_filters;
+
+    /// Built by projectSchematics(), keyed by SCH_HIERARCHY::PathKey()
+    std::optional<std::set<wxString>> m_projectSchematics;
+
+    /// One schematic's sheet references, so a rebuild re-reads only what changed
+    std::map<wxString, std::vector<wxString>> m_sheetRefs;
+
     wxFileSystemWatcher*    m_watcher;          // file system watcher
     PROJECT_TREE_ITEM*      m_selectedItem;
     bool                    m_watcherNeedReset; // true if FileWatcherReset() must be called
@@ -338,8 +357,11 @@ private:
     wxString                m_gitCurrentBranchName;
     wxTimer                 m_gitSyncTimer;
     wxTimer                 m_gitStatusTimer;
-    std::future<void>       m_gitSyncTask;
     std::future<void>       m_gitStatusIconTask;
+
+    /// The background fetch. Closing never waits for it, since a silent server can hold it forever.
+    std::unique_ptr<KIGIT_TRANSFER> m_gitSync;
+    std::weak_ptr<KIGIT_COMMON>     m_gitSyncSession;
 
     std::weak_ptr<KIGIT_COMMON> m_gitListenerSession;
 
@@ -368,6 +390,7 @@ private:
     std::unordered_map<wxString, wxTreeItemId>       m_gitTreeCache;
     std::mutex                                       m_gitStatusMutex;
     std::map<wxTreeItemId, KIGIT_COMMON::GIT_STATUS> m_gitStatusIcons;
+
     std::atomic<bool>                                m_gitIconsInitialized;
 
     /// Raw status of every file in the last pass, so a change with no tree item still reaches the panels

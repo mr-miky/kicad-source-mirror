@@ -36,7 +36,7 @@
 #include <drc/drc_rule.h>
 #include <drc/drc_rule_condition.h>
 #include <libeval_compiler/libeval_compiler.h>
-#include <drc/drc_test_provider.h>
+#include <drc/drc_provider.h>
 #include <drc/drc_item.h>
 #include <drc/drc_cache_generator.h>
 #include <board.h>
@@ -719,7 +719,7 @@ void DRC_ENGINE::loadRules( const wxFileName& aPath )
 
             while( char* line = lineReader.ReadLine() )
             {
-                wxString str( line );
+                wxString str = wxString::FromUTF8( line );
                 str = m_board->ConvertCrossReferencesToKIIDs( str );
                 str = ExpandTextVars( str, &resolver, INTERNAL );
 
@@ -810,25 +810,14 @@ void DRC_ENGINE::compileRules()
 
 void DRC_ENGINE::InitEngine( const std::shared_ptr<DRC_RULE>& rule )
 {
-    m_testProviders = DRC_SHOWMATCHES_PROVIDER_REGISTRY::Instance().GetShowMatchesProviders();
+    m_providers = DRC_SHOWMATCHES_PROVIDER_REGISTRY::Instance().GetShowMatchesProviders();
 
-    for( DRC_TEST_PROVIDER* provider : m_testProviders )
+    for( DRC_PROVIDER* provider : m_providers )
     {
         if( m_logReporter )
             m_logReporter->Report( wxString::Format( wxT( "Create DRC provider: '%s'" ), provider->GetName() ) );
 
         provider->SetDRCEngine( this );
-    }
-
-    // Existing markers may hold raw pointers to DRC_RULEs we're about to destroy.
-    // Null them out so GetSeverity() falls back to the board design settings.
-    if( m_board )
-    {
-        for( PCB_MARKER* marker : m_board->Markers() )
-        {
-            if( DRC_ITEM* drcItem = static_cast<DRC_ITEM*>( marker->GetRCItem().get() ) )
-                drcItem->SetViolatingRule( nullptr );
-        }
     }
 
     m_rules.clear();
@@ -871,25 +860,14 @@ void DRC_ENGINE::InitEngine( const std::shared_ptr<DRC_RULE>& rule )
 
 void DRC_ENGINE::InitEngine( const wxFileName& aRulePath )
 {
-    m_testProviders = DRC_TEST_PROVIDER_REGISTRY::Instance().GetTestProviders();
+    m_providers = DRC_PROVIDER_REGISTRY::Instance().GetTestProviders();
 
-    for( DRC_TEST_PROVIDER* provider : m_testProviders )
+    for( DRC_PROVIDER* provider : m_providers )
     {
         if( m_logReporter )
             m_logReporter->Report( wxString::Format( wxT( "Create DRC provider: '%s'" ), provider->GetName() ) );
 
         provider->SetDRCEngine( this );
-    }
-
-    // Existing markers may hold raw pointers to DRC_RULEs we're about to destroy.
-    // Null them out so GetSeverity() falls back to the board design settings.
-    if( m_board )
-    {
-        for( PCB_MARKER* marker : m_board->Markers() )
-        {
-            if( DRC_ITEM* drcItem = static_cast<DRC_ITEM*>( marker->GetRCItem().get() ) )
-                drcItem->SetViolatingRule( nullptr );
-        }
     }
 
     m_rules.clear();
@@ -967,7 +945,7 @@ void DRC_ENGINE::RunTests( EDA_UNITS aUnits, bool aReportAllTrackErrors, bool aT
             m_errorLimits[ ii ] = ERROR_LIMIT;
     }
 
-    DRC_TEST_PROVIDER::Init();
+    DRC_PROVIDER::Init();
 
     m_board->IncrementTimeStamp();      // Invalidate all caches...
 
@@ -992,7 +970,7 @@ void DRC_ENGINE::RunTests( EDA_UNITS aUnits, bool aReportAllTrackErrors, bool aT
     m_runTestsThread = std::this_thread::get_id();
     SCOPED_SET_RESET<bool> deferViolations( m_deferViolations, true );
 
-    for( DRC_TEST_PROVIDER* provider : m_testProviders )
+    for( DRC_PROVIDER* provider : m_providers )
     {
         if( m_logReporter )
             m_logReporter->Report( wxString::Format( wxT( "Run DRC provider: '%s'" ), provider->GetName() ) );
@@ -2334,7 +2312,36 @@ DRC_CLEARANCE_BATCH DRC_ENGINE::EvalClearanceBatch( const BOARD_ITEM* a, const B
 }
 
 
-void DRC_ENGINE::ProcessAssertions( const BOARD_ITEM* a, std::function<void( const DRC_CONSTRAINT* )> aFailureHandler,
+// The layer an assertion tests aItem on, or none when aRuleLayers misses it
+static std::optional<PCB_LAYER_ID> getAssertionLayer( const BOARD* aBoard, const BOARD_ITEM* aItem,
+                                                      const LSET& aRuleLayers )
+{
+    LSET itemLayers = aItem->GetLayerSet();
+    LSET ruleLayers = itemLayers & aRuleLayers;
+
+    // A hole pad may have no layers at all and then has no layer to mismatch
+    if( itemLayers.any() && !ruleLayers.any() )
+        return std::nullopt;
+
+    PCB_LAYER_ID layer = aItem->GetLayer();
+
+    // A through via reports F.Cu but a B.Cu rule must test it on B.Cu
+    if( IsPcbLayer( layer ) && ruleLayers.any() && !aRuleLayers.test( layer ) )
+    {
+        LSET enabledRuleLayers = ruleLayers & aBoard->GetEnabledLayers();
+
+        if( !enabledRuleLayers.any() )
+            return std::nullopt;
+
+        layer = *enabledRuleLayers.begin();
+    }
+
+    return layer;
+}
+
+
+void DRC_ENGINE::ProcessAssertions( const BOARD_ITEM* a,
+                                    std::function<void( const DRC_CONSTRAINT*, PCB_LAYER_ID )> aFailureHandler,
                                     REPORTER* aReporter )
 {
     /*
@@ -2343,19 +2350,19 @@ void DRC_ENGINE::ProcessAssertions( const BOARD_ITEM* a, std::function<void( con
      */
 
     auto testAssertion =
-            [&]( const DRC_ENGINE_CONSTRAINT* c )
+            [&]( const DRC_ENGINE_CONSTRAINT* c, PCB_LAYER_ID aLayer )
             {
                 REPORT( wxString::Format( _( "Checking rule assertion '%s'." ),
                                           EscapeHTML( c->constraint.m_Test->GetExpression() ) ) )
 
-                if( c->constraint.m_Test->EvaluateFor( a, nullptr, c->constraint.m_Type, a->GetLayer(), aReporter ) )
+                if( c->constraint.m_Test->EvaluateFor( a, nullptr, c->constraint.m_Type, aLayer, aReporter ) )
                 {
                     REPORT( _( "Assertion passed." ) )
                 }
                 else
                 {
                     REPORT( EscapeHTML( _( "--> Assertion failed. <--" ) ) )
-                    aFailureHandler( &c->constraint );
+                    aFailureHandler( &c->constraint, aLayer );
                 }
             };
 
@@ -2365,30 +2372,31 @@ void DRC_ENGINE::ProcessAssertions( const BOARD_ITEM* a, std::function<void( con
                 REPORT( "" )
                 REPORT( wxString::Format( _( "Checking %s." ), c->constraint.GetName() ) )
 
-                LSET itemLayers = a->GetLayerSet();
+                std::optional<PCB_LAYER_ID> assertionLayer = getAssertionLayer( m_board, a, c->layerTest );
 
-                // A hole pad may have no layers at all and then has no layer to mismatch
-                if( itemLayers.any() && !( itemLayers & c->layerTest ).any() )
+                if( !assertionLayer )
                 {
                     REPORT( wxString::Format( _( "Rule layer '%s' not matched; rule ignored." ),
                                               EscapeHTML( c->parentRule->m_LayerSource ) ) )
                     return;
                 }
 
+                PCB_LAYER_ID layer = *assertionLayer;
+
                 if( !c->condition || c->condition->GetExpression().IsEmpty() )
                 {
                     REPORT( _( "Unconditional rule applied." ) )
-                    testAssertion( c );
+                    testAssertion( c, layer );
                 }
                 else
                 {
                     REPORT( wxString::Format( _( "Checking rule condition '%s'." ),
                                               EscapeHTML( c->condition->GetExpression() ) ) )
 
-                    if( c->condition->EvaluateFor( a, nullptr, c->constraint.m_Type, a->GetLayer(), aReporter ) )
+                    if( c->condition->EvaluateFor( a, nullptr, c->constraint.m_Type, layer, aReporter ) )
                     {
                         REPORT( _( "Rule applied." ) )
-                        testAssertion( c );
+                        testAssertion( c, layer );
                     }
                     else
                     {
@@ -2675,7 +2683,7 @@ bool DRC_ENGINE::QueryWorstConstraint( DRC_CONSTRAINT_T aConstraintId, DRC_CONST
 }
 
 
-bool DRC_ENGINE::HasConditionalConstraint( DRC_CONSTRAINT_T aConstraintId )
+bool DRC_ENGINE::HasItemDependentCondition( DRC_CONSTRAINT_T aConstraintId )
 {
     auto it = m_constraintMap.find( aConstraintId );
 
@@ -2683,7 +2691,7 @@ bool DRC_ENGINE::HasConditionalConstraint( DRC_CONSTRAINT_T aConstraintId )
     {
         for( DRC_ENGINE_CONSTRAINT* c : *it->second )
         {
-            if( c->condition && c->parentRule && !c->parentRule->IsImplicit() )
+            if( c->condition && !c->condition->DependsOnlyOnNets() && c->parentRule && !c->parentRule->IsImplicit() )
                 return true;
         }
     }
@@ -3087,10 +3095,18 @@ std::vector<PCB_LAYER_ID> getShowMatchLayers( const BOARD_ITEM* aItem )
     switch( aItem->Type() )
     {
     case PCB_PAD_T:
-        layers = static_cast<const PAD*>( aItem )->Padstack().UniqueLayers(); break;
-
     case PCB_VIA_T:
-        layers = static_cast<const PCB_VIA*>( aItem )->Padstack().UniqueLayers(); break;
+    {
+        LSET copper = aItem->GetLayerSet() & LSET::AllCuMask( aItem->BoardCopperLayerCount() );
+
+        // Pads without copper keep their padstack layers
+        if( copper.any() )
+            layers = copper.Seq();
+        else if( aItem->Type() == PCB_PAD_T )
+            layers = static_cast<const PAD*>( aItem )->Padstack().UniqueLayers();
+
+        break;
+    }
 
     default:
         for( PCB_LAYER_ID layer : aItem->GetLayerSet() )
@@ -3109,6 +3125,17 @@ std::vector<PCB_LAYER_ID> getShowMatchLayers( const BOARD_ITEM* aItem )
 bool ruleMatchesUnary( const DRC_RULE& aRule, const BOARD_ITEM* aItem, DRC_CONSTRAINT_T aConstraint,
                        REPORTER* aReporter )
 {
+    // ProcessAssertions() tests a single layer, so match on that one
+    if( aConstraint == ASSERTION_CONSTRAINT )
+    {
+        std::optional<PCB_LAYER_ID> layer = getAssertionLayer( aItem->GetBoard(), aItem, aRule.m_LayerCondition );
+
+        return layer
+               && ( !aRule.m_Condition
+                    || aRule.m_Condition->EvaluateFor( aItem, nullptr, static_cast<int>( aConstraint ), *layer,
+                                                       aReporter ) );
+    }
+
     bool testedLayer = false;
 
     for( PCB_LAYER_ID layer : getShowMatchLayers( aItem ) )
@@ -3198,12 +3225,12 @@ bool ruleMatchesPair( const DRC_RULE& aRule, const BOARD_ITEM* aItemA, const BOA
 } // namespace
 
 
-DRC_TEST_PROVIDER* DRC_ENGINE::GetTestProvider( const wxString& name ) const
+DRC_PROVIDER* DRC_ENGINE::GetProvider( const wxString& name ) const
 {
-    for( DRC_TEST_PROVIDER* prov : m_testProviders )
+    for( DRC_PROVIDER* provider : m_providers )
     {
-        if( name == prov->GetName() )
-            return prov;
+        if( name == provider->GetName() )
+            return provider;
     }
 
     return nullptr;
@@ -3211,8 +3238,7 @@ DRC_TEST_PROVIDER* DRC_ENGINE::GetTestProvider( const wxString& name ) const
 
 
 std::vector<BOARD_ITEM*> DRC_ENGINE::GetItemsMatchingCondition( const wxString& aExpression,
-                                                                DRC_CONSTRAINT_T aConstraint,
-                                                                REPORTER* aReporter )
+                                                                DRC_CONSTRAINT_T aConstraint )
 {
     wxLogTrace( wxS( "KI_TRACE_DRC_RULE_EDITOR" ), wxS( "[ShowMatches] engine enter: expr='%s', constraint=%d" ),
                 aExpression, (int) aConstraint );
@@ -3224,7 +3250,7 @@ std::vector<BOARD_ITEM*> DRC_ENGINE::GetItemsMatchingCondition( const wxString& 
 
     DRC_RULE_CONDITION condition( aExpression );
 
-    if( !condition.Compile( aReporter ? aReporter : m_logReporter ) )
+    if( !condition.Compile( m_logReporter ) )
     {
         wxLogTrace( wxS( "KI_TRACE_DRC_RULE_EDITOR" ), wxS( "[ShowMatches] engine: compile failed" ) );
         return matches;
@@ -3276,8 +3302,7 @@ std::vector<BOARD_ITEM*> DRC_ENGINE::GetItemsMatchingCondition( const wxString& 
 
                 for( PCB_LAYER_ID layer : itemLayers )
                 {
-                    if( condition.EvaluateFor( aItem, nullptr, static_cast<int>( aConstraint ), layer,
-                                               aReporter ? aReporter : m_logReporter ) )
+                    if( condition.EvaluateFor( aItem, nullptr, static_cast<int>( aConstraint ), layer ) )
                     {
                         matches.push_back( aItem );
                         wxLogTrace( wxS( "KI_TRACE_DRC_RULE_EDITOR" ),
@@ -3348,8 +3373,7 @@ std::vector<BOARD_ITEM*> DRC_ENGINE::GetItemsMatchingRule( const std::shared_ptr
                     {
                         BOARD_ITEM* itemB = primaryItems[jj];
 
-                        if( ruleMatchesPair( *aRule, itemA, itemB, constraint.m_Type,
-                                             aReporter ? aReporter : m_logReporter ) )
+                        if( ruleMatchesPair( *aRule, itemA, itemB, constraint.m_Type, aReporter ) )
                         {
                             matchedItems.insert( itemA );
                             matchedItems.insert( itemB );
@@ -3366,8 +3390,7 @@ std::vector<BOARD_ITEM*> DRC_ENGINE::GetItemsMatchingRule( const std::shared_ptr
                         if( itemA == itemB )
                             continue;
 
-                        if( ruleMatchesPair( *aRule, itemA, itemB, constraint.m_Type,
-                                             aReporter ? aReporter : m_logReporter ) )
+                        if( ruleMatchesPair( *aRule, itemA, itemB, constraint.m_Type, aReporter ) )
                         {
                             matchedItems.insert( itemA );
                             matchedItems.insert( itemB );
@@ -3380,7 +3403,7 @@ std::vector<BOARD_ITEM*> DRC_ENGINE::GetItemsMatchingRule( const std::shared_ptr
         {
             for( BOARD_ITEM* item : primaryItems )
             {
-                if( ruleMatchesUnary( *aRule, item, constraint.m_Type, aReporter ? aReporter : m_logReporter ) )
+                if( ruleMatchesUnary( *aRule, item, constraint.m_Type, aReporter ) )
                     matchedItems.insert( item );
             }
 
@@ -3388,7 +3411,7 @@ std::vector<BOARD_ITEM*> DRC_ENGINE::GetItemsMatchingRule( const std::shared_ptr
             {
                 for( BOARD_ITEM* item : secondaryItems )
                 {
-                    if( ruleMatchesUnary( *aRule, item, constraint.m_Type, aReporter ? aReporter : m_logReporter ) )
+                    if( ruleMatchesUnary( *aRule, item, constraint.m_Type, aReporter ) )
                         matchedItems.insert( item );
                 }
             }

@@ -2123,7 +2123,8 @@ RHI_INSTANCE& GAL_MODERN::addPadInstance( const VECTOR2D& aCenter, double aHalfW
 
     RHI_INSTANCE inst = makeInstance( aColor );
     inst.SetPosition( static_cast<float>( center.x ), static_cast<float>( center.y ) );
-    inst.SetRotation( static_cast<float>( aRotation + xformAngle() ) );
+    // The shader turns counterclockwise in world space, so the pad angle takes the opposite sign
+    inst.SetRotation( static_cast<float>( xformAngle() - aRotation ) );
     inst.SetParam( 0, static_cast<float>( aHalfWidth * scale ) );
     inst.SetParam( 1, static_cast<float>( aHalfHeight * scale ) );
     inst.SetParam( 2, static_cast<float>( aCornerRadius * scale ) );
@@ -2279,20 +2280,38 @@ std::array<uint64_t, 2> GAL_MODERN::computeGroupFingerprint( const GAL_GROUP& aG
         hashBytes( hash, aData, aSize );
     };
 
-    auto mixVector = [&]( const auto& aVector )
+    // Leave paint out, as a tie that followed it would rebuild the scene on every highlight
+    auto mixUnpainted = [&]( const auto& aVector, auto aUnpaint )
     {
         const uint64_t count = aVector.size();
         mix( &count, sizeof( count ) );
-        mix( aVector.data(), aVector.size() * sizeof( aVector[0] ) );
+
+        for( auto element : aVector )
+        {
+            aUnpaint( element );
+            mix( &element, sizeof( element ) );
+        }
+    };
+
+    auto unpaintInstance = []( RHI_INSTANCE& aInstance )
+    {
+        aInstance.SetColor( 0, 0, 0, 0 );
+        aInstance.ClearFlag( RHI_INSTANCE_UNDIMMED );
+    };
+
+    // The zone shader keeps the dim exemption in v
+    auto unpaintVertex = []( RHI_VERTEX& aVertex )
+    {
+        aVertex.SetColor( 0, 0, 0, 0 );
+        aVertex.v = 0;
     };
 
     for( const std::vector<RHI_INSTANCE>& instances : aGroup.instances )
-        mixVector( instances );
+        mixUnpainted( instances, unpaintInstance );
 
-    mixVector( aGroup.polygonVertices );
+    mixUnpainted( aGroup.polygonVertices, unpaintVertex );
     mix( &aGroup.baseDepth, sizeof( aGroup.baseDepth ) );
     mix( &aGroup.negative, sizeof( aGroup.negative ) );
-    mix( &aGroup.undimmed, sizeof( aGroup.undimmed ) );
 
     const uint64_t quadCount = aGroup.bitmapQuads.size();
     mix( &quadCount, sizeof( quadCount ) );
@@ -2423,8 +2442,7 @@ static RHI_INSTANCE deadInstance()
 {
     // Zero scale collapses the instance quad to a point, so it produces no fragments
     RHI_INSTANCE inst;
-    inst.scaleX = 0;
-    inst.scaleY = 0;
+    inst.scale = 0;
     inst.SetColor( 0, 0, 0, 0 );
     return inst;
 }
@@ -3684,15 +3702,23 @@ void GAL_MODERN::rewriteResidentGroup( int aGroupNumber, GAL_GROUP& aGroup )
     if( !aGroup.resident || m_staticDirty )
         return;
 
-    SCENE_LAYER& layer = m_sceneLayers.at( aGroup.sceneLayer );
-
-    if( aGroup.order.contentTie && retainedTieOrderChanged( aGroupNumber, aGroup, layer ) )
+    if( aGroup.order.contentTie
+        && retainedTieOrderChanged( aGroupNumber, aGroup, m_sceneLayers.at( aGroup.sceneLayer ) ) )
     {
         m_staticDirty = true;
         return;
     }
 
-    writeGroupToScene( aGroup, layer );
+    repaintResidentGroup( aGroup );
+}
+
+
+void GAL_MODERN::repaintResidentGroup( GAL_GROUP& aGroup )
+{
+    if( !aGroup.resident || m_staticDirty )
+        return;
+
+    writeGroupToScene( aGroup, m_sceneLayers.at( aGroup.sceneLayer ) );
     m_sceneChanged = true;
 }
 
@@ -3739,18 +3765,13 @@ void GAL_MODERN::ChangeGroupColor( int aGroupNumber, const COLOR4D& aNewColor )
                 aVertex.SetColor( cr, cg, cb, group.negative ? 255 : ca );
             } );
 
-    group.contentFingerprintValid = false;
-
-    if( group.order.contentTie )
-        group.order.contentHash = GroupContentFingerprint( aGroupNumber );
-
     if( sceneLayer )
     {
         countGroupAlpha( group, *sceneLayer, 1 );
         sceneLayer->alphaStale = true;
     }
 
-    rewriteResidentGroup( aGroupNumber, group );
+    repaintResidentGroup( group );
 
     // A group VIEW has placed lives in the retained scene, or is being kept out of it
     if( group.sceneLayer >= 0 )
@@ -3835,12 +3856,7 @@ void GAL_MODERN::ChangeGroupUndimmed( int aGroupNumber, bool aUndimmed )
                 aVertex.v = glm::packHalf1x16( aUndimmed ? 1.0f : 0.0f );
             } );
 
-    group.contentFingerprintValid = false;
-
-    if( group.order.contentTie )
-        group.order.contentHash = GroupContentFingerprint( aGroupNumber );
-
-    rewriteResidentGroup( aGroupNumber, group );
+    repaintResidentGroup( group );
 }
 
 

@@ -53,6 +53,7 @@
 #include <properties/property_validators.h>
 #include <properties/property.h>
 #include <properties/property_mgr.h>
+#include <diff_merge/property_value_converter.h>
 #include <pgm_base.h>
 #include <wx/log.h>
 
@@ -511,7 +512,10 @@ void SCH_SHEET::GetContextualTextVars( wxArrayString* aVars ) const
     add( wxT( "ERC_ERROR <message_text>" ) );
     add( wxT( "ERC_WARNING <message_text>" ) );
 
-    m_screen->GetTitleBlock().GetContextualTextVars( aVars );
+    AppendCustomPropertyTextVars( aVars );
+
+    if( m_screen )
+        m_screen->GetTitleBlock().GetContextualTextVars( aVars );
 }
 
 
@@ -605,6 +609,36 @@ bool SCH_SHEET::ResolveTextVar( const SCH_SHEET_PATH* aPath, wxString* token, in
         if( aPath->GetDNP( variant ) || this->ResolveDNP( aPath, variant ) )
             *token = wxS( "DNP" );
 
+        return true;
+    }
+    else if( token->StartsWith( wxS( "PROPERTY." ) ) )
+    {
+        wxString propertyName = token->AfterFirst( '.' );
+
+        std::vector<PROPERTY_BASE*> dynamicProperties = GetDynamicProperties();
+        PROPERTY_BASE* property = FindPropertyForTextVar( TYPE_HASH( *this ), dynamicProperties, propertyName );
+
+        if( !property && propertyName.Contains( wxS( "_" ) ) )
+        {
+            propertyName.Replace( wxS( "_" ), wxS( " " ) );
+            property = FindPropertyForTextVar( TYPE_HASH( *this ), dynamicProperties, propertyName );
+        }
+
+        if( !property || property->IsHiddenFromPropertiesManager() )
+            return false;
+
+        PROPERTY_MANAGER& propMgr = PROPERTY_MANAGER::Instance();
+
+        if( !propMgr.IsAvailableFor( TYPE_HASH( *this ), property, const_cast<SCH_SHEET*>( this ) ) )
+            return false;
+
+        wxAny sourceValue = Get( property );
+        KICAD_DIFF::DIFF_VALUE value = KICAD_DIFF::WxAnyToDiffValue( sourceValue, property );
+
+        if( value.GetType() == KICAD_DIFF::DIFF_VALUE::T::NONE )
+            return false;
+
+        *token = value.ToDisplayString( EDA_UNITS::MILS, schIUScale );
         return true;
     }
 
@@ -991,7 +1025,7 @@ wxString SCH_SHEET::GetFieldText( const SCH_FIELD* aField, const wxString& aFiel
         {
             const SCH_SHEET_INSTANCE* instance = getInstance( *aPath );
 
-            if( instance->m_Variants.contains( aVariantName )
+            if( instance && instance->m_Variants.contains( aVariantName )
                 && instance->m_Variants.at( aVariantName ).m_Fields.contains( aFieldName ) )
             {
                 return instance->m_Variants.at( aVariantName ).m_Fields.at( aFieldName );
@@ -1101,6 +1135,9 @@ bool SCH_SHEET::IsVerticalOrientation() const
 
 bool SCH_SHEET::HasUndefinedPins() const
 {
+    if( !m_screen )
+        return false;
+
     for( SCH_SHEET_PIN* pin : m_pins )
     {
         /* Search the schematic for a hierarchical label corresponding to this sheet label. */
@@ -1221,6 +1258,9 @@ void SCH_SHEET::CleanupSheet()
 {
     if( SCH_SCREEN* screen = GetParentScreen() )
         screen->BumpConnectivityRevision();
+
+    if( !m_screen )
+        return;
 
     std::vector<SCH_SHEET_PIN*> pins = m_pins;
 
@@ -1471,7 +1511,9 @@ int SCH_SHEET::CountSheets( const wxString& aFilename ) const
 
 int SCH_SHEET::CountSheets() const
 {
-    int count = 1; //1 = this!!
+    // Virtual root starts at count 1, but real subsheet symbols only count if
+    // they have an actual underlying screen.
+    int count = ( m_screen || m_Uuid == niluuid ) ? 1 : 0;
 
     if( m_screen )
     {
@@ -1557,8 +1599,12 @@ std::map<SCH_SHEET_PIN*, SCH_NO_CONNECT*> SCH_SHEET::GetNoConnects() const
     {
         for( SCH_SHEET_PIN* sheetPin : m_pins )
         {
+            // The query also returns markers which only come near the pin
             for( SCH_ITEM* noConnect : screen->Items().Overlapping( SCH_NO_CONNECT_T, sheetPin->GetTextPos() ) )
-                noConnects[sheetPin] = static_cast<SCH_NO_CONNECT*>( noConnect );
+            {
+                if( noConnect->GetPosition() == sheetPin->GetTextPos() )
+                    noConnects[sheetPin] = static_cast<SCH_NO_CONNECT*>( noConnect );
+            }
         }
     }
 
@@ -2055,7 +2101,8 @@ bool SCH_SHEET::operator <( const SCH_ITEM& aItem ) const
 }
 
 
-void SCH_SHEET::RemoveInstance( const KIID_PATH& aInstancePath )
+// By value, so a path taken from m_instances survives the erase
+void SCH_SHEET::RemoveInstance( KIID_PATH aInstancePath )
 {
     // Search for an existing path and remove it if found (should not occur)
     // (search from back to avoid invalidating iterator on remove)
@@ -2076,14 +2123,13 @@ void SCH_SHEET::RemoveInstance( const KIID_PATH& aInstancePath )
 }
 
 
-void SCH_SHEET::AddInstance( const SCH_SHEET_INSTANCE& aInstance )
+// By value, so an argument taken from m_instances survives the removal
+void SCH_SHEET::AddInstance( SCH_SHEET_INSTANCE aInstance )
 {
-    SCH_SHEET_INSTANCE oldInstance;
-
-    if( getInstance( oldInstance, aInstance.m_Path ) )
+    if( getInstance( aInstance.m_Path ) )
         RemoveInstance( aInstance.m_Path );
 
-    m_instances.emplace_back( aInstance );
+    m_instances.emplace_back( std::move( aInstance ) );
 
 }
 
@@ -2324,27 +2370,29 @@ int SCH_SHEET::ComparePageNum( const wxString& aPageNumberA, const wxString& aPa
 
     if( isIntegerPageA && isIntegerPageB )
     {
-        if( pageA < pageB )
-            return -1; //A < B
-        else
-            return 1; // A > B
+        if( pageA != pageB )
+            return pageA < pageB ? -1 : 1;
+    }
+    else if( isIntegerPageA )
+    {
+        // Numerical page numbers always before strings
+        return -1; //A < B
+    }
+    else if( isIntegerPageB )
+    {
+        return 1; // A > B
+    }
+    else
+    {
+        // If not numeric, then sort as strings using natural sort
+        int result = StrNumCmp( aPageNumberA, aPageNumberB );
+
+        if( result != 0 )
+            return result / std::abs( result );
     }
 
-    // Numerical page numbers always before strings
-    if( isIntegerPageA )
-        return -1; //A < B
-    else if( isIntegerPageB )
-        return 1; // A > B
-
-    // If not numeric, then sort as strings using natural sort
-    int result = StrNumCmp( aPageNumberA, aPageNumberB );
-
-    // Divide by zero bad.
-    wxCHECK( result != 0, 0 );
-
-    result = result / std::abs( result );
-
-    return result;
+    // Spellings of one number such as "1" and "01" still need an antisymmetric order
+    return aPageNumberA.Cmp( aPageNumberB ) < 0 ? -1 : 1;
 }
 
 
@@ -2411,8 +2459,11 @@ double SCH_SHEET::Similarity( const SCH_ITEM& aOther ) const
 
     const SCH_SHEET* other = static_cast<const SCH_SHEET*>( &aOther );
 
-    if( m_screen->GetFileName() == other->m_screen->GetFileName() )
-        return 1.0;
+    if( m_screen && other->m_screen )
+        return m_screen->GetFileName() == other->m_screen->GetFileName() ? 1.0 : 0.0;
+
+    if( !m_screen && !other->m_screen )
+        return GetFileName() == other->GetFileName() ? 1.0 : 0.0;
 
     return 0.0;
 }
@@ -2470,7 +2521,9 @@ void SCH_SHEET::RenameVariant( const KIID_PATH& aPath, const wxString& aOldName,
     SCH_SHEET_VARIANT variant = instance->m_Variants[aOldName];
     variant.m_Name = aNewName;
     instance->m_Variants.erase( aOldName );
-    instance->m_Variants.insert( std::make_pair( aNewName, variant ) );
+
+    // Key on the copy, aNewName may live in the erased variant
+    instance->m_Variants.emplace( variant.m_Name, variant );
 
     invalidateConnectivity();
 }
@@ -2501,6 +2554,14 @@ void SCH_SHEET::setVariantAttribute( bool aEnable, const SCH_SHEET_PATH* aInstan
     if( aInstance && !aVariantName.IsEmpty() )
     {
         SCH_SHEET_INSTANCE* instance = getInstance( *aInstance );
+
+        if( !instance )
+        {
+            // Fileless sheets are absent from the hierarchy, so their placement record may not
+            // have been created yet.  Create it lazily so variants can be stored on the sheet.
+            addInstance( aInstance->Path() );
+            instance = getInstance( *aInstance );
+        }
 
         wxCHECK_MSG( instance, /* void */,
                      wxString::Format( wxS( "Cannot set attribute for invalid sheet path '%s'." ),
@@ -2542,13 +2603,13 @@ bool SCH_SHEET::GetDNP( const SCH_SHEET_PATH* aInstance, const wxString& aVarian
     if( !aInstance || aVariantName.IsEmpty() )
         return m_DNP;
 
-    SCH_SHEET_INSTANCE instance;
+    const SCH_SHEET_INSTANCE* instance = getInstance( aInstance->Path() );
 
-    if( !getInstance( instance, aInstance->Path() ) )
+    if( !instance )
         return m_DNP;
 
-    if( instance.m_Variants.contains( aVariantName ) )
-        return instance.m_Variants[aVariantName].m_DNP;
+    if( auto it = instance->m_Variants.find( aVariantName ); it != instance->m_Variants.end() )
+        return it->second.m_DNP;
 
     // If the variant has not been defined, return the default DNP setting.
     return m_DNP;
@@ -2579,13 +2640,13 @@ bool SCH_SHEET::GetExcludedFromSim( const SCH_SHEET_PATH* aInstance, const wxStr
     if( !aInstance || aVariantName.IsEmpty() )
         return m_excludedFromSim;
 
-    SCH_SHEET_INSTANCE instance;
+    const SCH_SHEET_INSTANCE* instance = getInstance( aInstance->Path() );
 
-    if( !getInstance( instance, aInstance->Path() ) )
+    if( !instance )
         return m_excludedFromSim;
 
-    if( instance.m_Variants.contains( aVariantName ) )
-        return instance.m_Variants[aVariantName].m_ExcludedFromSim;
+    if( auto it = instance->m_Variants.find( aVariantName ); it != instance->m_Variants.end() )
+        return it->second.m_ExcludedFromSim;
 
     // If the variant has not been defined, return the default DNP setting.
     return m_excludedFromSim;
@@ -2616,13 +2677,13 @@ bool SCH_SHEET::GetExcludedFromBOM( const SCH_SHEET_PATH* aInstance, const wxStr
     if( !aInstance || aVariantName.IsEmpty() )
         return m_excludedFromBOM;
 
-    SCH_SHEET_INSTANCE instance;
+    const SCH_SHEET_INSTANCE* instance = getInstance( aInstance->Path() );
 
-    if( !getInstance( instance, aInstance->Path() ) )
+    if( !instance )
         return m_excludedFromBOM;
 
-    if( instance.m_Variants.contains( aVariantName ) )
-        return instance.m_Variants[aVariantName].m_ExcludedFromBOM;
+    if( auto it = instance->m_Variants.find( aVariantName ); it != instance->m_Variants.end() )
+        return it->second.m_ExcludedFromBOM;
 
     // If the variant has not been defined, return the default DNP setting.
     return m_excludedFromBOM;

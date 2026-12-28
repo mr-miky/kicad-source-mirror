@@ -278,10 +278,11 @@ void SCH_SHAPE::Plot( PLOTTER* aPlotter, bool aBackground, const SCH_PLOT_OPTS& 
         case FILL_T::HATCH:
         case FILL_T::REVERSE_HATCH:
         case FILL_T::CROSS_HATCH:
+            color = GetFillColor();
+
             if( !aPlotter->GetColorMode() || color == COLOR4D::UNSPECIFIED )
                 color = renderSettings->GetLayerColor( m_layer );
 
-            color.a = color.a * 0.4;
             break;
 
         case FILL_T::FILLED_WITH_COLOR:
@@ -431,6 +432,9 @@ void SCH_SHAPE::Plot( PLOTTER* aPlotter, bool aBackground, const SCH_PLOT_OPTS& 
         {
             for( const VECTOR2I& pt : GetPolyShape().Outline( 0 ).CPoints() )
                 ptList.push_back( renderSettings->TransformCoordinate( pt ) + aOffset );
+
+            if( GetPolyShape().COutline( 0 ).IsClosed() && !ptList.empty() )
+                ptList.push_back( ptList.front() );
 
             if( ShortenBodyPolyPoints( ptList, 0, pen_size ) )
                 aPlotter->PlotPoly( ptList, fill, pen_size, nullptr );
@@ -706,6 +710,28 @@ void SCH_SHAPE::AddPoint( const VECTOR2I& aPosition )
     else
     {
         UNIMPLEMENTED_FOR( SHAPE_T_asString() );
+    }
+}
+
+
+void SCH_SHAPE::NormalizeClosedPolygon()
+{
+    if( GetShape() != SHAPE_T::POLY || GetPolyShape().OutlineCount() == 0 )
+        return;
+
+    const LINE_ENDING_STYLE startStyle = GetStartEnding().GetStyle();
+    const LINE_ENDING_STYLE endStyle = GetEndEnding().GetStyle();
+
+    // A shape with line endings is an open polyline, and closing it would drop them.
+    if( startStyle != LINE_ENDING_STYLE::NONE || endStyle != LINE_ENDING_STYLE::NONE )
+        return;
+
+    SHAPE_LINE_CHAIN& outline = GetPolyShape().Outline( 0 );
+
+    if( outline.PointCount() >= 4 && outline.CLastPoint() == outline.CPoint( 0 ) )
+    {
+        outline.Remove( outline.PointCount() - 1 );
+        outline.SetClosed( true );
     }
 }
 

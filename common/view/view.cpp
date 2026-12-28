@@ -38,6 +38,7 @@
 #include <geometry/shape_poly_set.h>
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
@@ -248,6 +249,7 @@ static RETAINED_GROUP_ORDER retainedOrderKey( VIEW_ITEM* aItem, int aPriority, c
     key.bbox = { aBBox.GetLeft(), aBBox.GetTop(), aBBox.GetRight(), aBBox.GetBottom() };
     key.className = aItem->GetClass();
     key.lodScale = std::isnan( aLodScale ) ? std::numeric_limits<double>::infinity() : aLodScale;
+    key.tiebreak = aItem->ViewOrderTiebreak();
 
     return key;
 }
@@ -351,14 +353,14 @@ VIEW::VIEW() :
 
     SortOrderedLayers();
 
-    m_preview.reset( new KIGFX::VIEW_GROUP() );
-    Add( m_preview.get() );
+    InitPreview();
 }
 
 
 VIEW::~VIEW()
 {
-    Remove( m_preview.get() );
+    for( KIGFX::VIEW_GROUP* group : previewGroups() )
+        Remove( group );
 }
 
 
@@ -1204,6 +1206,11 @@ void VIEW::recolorAllLayers( bool aReplace, const std::function<bool( int )>& aL
 
         if( ctx.IsUpdating() )
         {
+            std::bitset<VIEW_MAX_LAYERS> recolored;
+
+            for( int layer = 0; layer < VIEW_MAX_LAYERS; ++layer )
+                recolored[layer] = !aLayers || aLayers( layer );
+
             for( VIEW_ITEM* item : *m_allItems )
             {
                 if( !item )
@@ -1216,7 +1223,8 @@ void VIEW::recolorAllLayers( bool aReplace, const std::function<bool( int )>& aL
 
                 for( int layer : viewData->m_layers )
                 {
-                    if( aLayers && !aLayers( layer ) )
+                    // Only layers in range hold groups
+                    if( layer < 0 || layer >= VIEW_MAX_LAYERS || !recolored[layer] )
                         continue;
 
                     int group = viewData->getGroup( layer );
@@ -2476,6 +2484,10 @@ void VIEW::UpdateAllItems( int aUpdateFlags )
     if( aUpdateFlags == NONE )
         return;
 
+    // The layer fades follow the same settings as the colours
+    if( aUpdateFlags & COLOR )
+        m_sceneLayersStale = true;
+
     for( VIEW_ITEM* item : *m_allItems )
     {
         if( item && item->viewPrivData() )
@@ -2592,6 +2604,8 @@ void VIEW::Hide( VIEW_ITEM* aItem, bool aHide, bool aHideOverlay )
         viewData->m_flags |= HIDDEN;
     else
         viewData->m_flags &= ~( HIDDEN | OVERLAY_HIDDEN );
+
+    MarkTargetDirty( TARGET_OVERLAY );
 
     Update( aItem, APPEARANCE );
 }
@@ -2720,13 +2734,16 @@ void VIEW::ClearPreview()
     if( !m_preview )
         return;
 
-    m_preview->Clear();
+    for( KIGFX::VIEW_GROUP* group : previewGroups() )
+    {
+        group->Clear();
+        Update( group );
+    }
 
     for( VIEW_ITEM* item : m_ownedItems )
         delete item;
 
     m_ownedItems.clear();
-    Update( m_preview.get() );
 }
 
 
@@ -2734,26 +2751,51 @@ void VIEW::InitPreview()
 {
    m_preview.reset( new KIGFX::VIEW_GROUP() );
    Add( m_preview.get() );
+
+   m_uiPreview.reset( new KIGFX::VIEW_GROUP() );
+   m_uiPreview->SetLayer( LAYER_UI_START );
+   Add( m_uiPreview.get() );
+}
+
+
+std::array<KIGFX::VIEW_GROUP*, 2> VIEW::previewGroups() const
+{
+    return { m_preview.get(), m_uiPreview.get() };
 }
 
 
 void VIEW::AddToPreview( VIEW_ITEM* aItem, bool aTakeOwnership )
 {
-   Hide( aItem, false );
-   m_preview->Add( aItem );
+    const std::vector<int> layers = aItem->ViewGetLayers();
 
-   if( aTakeOwnership )
-       m_ownedItems.push_back( aItem );
+    auto isUiLayer = []( int aLayer )
+    {
+        return aLayer >= LAYER_UI_START && aLayer < LAYER_UI_END;
+    };
 
-   SetVisible( m_preview.get(), true );
-   Hide( m_preview.get(), false );
-   Update( m_preview.get() );
+    const bool uiOnly = !layers.empty() && std::ranges::all_of( layers, isUiLayer );
+
+    wxASSERT_MSG( uiOnly || std::ranges::none_of( layers, isUiLayer ),
+                  wxT( "Preview item mixes UI layers with others and will paint with the overlays" ) );
+
+    KIGFX::VIEW_GROUP* group = uiOnly ? m_uiPreview.get() : m_preview.get();
+
+    Hide( aItem, false );
+    group->Add( aItem );
+
+    if( aTakeOwnership )
+        m_ownedItems.push_back( aItem );
+
+    SetVisible( group, true );
+    Hide( group, false );
+    Update( group );
 }
 
 
 void VIEW::ShowPreview( bool aShow )
 {
-   SetVisible( m_preview.get(), aShow );
+    for( KIGFX::VIEW_GROUP* group : previewGroups() )
+        SetVisible( group, aShow );
 }
 
 

@@ -41,11 +41,13 @@
 #include <board_connected_item.h>
 #include <board_design_settings.h>
 #include <board_stackup_manager/board_stackup.h>
+#include <board_stackup_manager/stackup_predefined_prms.h>
 #include <footprint.h>
 #include <netinfo.h>
 #include <pad.h>
 #include <pcb_group.h>
 #include <pcb_shape.h>
+#include <pcb_textbox.h>
 #include <pcb_track.h>
 #include <zone.h>
 
@@ -178,6 +180,148 @@ BOOST_AUTO_TEST_CASE( CoincidentDrawingsSurviveSave )
     BOOST_CHECK_EQUAL( reloaded->Drawings().size(), 2u );
 
     std::filesystem::remove( path.ToStdString() );
+}
+
+
+BOOST_AUTO_TEST_CASE( NumericallyEqualNamesSurviveSave )
+{
+    // StrNumCmp ties Z1 with Z01 and 1 with 01, so the writer's sets must not stop there
+    std::unique_ptr<BOARD> board =
+            kicadPlugin.LoadBoard( KI_TEST::GetPcbnewTestDataDir() + "api_kitchen_sink.kicad_pcb" );
+
+    BOOST_REQUIRE( !board->Zones().empty() );
+
+    ZONE* zone = board->Zones().front();
+    ZONE* zoneCopy = static_cast<ZONE*>( zone->Duplicate( false ) );
+
+    zone->SetZoneName( wxS( "Z1" ) );
+    zoneCopy->SetZoneName( wxS( "Z01" ) );
+    board->Add( zoneCopy );
+
+    const std::vector<PAD*> pads = board->GetPads();
+
+    BOOST_REQUIRE( !pads.empty() );
+
+    PAD* pad = pads.front();
+    PAD* padCopy = static_cast<PAD*>( pad->Duplicate( false ) );
+
+    pad->SetNumber( wxS( "1" ) );
+    padCopy->SetNumber( wxS( "01" ) );
+    pad->GetParentFootprint()->Add( padCopy );
+
+    const size_t zoneCount = board->Zones().size();
+    const size_t padCount = board->GetPads().size();
+
+    const wxString path = ( std::filesystem::temp_directory_path() / "qa_numeric_name_ties.kicad_pcb" ).string();
+
+    kicadPlugin.SaveBoard( path, *board );
+
+    std::unique_ptr<BOARD> reloaded = kicadPlugin.LoadBoard( path );
+
+    BOOST_REQUIRE( reloaded != nullptr );
+    BOOST_CHECK_EQUAL( reloaded->Zones().size(), zoneCount );
+    BOOST_CHECK_EQUAL( reloaded->GetPads().size(), padCount );
+
+    std::filesystem::remove( path.ToStdString() );
+}
+
+
+BOOST_AUTO_TEST_CASE( CoincidentCustomPadsSurviveSave )
+{
+    // Two custom padstacks that override different layers must not compare equal in the writer's set
+    std::unique_ptr<BOARD> board =
+            kicadPlugin.LoadBoard( KI_TEST::GetPcbnewTestDataDir() + "api_kitchen_sink.kicad_pcb" );
+
+    PAD* pad = nullptr;
+
+    for( PAD* candidate : board->GetPads() )
+    {
+        if( candidate->GetAttribute() == PAD_ATTRIB::PTH )
+        {
+            pad = candidate;
+            break;
+        }
+    }
+
+    BOOST_REQUIRE( pad );
+
+    pad->Padstack().SetMode( PADSTACK::MODE::CUSTOM );
+
+    PAD*           padCopy = static_cast<PAD*>( pad->Duplicate( false ) );
+    const VECTOR2I smaller = pad->GetSize( F_Cu ) / 2;
+
+    pad->SetSize( In1_Cu, smaller );
+    padCopy->SetSize( In2_Cu, smaller );
+    pad->GetParentFootprint()->Add( padCopy );
+
+    const size_t   padCount = board->GetPads().size();
+    const wxString path = ( std::filesystem::temp_directory_path() / "qa_coincident_custom_pads.kicad_pcb" ).string();
+
+    kicadPlugin.SaveBoard( path, *board );
+
+    std::unique_ptr<BOARD> reloaded = kicadPlugin.LoadBoard( path );
+
+    BOOST_REQUIRE( reloaded != nullptr );
+    BOOST_CHECK_EQUAL( reloaded->GetPads().size(), padCount );
+
+    std::filesystem::remove( path.ToStdString() );
+}
+
+
+BOOST_AUTO_TEST_CASE( CustomPadOrderIsStrict )
+{
+    // Coincident custom pads whose differences sit on layers only some of them store
+    std::unique_ptr<BOARD> board =
+            kicadPlugin.LoadBoard( KI_TEST::GetPcbnewTestDataDir() + "padstacks_complex.kicad_pcb" );
+
+    PAD* pad = nullptr;
+
+    for( PAD* candidate : board->GetPads() )
+    {
+        if( candidate->GetNumber() == wxS( "1" ) )
+            pad = candidate;
+    }
+
+    BOOST_REQUIRE( pad );
+
+    pad->Padstack().SetMode( PADSTACK::MODE::CUSTOM );
+
+    std::vector<PAD*> pads = { pad };
+
+    for( int ii = 0; ii < 4; ++ii )
+    {
+        pads.push_back( static_cast<PAD*>( pad->Duplicate( false ) ) );
+        pad->GetParentFootprint()->Add( pads.back() );
+    }
+
+    auto mm =
+            []( double aSize )
+            {
+                return VECTOR2I( pcbIUScale.mmToIU( aSize ), pcbIUScale.mmToIU( aSize ) );
+            };
+
+    pads[0]->SetSize( F_Cu, mm( 1 ) );
+    pads[0]->SetSize( In1_Cu, mm( 3 ) );
+    pads[1]->SetSize( F_Cu, mm( 3 ) );
+    pads[1]->SetSize( In1_Cu, mm( 1 ) );
+    pads[2]->SetSize( F_Cu, mm( 4 ) );
+    pads[2]->SetSize( In1_Cu, mm( 4 ) );
+    pads[2]->SetSize( In2_Cu, mm( 2 ) );
+    pads[3]->SetSize( In2_Cu, mm( 1 ) );
+    pads[4]->SetSize( In3_Cu, mm( 1 ) );
+
+    FOOTPRINT::cmp_pads less;
+
+    for( PAD* a : pads )
+    {
+        for( PAD* b : pads )
+        {
+            BOOST_CHECK( a == b ? !less( a, b ) : less( a, b ) != less( b, a ) );
+
+            for( PAD* c : pads )
+                BOOST_CHECK( !less( a, b ) || !less( b, c ) || less( a, c ) );
+        }
+    }
 }
 
 
@@ -1098,6 +1242,57 @@ BOOST_AUTO_TEST_CASE( ParseWarningDoesNotFailTheLibrary )
 }
 
 
+/**
+ * Electrical values edited in the stackup panel must survive a save when the material is left
+ * at "Not specified"
+ */
+BOOST_AUTO_TEST_CASE( StackupNotSpecifiedMaterialKeepsElectricalValues )
+{
+    std::unique_ptr<BOARD> board = kicadPlugin.LoadBoard( KI_TEST::GetPcbnewTestDataDir() + "issue22794.kicad_pcb" );
+
+    auto findItem = []( BOARD& aBoard, BOARD_STACKUP_ITEM_TYPE aType ) -> BOARD_STACKUP_ITEM*
+    {
+        for( BOARD_STACKUP_ITEM* item : aBoard.GetDesignSettings().GetStackupDescriptor().GetList() )
+        {
+            if( item->GetType() == aType )
+                return item;
+        }
+
+        return nullptr;
+    };
+
+    BOARD_STACKUP_ITEM* mask = findItem( *board, BS_ITEM_TYPE_SOLDERMASK );
+    BOARD_STACKUP_ITEM* dielectric = findItem( *board, BS_ITEM_TYPE_DIELECTRIC );
+    BOOST_REQUIRE( mask && dielectric );
+    BOOST_REQUIRE( !mask->HasMaterialValue() );
+
+    mask->SetEpsilonR( 3.8 );
+    mask->SetLossTangent( 0.025 );
+    dielectric->SetMaterial( NotSpecifiedPrm() );
+    dielectric->SetEpsilonR( 3.0 );
+    dielectric->SetLossTangent( 0.004 );
+    dielectric->SetSpecFreq( 10e9 );
+
+    std::filesystem::path tmpPath = std::filesystem::temp_directory_path()
+                                    / "stackup_not_specified_material.kicad_pcb";
+
+    kicadPlugin.SaveBoard( tmpPath.string(), *board );
+    std::unique_ptr<BOARD> reloaded = kicadPlugin.LoadBoard( tmpPath.string() );
+    std::filesystem::remove( tmpPath );
+
+    mask = findItem( *reloaded, BS_ITEM_TYPE_SOLDERMASK );
+    dielectric = findItem( *reloaded, BS_ITEM_TYPE_DIELECTRIC );
+    BOOST_REQUIRE( mask && dielectric );
+
+    BOOST_CHECK_CLOSE( mask->GetEpsilonR(), 3.8, 1e-9 );
+    BOOST_CHECK_CLOSE( mask->GetLossTangent(), 0.025, 1e-9 );
+    BOOST_CHECK_CLOSE( dielectric->GetEpsilonR(), 3.0, 1e-9 );
+    BOOST_CHECK_CLOSE( dielectric->GetLossTangent(), 0.004, 1e-9 );
+    BOOST_CHECK_CLOSE( dielectric->GetSpecFreq(), 10e9, 1e-9 );
+    BOOST_CHECK( !dielectric->HasMaterialValue() );
+}
+
+
 BOOST_AUTO_TEST_CASE( LegacyModuleFileImports )
 {
     const std::string  fpPath = KI_TEST::GetPcbnewTestDataDir() + "legacy_module/Crystal_SMD_HC49-US.kicad_mod";
@@ -1105,6 +1300,151 @@ BOOST_AUTO_TEST_CASE( LegacyModuleFileImports )
     wxString           name;
 
     BOOST_CHECK( kicadPlugin.ImportFootprint( fpPath, name ) != nullptr );
+}
+
+
+/**
+ * A pad that carries more than one (net ...) field must resolve each one on its own. The parser
+ * kept the "netcode resolved" flag from the first field, so an unknown netcode in a later field
+ * went to a board lookup that is not null checked, and that crashed.
+ *
+ * Regression test for https://gitlab.com/kicad/code/kicad/-/issues/25820
+ */
+BOOST_AUTO_TEST_CASE( Issue25820_PadRepeatedNetAssignment )
+{
+    const wxString input = R"((kicad_pcb (version 20241229) (generator "pcbnew")
+        (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (setup (pad_to_mask_clearance 0))
+        (net 0 "") (net 1 "known")
+        (footprint "net-test" (layer "F.Cu") (at 10 10)
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")
+                (net 1 "known") (net 99 "new"))
+            (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu")
+                (net 99 "new")))))";
+
+    std::unique_ptr<BOARD_ITEM> item;
+
+    BOOST_REQUIRE_NO_THROW( item.reset( kicadPlugin.Parse( input ) ) );
+
+    BOARD* board = dynamic_cast<BOARD*>( item.get() );
+
+    BOOST_REQUIRE( board );
+    BOOST_REQUIRE_EQUAL( board->Footprints().size(), 1u );
+
+    FOOTPRINT* footprint = board->Footprints().front();
+    PAD*       first = footprint->FindPadByNumber( wxS( "1" ) );
+    PAD*       second = footprint->FindPadByNumber( wxS( "2" ) );
+
+    BOOST_REQUIRE( first );
+    BOOST_REQUIRE( second );
+
+    // The last field wins, and it names the same net as the pad that declares it alone
+    BOOST_CHECK_EQUAL( first->GetNetname(), wxS( "new" ) );
+    BOOST_CHECK_EQUAL( first->GetNetCode(), second->GetNetCode() );
+}
+
+
+// A closed polygon with a repeated first vertex must load as normalized
+BOOST_AUTO_TEST_CASE( ClosedPolygonRepeatedClosingPointIsNormalized )
+{
+    const wxString path = KI_TEST::GetPcbnewTestDataDir() + "issue25889/issue25889.kicad_pcb";
+
+    std::unique_ptr<BOARD> board = kicadPlugin.LoadBoard( path );
+
+    BOOST_REQUIRE( board );
+    BOOST_REQUIRE_EQUAL( board->Footprints().size(), 1u );
+
+    auto checkPoly =
+            []( const SHAPE_POLY_SET& aPoly )
+            {
+                BOOST_CHECK_EQUAL( aPoly.TotalVertices(), 3 );
+                BOOST_CHECK_EQUAL( aPoly.OutlineCount(), 1 );
+                BOOST_CHECK( aPoly.COutline( 0 ).IsClosed() );
+            };
+
+    PCB_SHAPE* fpPoly = nullptr;
+
+    for( BOARD_ITEM* graphic : board->Footprints().front()->GraphicalItems() )
+    {
+        if( graphic->Type() == PCB_SHAPE_T
+            && static_cast<PCB_SHAPE*>( graphic )->GetShape() == SHAPE_T::POLY )
+        {
+            fpPoly = static_cast<PCB_SHAPE*>( graphic );
+        }
+    }
+
+    BOOST_REQUIRE( fpPoly );
+    checkPoly( fpPoly->GetPolyShape() );
+    checkPoly( fpPoly->GetLibPoly() );
+
+    PCB_SHAPE* boardPoly = nullptr;
+
+    for( BOARD_ITEM* drawing : board->Drawings() )
+    {
+        if( drawing->Type() == PCB_SHAPE_T
+            && static_cast<PCB_SHAPE*>( drawing )->GetShape() == SHAPE_T::POLY )
+        {
+            boardPoly = static_cast<PCB_SHAPE*>( drawing );
+        }
+    }
+
+    BOOST_REQUIRE( boardPoly );
+    checkPoly( boardPoly->GetPolyShape() );
+
+    PCB_TEXTBOX* textbox = nullptr;
+
+    for( BOARD_ITEM* drawing : board->Drawings() )
+    {
+        if( drawing->Type() == PCB_TEXTBOX_T )
+            textbox = static_cast<PCB_TEXTBOX*>( drawing );
+    }
+
+    BOOST_REQUIRE( textbox );
+    BOOST_CHECK_EQUAL( textbox->GetPolyShape().TotalVertices(), 3 );
+    BOOST_CHECK( textbox->GetPolyShape().COutline( 0 ).IsClosed() );
+
+    BOOST_REQUIRE_EQUAL( board->Zones().size(), 1u );
+
+    const SHAPE_POLY_SET& fill = *board->Zones().front()->GetFilledPolysList( F_Cu );
+
+    BOOST_CHECK_EQUAL( fill.TotalVertices(), 3 );
+    BOOST_CHECK( fill.COutline( 0 ).IsClosed() );
+
+    // Moving one corner onto another leaves A B A, which must survive a second save
+    boardPoly->GetPolyShape().SetVertex( 2, boardPoly->GetPolyShape().CVertex( 0 ) );
+
+    KI_TEST::SCOPED_TEMP_DIR dir( wxS( "closed_poly" ) );
+    const wxString           savePath = ( dir.Path() / "collapsed.kicad_pcb" ).string();
+    const KIID               uuid = boardPoly->m_Uuid;
+
+    for( int ii = 0; ii < 2; ++ii )
+    {
+        kicadPlugin.SaveBoard( savePath, *board );
+        board = kicadPlugin.LoadBoard( savePath );
+        BOOST_REQUIRE( board );
+    }
+
+    BOOST_CHECK( board->ResolveItem( uuid, true ) );
+}
+
+
+// The first failed load caches the missing library, so the second save must still throw
+BOOST_AUTO_TEST_CASE( HeadlessSaveToMissingLibraryThrows )
+{
+    KI_TEST::SCOPED_TEMP_DIR temp( wxS( "fp_missing_lib" ) );
+    const wxString           libPath = wxString::FromUTF8( ( temp.Path() / "missing.pretty" ).string() );
+
+    std::filesystem::path source = std::filesystem::path( KI_TEST::GetTestDataRootDir() ) / "libraries"
+                                   / "Resistor_SMD.pretty" / "R_0402_1005Metric.kicad_mod";
+
+    wxString                    name;
+    std::unique_ptr<FOOTPRINT>  footprint = kicadPlugin.ImportFootprint( wxString( source.string() ), name );
+    std::map<std::string, UTF8> props{ { "skip_cache_validation", "" } };
+
+    BOOST_REQUIRE( footprint );
+    BOOST_CHECK_THROW( kicadPlugin.FootprintSave( libPath, footprint.get(), &props ), IO_ERROR );
+    BOOST_CHECK_THROW( kicadPlugin.FootprintSave( libPath, footprint.get(), &props ), IO_ERROR );
 }
 
 

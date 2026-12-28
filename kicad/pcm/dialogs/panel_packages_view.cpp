@@ -35,6 +35,7 @@
 #include <wx/filedlg.h>
 #include <wx/font.h>
 #include <wx/tokenzr.h>
+#include <wx/wupdlock.h>
 
 
 #define GRID_CELL_MARGIN 4
@@ -120,6 +121,7 @@ void PANEL_PACKAGES_VIEW::ClearData()
 
     m_currentSelected = nullptr;
     m_updateablePackages.clear();
+    m_deferredPackages.clear();
     m_packagePanels.clear();
     m_packageInitialOrder.clear();
     m_packageListWindow->GetSizer()->Clear( true ); // Delete panels
@@ -133,6 +135,28 @@ void PANEL_PACKAGES_VIEW::SetData( const std::vector<PACKAGE_VIEW_DATA>& aPackag
     ClearData();
 
     for( const PACKAGE_VIEW_DATA& data : aPackageData )
+    {
+        m_deferredPackages.push_back( data );
+
+        if( data.state == PPS_UPDATE_AVAILABLE && !data.pinned )
+            m_updateablePackages.insert( data.package.identifier );
+    }
+
+    updateCommonState();
+}
+
+
+void PANEL_PACKAGES_VIEW::ShowPackages()
+{
+    if( m_deferredPackages.empty() )
+        return;
+
+    wxWindowUpdateLocker           updateLock( this );
+    std::vector<PACKAGE_VIEW_DATA> packages;
+
+    packages.swap( m_deferredPackages );
+
+    for( const PACKAGE_VIEW_DATA& data : packages )
     {
         PANEL_PACKAGE* package_panel = new PANEL_PACKAGE( m_packageListWindow, m_actionCallback,
                                                           m_pinCallback, data );
@@ -152,13 +176,9 @@ void PANEL_PACKAGES_VIEW::SetData( const std::vector<PACKAGE_VIEW_DATA>& aPackag
 
         m_packagePanels.insert( { data.package.identifier, package_panel } );
         m_packageInitialOrder.push_back( data.package.identifier );
-
-        if( data.state == PPS_UPDATE_AVAILABLE && !data.pinned )
-            m_updateablePackages.insert( data.package.identifier );
     }
 
     updatePackageList();
-    updateCommonState();
 }
 
 
@@ -474,14 +494,28 @@ void PANEL_PACKAGES_VIEW::SetPackageState( const wxString& aPackageId, const PCM
             wxMouseEvent dummy;
             m_currentSelected->OnClick( dummy );
         }
-
-        if( aState == PPS_UPDATE_AVAILABLE && !aPinned )
-            m_updateablePackages.insert( aPackageId );
-        else
-            m_updateablePackages.erase( aPackageId );
-
-        updateCommonState();
     }
+    else
+    {
+        auto deferredIt = std::find_if( m_deferredPackages.begin(), m_deferredPackages.end(),
+                                        [&]( const PACKAGE_VIEW_DATA& aData )
+                                        {
+                                            return aData.package.identifier == aPackageId;
+                                        } );
+
+        if( deferredIt == m_deferredPackages.end() )
+            return;
+
+        deferredIt->state = aState;
+        deferredIt->pinned = aPinned;
+    }
+
+    if( aState == PPS_UPDATE_AVAILABLE && !aPinned )
+        m_updateablePackages.insert( aPackageId );
+    else
+        m_updateablePackages.erase( aPackageId );
+
+    updateCommonState();
 }
 
 
@@ -543,6 +577,12 @@ void PANEL_PACKAGES_VIEW::OnDownloadVersionClicked( wxCommandEvent& event )
 
     std::ofstream output( path.ToUTF8(), std::ios_base::binary );
 
+    if( !output.is_open() )
+    {
+        wxLogError( _( "Could not write to '%s'." ), path );
+        return;
+    }
+
     WX_PROGRESS_REPORTER reporter( this, _( "Download Package" ), 1, PR_CAN_ABORT );
 
     bool success = m_pcm->DownloadToStream( url, &output, &reporter, 0 );
@@ -563,7 +603,7 @@ void PANEL_PACKAGES_VIEW::OnDownloadVersionClicked( wxCommandEvent& event )
                                              "does not match. Are you sure you want to keep this file?" ),
                                           _( "Keep downloaded file" ), wxICON_EXCLAMATION | wxYES_NO,
                                           wxGetTopLevelParent( this ) )
-                                == wxNO )
+                                != wxYES )
             {
                 wxRemoveFile( path );
             }
@@ -614,7 +654,7 @@ void PANEL_PACKAGES_VIEW::OnVersionActionClicked( wxCommandEvent& event )
         && wxMessageBox( _( "This package version is incompatible with your KiCad version or "
                             "platform. Are you sure you want to install it anyway?" ),
                          _( "Install package" ), wxICON_EXCLAMATION | wxYES_NO, wxGetTopLevelParent( this ) )
-                   == wxNO )
+                   != wxYES )
     {
         return;
     }
@@ -684,9 +724,11 @@ void PANEL_PACKAGES_VIEW::updatePackageList()
     {
         PANEL_PACKAGE* panel = m_packagePanels[m_packageInitialOrder[pair.second]];
 
+        // Hidden panels stay in the sizer because ClearData() deletes panels through it
+        sizer->Add( panel, 0, wxEXPAND );
+
         if( pair.first > 0 )
         {
-            sizer->Add( panel, 0, wxEXPAND );
             panel->Show();
 
             if( !m_currentSelected )

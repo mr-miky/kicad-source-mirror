@@ -125,15 +125,16 @@ protected:
 
 
 DIALOG_MDW_DESIGN_RELEASE::DIALOG_MDW_DESIGN_RELEASE( EDA_BASE_FRAME* aFrame, GIT_COMMIT_PANE* aPane, PROJECT& aProject,
-                                                      std::shared_ptr<MDW_SOURCE>   aSource,
-                                                      std::vector<MDW_PLACED_INPUT> aInputs ) :
+                                                      std::shared_ptr<MDW_SOURCE>  aSource,
+                                                      const MDW_DESIGN_PARTS_READ& aRead ) :
         DIALOG_MDW_DESIGN_RELEASE_BASE( aFrame ),
         m_frame( aFrame ),
         m_pane( aPane ),
         m_project( aProject ),
         m_source( std::move( aSource ) ),
-        m_parts( MdwGroupPlacedParts( aInputs ) ),
-        m_savedAt( MdwDesignWriteTimes( aProject ) ),
+        m_parts( MdwGroupPlacedParts( aRead.inputs ) ),
+        m_files( aRead.files ),
+        m_savedAt( aRead.savedAt ),
         m_pollTimer( this )
 {
     // A source without reviews gets no row at all, never a disabled one
@@ -271,7 +272,7 @@ void DIALOG_MDW_DESIGN_RELEASE::onConnectionChanged()
                                    []( const MDW_BASELINE_CHECK& aCheck )
                                    {
                                        return std::find( aCheck.facts.statuses.begin(), aCheck.facts.statuses.end(),
-                                                         kiapi::mdw::PPS_UNVERIFIED )
+                                                         kicad::mdw::PPS_UNVERIFIED )
                                               != aCheck.facts.statuses.end();
                                    } );
 
@@ -381,9 +382,10 @@ void DIALOG_MDW_DESIGN_RELEASE::startCheck()
                                        {
                                            if( !aCheckResult.IsOk() )
                                            {
-                                               // The commit that makes a revision does not need the parts checked
-                                               if( !revised )
-                                                   showReadiness( MDW_BASELINE_HOLD::NONE, wxEmptyString );
+                                               // The commit that makes a revision does not need the parts checked,
+                                               // but a malformed verdict may be a hold the commit must not skip
+                                               if( !revised && aCheckResult.error != MDW_ERROR_CODE::PROTOCOL )
+                                                   showReadiness( MDW_BASELINE_VERDICT() );
 
                                                setLine( m_summary,
                                                         wxString::Format( _( "Could not check the placed parts: %s" ),
@@ -392,11 +394,11 @@ void DIALOG_MDW_DESIGN_RELEASE::startCheck()
                                            }
 
                                            m_parts = aCheck.parts;
-                                           m_checks = aCheck.checks;
+                                           m_checks = aCheck.verdict.checks;
                                            m_checked = true;
 
                                            fill();
-                                           showReadiness( aCheck.hold, aCheck.holder );
+                                           showReadiness( aCheck.verdict );
 
                                            if( revised )
                                                startEcoCheck();
@@ -408,10 +410,10 @@ void DIALOG_MDW_DESIGN_RELEASE::startCheck()
 }
 
 
-void DIALOG_MDW_DESIGN_RELEASE::showReadiness( MDW_BASELINE_HOLD aHold, const wxString& aHolder )
+void DIALOG_MDW_DESIGN_RELEASE::showReadiness( const MDW_BASELINE_VERDICT& aVerdict )
 {
     // The source's hold is the one its release refuses on, so the dialog never offers a release it would refuse
-    m_readiness = MdwReleaseReadiness( DocumentEditorsDirty( m_frame->Kiway() ), m_state, aHold, aHolder,
+    m_readiness = MdwReleaseReadiness( DocumentEditorsDirty( m_frame->Kiway() ), m_state, aVerdict,
                                        m_source->Info().backend.checkin_model );
     updateControls();
 }
@@ -427,7 +429,7 @@ void DIALOG_MDW_DESIGN_RELEASE::startReviewCheck()
     setLine( m_reviewLine, _( "Review: checking..." ) );
     m_reviewLink->Hide();
     m_reviewOp = MdwListDesignReviews( m_source, m_projectRef,
-                                       [this]( const MDW_RESULT& aResult, const kiapi::mdw::ListReviewsReply& aList )
+                                       [this]( const MDW_RESULT& aResult, const kicad::mdw::ListReviewsReply& aList )
                                        {
                                            if( !aResult.IsOk() )
                                            {
@@ -471,7 +473,7 @@ void DIALOG_MDW_DESIGN_RELEASE::showReviewFailure( const MDW_RESULT& aResult )
 void DIALOG_MDW_DESIGN_RELEASE::showReviewGate()
 {
     // The line speaks for this design, so it names only reviews the gate could count
-    const std::vector<kiapi::mdw::Review> ofDesign = MdwReviewsOf( m_reviews, m_projectRef );
+    const std::vector<kicad::mdw::Review> ofDesign = MdwReviewsOf( m_reviews, m_projectRef );
 
     m_reviewGate = MdwReviewGate( m_reviews, m_projectRef, m_revisionId );
     wxString line = MdwReviewStatusLine( ofDesign, m_revisionId, m_source->Info().display_name );
@@ -514,7 +516,7 @@ void DIALOG_MDW_DESIGN_RELEASE::startEcoCheck()
                 }
                 else
                 {
-                    std::vector<kiapi::mdw::Eco> onDesign;
+                    std::vector<kicad::mdw::Eco> onDesign;
 
                     for( size_t index : m_ecos.design )
                         onDesign.push_back( m_ecos.ecos[index].eco );
@@ -568,8 +570,8 @@ void DIALOG_MDW_DESIGN_RELEASE::setLine( wxStaticText* aLine, const wxString& aT
     if( aLine == m_reviewLine && m_reviewLink->IsShown() )
         width -= m_reviewLink->GetSize().x + FromDIP( 10 );
 
-    // Wrap rather than clip or widen the dialog when a reason runs long
-    aLine->SetLabel( aText );
+    // Wrap rather than clip or widen the dialog when a reason runs long. A backend's "&" is text, not a mnemonic
+    aLine->SetLabelText( aText );
     aLine->Wrap( width );
     Layout();
 }
@@ -584,8 +586,10 @@ void DIALOG_MDW_DESIGN_RELEASE::showPending()
         if( entry.kind != MDW_PENDING_KIND::DESIGN_BASELINE )
             continue;
 
-        AccumulateDescription( waiting, entry.change.display_id.IsEmpty() ? entry.change.change_id
-                                                                          : entry.change.display_id );
+        // Both ids are the backend's and only shown here
+        AccumulateDescription( waiting, MdwScrubBackendText( entry.change.display_id.IsEmpty()
+                                                                     ? entry.change.change_id
+                                                                     : entry.change.display_id ) );
     }
 
     // Advisory, since the backend decides whether another release may start while one waits
@@ -783,7 +787,7 @@ void DIALOG_MDW_DESIGN_RELEASE::updateControls()
         const int parts = static_cast<int>( m_parts.size() );
         wxString  summary = wxString::Format( wxPLURAL( "Releasing revision %s with %d placed part.",
                                                         "Releasing revision %s with %d placed parts.", parts ),
-                                              m_revisionLabel, parts );
+                                              MdwScrubBackendText( m_revisionLabel ), parts );
 
         if( blocking )
         {
@@ -889,7 +893,7 @@ void DIALOG_MDW_DESIGN_RELEASE::recordException( const std::vector<long>& aRows 
 
     for( size_t index : offered )
     {
-        const kiapi::mdw::Eco& eco = ecos.ecos[index].eco;
+        const kicad::mdw::Eco& eco = ecos.ecos[index].eco;
         labels.Add( wxString::FromUTF8( eco.display_id() + "  " + eco.title() ) );
     }
 
@@ -998,8 +1002,7 @@ void DIALOG_MDW_DESIGN_RELEASE::reloadParts()
 
     m_stale = false;
 
-    std::vector<MDW_PLACED_INPUT>                      inputs;
-    const std::vector<std::filesystem::file_time_type> times = MdwDesignWriteTimes( m_project );
+    const std::vector<std::filesystem::file_time_type> times = MdwWriteTimes( m_files );
 
     // The list no longer matches the files, so nothing may be released from it until they are read
     m_checked = false;
@@ -1007,16 +1010,19 @@ void DIALOG_MDW_DESIGN_RELEASE::reloadParts()
     updateControls();
 
     // The saved files are what a release names, so the list follows them
-    if( wxString unread = MdwCollectPlacedParts( this, m_frame->Kiway(), m_project, inputs ); !unread.IsEmpty() )
+    MDW_DESIGN_PARTS_READ read = MdwCollectPlacedParts( this, m_frame->Kiway(), m_project );
+
+    if( !read.unread.IsEmpty() )
     {
         m_failedAt = times;
-        setLine( m_summary, unread );
-        DisplayErrorMessage( this, unread );
+        setLine( m_summary, read.unread );
+        DisplayErrorMessage( this, read.unread );
         return;
     }
 
-    m_savedAt = times;
-    setParts( inputs );
+    m_files = std::move( read.files );
+    m_savedAt = std::move( read.savedAt );
+    setParts( read.inputs );
     startCheck();
 }
 
@@ -1027,7 +1033,7 @@ void DIALOG_MDW_DESIGN_RELEASE::recheckIfChanged( bool aActivated )
     if( m_busy || m_committing || m_prompting || m_reading )
         return;
 
-    const std::vector<std::filesystem::file_time_type> times = MdwDesignWriteTimes( m_project );
+    const std::vector<std::filesystem::file_time_type> times = MdwWriteTimes( m_files );
 
     if( times != m_savedAt )
     {
@@ -1127,10 +1133,19 @@ void DIALOG_MDW_DESIGN_RELEASE::release()
                     return;
                 }
 
+                // The poll waits while busy, so a save during the check is caught here
+                if( MdwWriteTimes( m_files ) != m_savedAt )
+                {
+                    m_busy = false;
+                    recheckIfChanged( false );
+                    updateControls();
+                    return;
+                }
+
                 m_parts = aCheck.parts;
-                m_checks = aCheck.checks;
+                m_checks = aCheck.verdict.checks;
                 fill();
-                showReadiness( aCheck.hold, aCheck.holder );
+                showReadiness( aCheck.verdict );
 
                 bool worse = m_checks.size() != shown.size();
 
@@ -1182,17 +1197,17 @@ void DIALOG_MDW_DESIGN_RELEASE::createBaseline()
                 if( aChange.outcome == MDW_CHANGE_OUTCOME::PENDING )
                 {
                     const MDW_PENDING_CHANGE& pending = aChange.pending;
-                    wxString                  detail = pending.reason;
+                    wxString                  detail = MdwScrubBackendText( pending.reason );
 
                     if( !pending.url.IsEmpty() )
-                        detail << wxS( "\n" ) << pending.url;
+                        detail << wxS( "\n" ) << MdwScrubBackendText( pending.url );
 
                     DisplayInfoMessage( this,
                                         pending.display_id.IsEmpty()
                                                 ? wxString( _( "The release is waiting for approval." ) )
                                                 : wxString::Format( _( "The release is waiting for approval "
                                                                        "in %s." ),
-                                                                    pending.display_id ),
+                                                                    MdwScrubBackendText( pending.display_id ) ),
                                         detail );
                 }
                 else
@@ -1226,16 +1241,16 @@ void ShowDesignRelease( EDA_BASE_FRAME* aFrame, GIT_COMMIT_PANE* aPane )
         return;
     }
 
-    std::vector<MDW_PLACED_INPUT> inputs;
+    MDW_DESIGN_PARTS_READ read = MdwCollectPlacedParts( aFrame, aFrame->Kiway(), project );
 
-    if( wxString unread = MdwCollectPlacedParts( aFrame, aFrame->Kiway(), project, inputs ); !unread.IsEmpty() )
+    if( !read.unread.IsEmpty() )
     {
-        DisplayErrorMessage( aFrame, unread );
+        DisplayErrorMessage( aFrame, read.unread );
         return;
     }
 
     // Quasi-modal keeps the project open under the dialog while the editors stay free to change the design
-    DIALOG_MDW_DESIGN_RELEASE dlg( aFrame, aPane, project, source, std::move( inputs ) );
+    DIALOG_MDW_DESIGN_RELEASE dlg( aFrame, aPane, project, source, read );
     int                       result = dlg.ShowQuasiModal();
 
     if( result == ID_CHECK_IN && aPane )

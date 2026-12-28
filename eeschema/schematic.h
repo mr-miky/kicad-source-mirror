@@ -52,6 +52,7 @@ class PROJECT;
 class SCH_COMMIT;
 class SCH_LINE;
 class SCH_SCREEN;
+class SCH_SCREENS;
 class SCH_SHEET;
 class SCH_SHEET_LIST;
 class SCH_GLOBALLABEL;
@@ -177,10 +178,17 @@ public:
 
     const IMPORT_NET_MAP* GetImportNetMap() const
     {
-        return m_importNetMap ? &*m_importNetMap : nullptr;
+        return m_importNetMap.has_value() ? &m_importNetMap.value() : nullptr;
     }
 
     void SetImportNetMap( IMPORT_NET_MAP aMap ) { m_importNetMap = std::move( aMap ); }
+
+    const std::map<wxString, wxString>* GetImportSheetMap() const
+    {
+        return m_importSheetMap.has_value() ? &m_importSheetMap.value() : nullptr;
+    }
+
+    void SetImportSheetMap( std::map<wxString, wxString> aMap ) { m_importSheetMap = std::move( aMap ); }
 
     /// Return a reference to the project this schematic is part of
     PROJECT& Project() const { return *m_project; }
@@ -314,6 +322,9 @@ public:
     /// The file loaded for a listed top-level sheet. A legacy project reads it under the legacy extension.
     static wxFileName TopLevelSheetFile( const TOP_LEVEL_SHEET_INFO& aSheet, const wxString& aProjectPath,
                                          bool aLegacy );
+
+    /// The listed top-level sheets this schematic did not load.
+    std::vector<TOP_LEVEL_SHEET_INFO> UnresolvedTopLevelSheets() const;
 
     /**
      * Check if a UUID names one of this schematic's top level sheets.
@@ -565,6 +576,12 @@ public:
     int FixupJunctionsAfterImport( const std::function<void( SCH_LINE*, SCH_LINE* )>& aOnSplit = {} );
 
     /**
+     * Add junctions to the given screens only, for imports that are not rooted at this schematic.
+     */
+    int FixupJunctionsAfterImport( SCH_SCREENS& aScreens,
+                                   const std::function<void( SCH_LINE*, SCH_LINE* )>& aOnSplit = {} );
+
+    /**
      * Scan existing markers and record data from any that are Excluded.
      */
     void RecordERCExclusions();
@@ -755,7 +772,7 @@ public:
      * @param aVariantName is the name of the variant to remove.
      * @param aCommit is an optional SCH_COMMIT for undo/redo support.
      */
-    void DeleteVariant( const wxString& aVariantName, SCH_COMMIT* aCommit );
+    void DeleteVariant( wxString aVariantName, SCH_COMMIT* aCommit );
 
     void AddVariant( const wxString& aVariantName );
 
@@ -768,7 +785,7 @@ public:
      * @param aNewName is the new name for the variant.
      * @param aCommit is an optional SCH_COMMIT for undo/redo support.
      */
-    void RenameVariant( const wxString& aOldName, const wxString& aNewName, SCH_COMMIT* aCommit );
+    void RenameVariant( wxString aOldName, wxString aNewName, SCH_COMMIT* aCommit );
 
     /**
      * Copy a variant from @a aSourceVariant to @a aNewVariant.
@@ -821,7 +838,7 @@ public:
      * deleted with it.  This is primarily used internally and by the undo code.)
      * @param aVariantName
      */
-    void DeleteVariantDefinition( const wxString& aVariantName );
+    void DeleteVariantDefinition( wxString aVariantName );
 
     /**
      * Take the variant list from the project file again after it was reread.  Variants the
@@ -871,14 +888,16 @@ private:
     void ensureCurrentSheetIsTopLevel();
     void rebuildHierarchyState( bool aResetConnectionGraph );
 
-    PROJECT* m_project;
-    std::optional<IMPORT_NET_MAP> m_importNetMap;
+private:
+    PROJECT*                                    m_project;
+    std::optional<IMPORT_NET_MAP>               m_importNetMap;
+    std::optional<std::map<wxString, wxString>> m_importSheetMap;
 
     /// Sentinel whose expiry signals to LOCAL_HISTORY that this schematic has been destroyed.
-    std::shared_ptr<void> m_historyLifetime = std::make_shared<char>();
+    std::shared_ptr<void>   m_historyLifetime = std::make_shared<char>();
 
     /// The virtual root sheet (has no screen, contains all top-level sheets)
-    SCH_SHEET* m_rootSheet;
+    SCH_SHEET*              m_rootSheet;
 
     /// List of top-level sheets (direct children of virtual root)
     std::vector<SCH_SHEET*> m_topLevelSheets;
@@ -890,14 +909,14 @@ private:
      * want to know the current sheet.  Potentially this can be moved back to the UI code once
      * the only places that want to know it are UI-related.
      */
-    SCH_SHEET_PATH* m_currentSheet;
+    SCH_SHEET_PATH*         m_currentSheet;
 
     /// Hold and calculate connectivity information of this schematic.
-    CONNECTION_GRAPH* m_connectionGraph;
-    std::unique_ptr<SCH_CONNECTIVITY::FACADE> m_connectivity;
+    CONNECTION_GRAPH*                                   m_connectionGraph;
+    std::unique_ptr<SCH_CONNECTIVITY::FACADE>           m_connectivity;
     std::unique_ptr<SCH_CONNECTIVITY::NETCHAIN_MANAGER> m_netChains;
 
-    wxString m_highlightedNetChain;
+    wxString                                            m_highlightedNetChain;
 
     /**
      * Holds a map of labels to the page sequence (virtual page number) that they appear on.

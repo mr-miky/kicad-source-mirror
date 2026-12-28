@@ -36,6 +36,7 @@ class FIELDS_TABLE_DATA_MODEL_BASE;
 class JOB_EXPORT_BOM;
 class VIEW_CONTROLS_GRID_DATA_MODEL;
 class wxGridCellEditor;
+class GRID_CELL_URL_EDITOR;
 
 
 class DIALOG_FIELDS_TABLE;
@@ -74,6 +75,8 @@ public:
                          FIELDS_TABLE_BOM_SETTINGS& aBomSettings, JOB_EXPORT_BOM* aJob );
     ~DIALOG_FIELDS_TABLE() override;
 
+    wxString resolveCellUri( int aRow, int aCol, const wxString& aUri );
+
     void ShowEditTab();
     void ShowExportTab();
     void ShowHideColumn( int aCol, bool aShow );
@@ -109,11 +112,15 @@ protected:
     /// Return the explicitly selected grid rows, or the cursor row if the selection is empty.
     std::set<int> GetSelectedGridRows() const;
 
-    /// Save the grid selection by stable item identity so it can survive a row rebuild.
-    std::set<KIID_PATH> SaveGridSelection();
+    struct GRID_STATE
+    {
+        std::set<KIID_PATH> selectedItems;
+        std::set<KIID_PATH> expandedItems;
+    };
 
-    /// Restore a selection previously returned by SaveGridSelection().
-    void                RestoreGridSelection( const std::set<KIID_PATH>& aItemKeys );
+    /// Remember selections and expanded groups by item identity across a row rebuild.
+    GRID_STATE SaveGridState();
+    void       RestoreGridState( const GRID_STATE& aState );
 
     void AddField( const wxString& aFieldName, const wxString& aLabelValue, bool aShow, bool aGroupBy,
                    bool aAddedByUser = false );
@@ -143,12 +150,13 @@ protected:
 
     virtual wxGridCellEditor* createReferenceEditor();
     virtual wxGridCellEditor* createFootprintEditor();
-    virtual wxGridCellEditor* createDatasheetEditor() = 0;
+    virtual GRID_CELL_URL_EDITOR* createDatasheetEditor() = 0;
     virtual void              onBomSettingsChanged();
 
     // Set bitmap and tooltip according to left panel visibility
     void setSideBarButtonLook( bool aIsLeftPanelCollapsed );
 
+    void refreshAfterCellEdit();
     void OnTableValueChanged( wxGridEvent& event ) override;
     void OnTableColSize( wxGridSizeEvent& event ) override;
     void OnTableLabelClick( wxGridEvent& event ) override;
@@ -172,7 +180,6 @@ protected:
 
     void OnPageChanged( wxNotebookEvent& aEvent ) override;
     void OnPreviewRefresh( wxCommandEvent& aEvent ) override;
-    void OnOutputFileBrowseClicked( wxCommandEvent& aEvent ) override;
     void OnExport( wxCommandEvent& aEvent ) override;
     void OnSidebarToggle( wxCommandEvent& event ) override;
 
@@ -206,6 +213,7 @@ protected:
 protected:
     FIELDS_TABLE_SETTINGS&     m_cfgDialogSettings;
     FIELDS_TABLE_BOM_SETTINGS& m_cfgBomSettings;
+    bool                       m_filterRefreshPending = false;
     JOB_EXPORT_BOM*            m_job;
 
     VIEW_CONTROLS_GRID_DATA_MODEL* m_viewControlsDataModel = nullptr;

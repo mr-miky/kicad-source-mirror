@@ -113,13 +113,21 @@ public:
      */
     void ClearCachedBoard();
 
+    /**
+     * Run subsequent jobs against an already-open board instead of loading one from disk.
+     * Used by the headless API server so jobs see the open document's in-memory state.
+     */
+    void SetOpenBoard( BOARD* aBoard, TOOL_MANAGER* aToolManager );
+
 private:
     BOARD* getBoard( const wxString& aPath = wxEmptyString );
-    void refillFabZones( const JOB_EXPORT_PCB_FAB& aJob, BOARD* aBoard );
+    bool fillAllZones( TOOL_MANAGER* aToolManager );
+    bool refillFabZones( const JOB_EXPORT_PCB_FAB& aJob, BOARD* aBoard );
     LSEQ convertLayerArg( wxString& aLayerString, BOARD* aBoard ) const;
 
-    bool preparePlotLayers( JOB_EXPORT_PCB_PLOT* aJob, BOARD* aBoard, TOOL_MANAGER* aToolManager,
-                            LSEQ& aLayersToPlot );
+    /// @return a CLI exit code
+    int preparePlotLayers( JOB_EXPORT_PCB_PLOT* aJob, BOARD* aBoard, TOOL_MANAGER* aToolManager,
+                           LSEQ& aLayersToPlot );
     wxString resolvePlotOutputPath( JOB_EXPORT_PCB_PLOT* aJob, BOARD* aBoard,
                                    PLOT_FORMAT aFormat, bool aSingleOutput );
 
@@ -137,6 +145,9 @@ private:
 
     std::unique_ptr<BOARD> m_cliBoard;
     std::unique_ptr<TOOL_MANAGER> m_toolManager;
+
+    BOARD*        m_openBoard = nullptr;
+    TOOL_MANAGER* m_openToolManager = nullptr;
 };
 
 #endif

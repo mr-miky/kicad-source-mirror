@@ -20,6 +20,7 @@
 #ifndef PANEL_GIT_WORKSPACE_H
 #define PANEL_GIT_WORKSPACE_H
 
+#include <dialogs/git/mdw_design_parts.h>
 #include <dialogs/git/panel_git_workspace_base.h>
 #include <mdw/client/mdw_item.h>
 #include <dialogs/git/workspace_detail.h>
@@ -37,7 +38,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -126,13 +126,11 @@ private:
         wxString                     revisionId; ///< The revision the action names
     };
 
-    /// The parts the saved design placed when Find last read it, shown until Find or a save of its root files
+    /// The parts the saved design placed when Find last read it, shown until Find or a save of any file it read
     struct DESIGN_PARTS
     {
-        wxString                                     project; ///< The project's full name
-        std::vector<std::filesystem::file_time_type> savedAt; ///< MdwDesignWriteTimes() before the read
-        std::vector<MDW_PLACED_INPUT>                inputs;
-        wxString                                     unread; ///< Why the design could not be read, or empty
+        wxString              project; ///< The project's full name
+        MDW_DESIGN_PARTS_READ read;
     };
 
     std::shared_ptr<MDW_SESSION> session() const;
@@ -380,12 +378,12 @@ private:
     std::optional<std::set<WORKSPACE_TREE_KEY>> m_expanded;       ///< Folders open in the full tree, once seen
     bool                                  m_treeFiltered = false; ///< The tree shows search results
 
-    std::vector<kiapi::workspace::LifecycleTransition> m_transitions; ///< The selected item's, empty until read
+    std::vector<kicad::mdw::LifecycleTransition> m_transitions; ///< The selected item's, empty until read
     MDW_OP                                             m_transitionsOp;
     bool                                               m_transitionsReading = false; ///< m_transitionsOp runs
     MDW_OP                                             m_transitionOp;
     bool                                               m_transitionPending = false; ///< m_transitionOp runs
-    kiapi::workspace::Permission                       m_transitionPermission; ///< The selection's, unknown until read
+    kicad::mdw::Permission                       m_transitionPermission; ///< The selection's, unknown until read
     MDW_OP                                             m_permissionsOp;
     bool                                               m_permissionsReading = false; ///< m_permissionsOp runs
 

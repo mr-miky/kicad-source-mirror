@@ -27,6 +27,8 @@
 #include <tool/arc_draw_mode.h>
 #include <settings/grid_settings.h>
 
+enum class SELECTION_MODE : int;
+
 /**
  * Cross-probing behavior.
  */
@@ -272,8 +274,14 @@ public:
     /// Use custom toolbars
     bool m_CustomToolbars;
 
+    /// Action last shown by each toolbar group, keyed by the group's first action.
+    std::map<wxString, wxString> m_ToolbarGroupSelections;
+
     /// Construction sequence last used by the arc drawing tool in this application.
     ARC_DRAW_MODE m_ArcDrawMode;
+
+    /// Shape the selection box was last dragged out as in this application.
+    SELECTION_MODE m_SelectionMode;
 
 
     /// Local schema version for common app settings.

@@ -50,7 +50,6 @@
 #include <dialogs/dialog_paste_special.h>
 #include <dialogs/html_message_box.h>
 #include <pcb_dimension.h>
-#include <geometry/convex_hull.h>
 #include <geometry/shape_utils.h>
 #include <gal/graphics_abstraction_layer.h>
 #include <footprint.h>
@@ -69,6 +68,7 @@
 #include <pcb_drill_map.h>
 #include <pcb_table.h>
 #include <pcb_tablecell.h>
+#include <pcb_point.h>
 #include <pcb_track.h>
 #include <pcb_generator.h>
 #include <tools/pcb_edit_table_tool.h>
@@ -639,13 +639,7 @@ int PCB_CONTROL::LayerAlphaInc( const TOOL_EVENT& aEvent )
         settings->SetColor( currentLayer, currentColor );
         m_frame->GetCanvas()->UpdateColors();
 
-        KIGFX::VIEW* view = m_frame->GetCanvas()->GetView();
-        view->UpdateLayerColor( currentLayer );
-        view->UpdateLayerColor( GetNetnameLayer( currentLayer ) );
-
-        if( IsCopperLayer( currentLayer ) )
-            view->UpdateLayerColor( ZONE_LAYER_FOR( currentLayer ) );
-
+        m_frame->GetCanvas()->GetView()->UpdateBoardLayerColor( currentLayer );
         m_frame->GetCanvas()->ForceRefresh();
     }
     else
@@ -669,13 +663,7 @@ int PCB_CONTROL::LayerAlphaDec( const TOOL_EVENT& aEvent )
         settings->SetColor( currentLayer, currentColor );
         m_frame->GetCanvas()->UpdateColors();
 
-        KIGFX::VIEW* view = m_frame->GetCanvas()->GetView();
-        view->UpdateLayerColor( currentLayer );
-        view->UpdateLayerColor( GetNetnameLayer( currentLayer ) );
-
-        if( IsCopperLayer( currentLayer ) )
-            view->UpdateLayerColor( ZONE_LAYER_FOR( currentLayer ) );
-
+        m_frame->GetCanvas()->GetView()->UpdateBoardLayerColor( currentLayer );
         m_frame->GetCanvas()->ForceRefresh();
     }
     else
@@ -1090,6 +1078,76 @@ static void recordPastedItems( TOOL_MANAGER* aToolMgr, const std::vector<BOARD_I
 }
 
 
+/**
+ * Discard pasted drill maps that were placed on a layer which already has one, along with any
+ * pasted group that this leaves empty.
+ *
+ * @return true if nothing pasted is left to add
+ */
+static bool discardClashingDrillMaps( TOOL_MANAGER* aToolMgr, BOARD* aBoard, BOARD_COMMIT& aCommit )
+{
+    PCB_SELECTION_TOOL*      selTool = aToolMgr->GetTool<PCB_SELECTION_TOOL>();
+    LSET                     mapLayers;
+    std::vector<BOARD_ITEM*> clashingMaps;
+
+    for( const BOARD_ITEM* item : aBoard->Drawings() )
+    {
+        if( item->Type() == PCB_DRILL_MAP_T )
+            mapLayers.set( item->GetLayer() );
+    }
+
+    for( const auto& [item, changeType] : aCommit.StagedItems() )
+    {
+        if( item->Type() != PCB_DRILL_MAP_T || ( changeType & CHT_TYPE ) != CHT_ADD )
+            continue;
+
+        BOARD_ITEM* map = static_cast<BOARD_ITEM*>( item );
+
+        if( mapLayers.test( map->GetLayer() ) )
+            clashingMaps.push_back( map );
+        else
+            mapLayers.set( map->GetLayer() );
+    }
+
+    const auto discard =
+            [&]( BOARD_ITEM* aItem )
+            {
+                if( selTool->GetSelection().Contains( aItem ) )
+                    aToolMgr->RunAction<EDA_ITEM*>( ACTIONS::unselectItem, aItem );
+
+                aCommit.RemoveOrDiscard( aItem );
+            };
+
+    for( BOARD_ITEM* map : clashingMaps )
+    {
+        EDA_GROUP* parent = map->GetParentGroup();
+
+        discard( map );
+
+        // Nested empty groups are saved as dangling member references
+        while( parent && parent->AsEdaItem()->Type() == PCB_GROUP_T && parent->GetItems().empty()
+               && ( aCommit.GetStatus( parent->AsEdaItem() ) & CHT_TYPE ) == CHT_ADD )
+        {
+            PCB_GROUP* emptied = static_cast<PCB_GROUP*>( parent );
+
+            parent = emptied->GetParentGroup();
+            discard( emptied );
+        }
+    }
+
+    if( clashingMaps.empty() )
+        return false;
+
+    const std::vector<std::pair<EDA_ITEM*, int>> staged = aCommit.StagedItems();
+
+    return std::none_of( staged.begin(), staged.end(),
+                         []( const std::pair<EDA_ITEM*, int>& aEntry )
+                         {
+                             return ( aEntry.second & CHT_TYPE ) == CHT_ADD;
+                         } );
+}
+
+
 int PCB_CONTROL::Paste( const TOOL_EVENT& aEvent )
 {
     // The viewer frames cannot paste
@@ -1203,7 +1261,7 @@ int PCB_CONTROL::Paste( const TOOL_EVENT& aEvent )
             // If it wasn't content, then paste as a text object.
             if( clipText.size() > static_cast<size_t>( ADVANCED_CFG::GetCfg().m_MaxPastedTextLength ) )
             {
-                int result = IsOK( m_frame, _( "Pasting a long text text string may be very slow.  "
+                int result = IsOK( m_frame, _( "Pasting a long text string may be very slow.  "
                                                "Do you want to continue?" ) );
                 if( !result )
                     return 0;
@@ -1291,13 +1349,13 @@ int PCB_CONTROL::Paste( const TOOL_EVENT& aEvent )
                 case PCB_TEXTBOX_T:
                 case PCB_TABLE_T:
                 case PCB_SHAPE_T:
+                case PCB_REFERENCE_IMAGE_T:
                 case PCB_BARCODE_T:
                 case PCB_DIM_ALIGNED_T:
                 case PCB_DIM_CENTER_T:
                 case PCB_DIM_LEADER_T:
                 case PCB_DIM_ORTHOGONAL_T:
                 case PCB_DIM_RADIAL_T:
-                case PCB_POINT_T:
                     clipDrawItem->SetParent( editorFootprint );
                     pastedItems.push_back( clipDrawItem );
                     break;
@@ -1312,6 +1370,25 @@ int PCB_CONTROL::Paste( const TOOL_EVENT& aEvent )
                 }
             }
 
+            // PCB_SHAPE_T releases all of Drawings(), not just the shapes.
+            clipBoard->RemoveAll( { PCB_SHAPE_T } );
+
+            for( ZONE* clipZone : clipBoard->Zones() )
+            {
+                clipZone->SetParent( editorFootprint );
+                pastedItems.push_back( clipZone );
+            }
+
+            clipBoard->RemoveAll( { PCB_ZONE_T } );
+
+            for( PCB_POINT* point : clipBoard->Points() )
+            {
+                point->SetParent( editorFootprint );
+                pastedItems.push_back( point );
+            }
+
+            clipBoard->RemoveAll( { PCB_POINT_T } );
+
             // Board-scoped constraints ride along like the footprint-scoped ones above, so a
             // constrained sketch keeps its relations when pasted into a footprint.  The clipboard
             // only carries a constraint whose every member was copied, and placeBoardItems repoints
@@ -1322,9 +1399,7 @@ int PCB_CONTROL::Paste( const TOOL_EVENT& aEvent )
                 pastedItems.push_back( constraint );
             }
 
-            // NB: PCB_SHAPE_T actually removes everything in Drawings() (including PCB_TEXTs,
-            // PCB_TABLEs, PCB_BARCODEs, dimensions, etc.), not just PCB_SHAPEs.)
-            clipBoard->RemoveAll( { PCB_SHAPE_T, PCB_CONSTRAINT_T } );
+            clipBoard->RemoveAll( { PCB_CONSTRAINT_T } );
 
             clipBoard->Visit(
                     [&]( EDA_ITEM* item, void* testData )
@@ -1410,6 +1485,11 @@ int PCB_CONTROL::Paste( const TOOL_EVENT& aEvent )
         m_frame->DisplayToolMsg( _( "Invalid clipboard contents" ) );
         break;
     }
+
+    // After placement, which can flip a map onto another layer. A paste left with nothing to add
+    // is reverted, since pushing it would only clear redo
+    if( !cancelled && discardClashingDrillMaps( m_toolMgr, board(), commit ) )
+        cancelled = true;
 
     if( cancelled )
         commit.Revert();
@@ -1594,20 +1674,12 @@ int PCB_CONTROL::ApplyDesignBlockLayout( const TOOL_EVENT& aEvent )
 
     auto generateBoundingBox = []( const std::unordered_set<EDA_ITEM*>& aItems )
     {
-        std::vector<VECTOR2I> bbCorners;
-        bbCorners.reserve( aItems.size() * 4 );
+        std::vector<BOX2I> boxes;
 
         for( EDA_ITEM* item : aItems )
-        {
-            const BOX2I bb = item->GetBoundingBox().GetInflated( 100000 );
-            KIGEOM::CollectBoxCorners( bb, bbCorners );
-        }
+            boxes.push_back( item->GetBoundingBox().GetInflated( 100000 ) );
 
-        std::vector<VECTOR2I> hullVertices;
-        BuildConvexHull( hullVertices, bbCorners );
-
-        SHAPE_LINE_CHAIN hull( hullVertices );
-        return KIGEOM::RectifyPolygon( hull );
+        return KIGEOM::OrthogonalHull( boxes, 100000 );
     };
 
     // Apply the linked design block's layout to a single group. Returns with a
@@ -2038,6 +2110,24 @@ bool PCB_CONTROL::placeBoardItems( BOARD_COMMIT* aCommit, std::vector<BOARD_ITEM
                 idMap[oldUuid] = aItem->m_Uuid;
             };
 
+    // Zones are staged in the commit well after they are named, so the board alone cannot tell a
+    // copy apart from its siblings. Carry the names handed out in this batch alongside it.
+    std::set<wxString> claimedZoneNames;
+
+    auto zoneNameInUse = [&]( const wxString& aName )
+    {
+        if( claimedZoneNames.contains( aName ) )
+            return true;
+
+        for( const ZONE* zone : board()->Zones() )
+        {
+            if( zone->GetZoneName() == aName )
+                return true;
+        }
+
+        return false;
+    };
+
     for( BOARD_ITEM* item : aItems )
     {
         if( aIsNew )
@@ -2070,7 +2160,10 @@ bool PCB_CONTROL::placeBoardItems( BOARD_COMMIT* aCommit, std::vector<BOARD_ITEM
                 ZONE* zone = static_cast<ZONE*>( item );
 
                 if( !zone->GetZoneName().IsEmpty() )
-                    zone->SetZoneName( board()->GetUniqueZoneName( zone->GetZoneName() ) );
+                {
+                    zone->SetZoneName( BOARD::MakeUniqueZoneName( zone->GetZoneName(), zoneNameInUse ) );
+                    claimedZoneNames.insert( zone->GetZoneName() );
+                }
             }
         }
 
@@ -2150,7 +2243,11 @@ bool PCB_CONTROL::placeBoardItems( BOARD_COMMIT* aCommit, std::vector<BOARD_ITEM
         m_toolMgr->ProcessEvent( EVENTS::SelectedEvent );
 
         if( !aSkipMove )
+        {
+            PCB_SELECTION_TOOL::SCOPED_LOCK_FILTER_SUPPRESSION suppressLocks( selectionTool );
+
             return m_toolMgr->RunSynchronousAction( PCB_ACTIONS::move, aCommit );
+        }
     }
 
     // An empty selection cannot start interactive placement.
@@ -2209,6 +2306,7 @@ int PCB_CONTROL::AppendBoard( PCB_IO& pi, const wxString& fileName, DESIGN_BLOCK
     // Keep also the count of copper layers, to adjust if necessary
     int  initialCopperLayerCount = brd->GetCopperLayerCount();
     LSET initialEnabledLayers = brd->GetEnabledLayers();
+    LSET initialVisibleLayers = brd->GetVisibleLayers() & initialEnabledLayers;
     std::map<PCB_LAYER_ID, wxString> initialLayerNames;
 
     for( PCB_LAYER_ID layer : initialEnabledLayers )
@@ -2345,6 +2443,18 @@ int PCB_CONTROL::AppendBoard( PCB_IO& pi, const wxString& fileName, DESIGN_BLOCK
     enabledLayers |= initialEnabledLayers;
     brd->SetEnabledLayers( enabledLayers );
     brd->SetVisibleLayers( enabledLayers );
+
+    // The board only stores visibility, so the canvas would keep hiding layers the panel shows
+    canvas()->SyncLayersVisibility( brd );
+
+    if( initialVisibleLayers != enabledLayers )
+    {
+        // Pads and vias draw by the board's visible layers
+        const int flags = initialEnabledLayers != enabledLayers ? KIGFX::LAYERS : KIGFX::REPAINT;
+
+        view()->UpdateAllItemsConditionally( flags, &KIGFX::PCB_VIEW::DependsOnEnabledLayers );
+    }
+
     brd->GetDesignSettings().GetStackupDescriptor().SynchronizeWithBoard( &brd->GetDesignSettings() );
 
     if( brd->GetCopperLayerCount() != initialCopperLayerCount )
@@ -2355,6 +2465,10 @@ int PCB_CONTROL::AppendBoard( PCB_IO& pi, const wxString& fileName, DESIGN_BLOCK
                                             brd->GetCopperLayerCount() );
         infobar->ShowMessageFor( msg, 6000, wxICON_INFORMATION );
     }
+
+    // Refresh the UI for the updated board properties
+    editFrame->ReCreateLayerBox();
+    editFrame->GetAppearancePanel()->OnBoardChanged();
 
     int ret = 0;
 
@@ -2442,8 +2556,6 @@ int PCB_CONTROL::AppendBoard( PCB_IO& pi, const wxString& fileName, DESIGN_BLOCK
         ret = 1;
     }
 
-    // Refresh the UI for the updated board properties
-    editFrame->GetAppearancePanel()->OnBoardChanged();
     clearSkipStructOnExistingItems();
 
     return ret;
@@ -2712,7 +2824,8 @@ int PCB_CONTROL::UpdateMessagePanel( const TOOL_EVENT& aEvent )
             }
         }
 
-        if( a && b )
+        // A group has no layer of its own for an edge clearance check.
+        if( a && b && !selection.HasType( PCB_GROUP_T ) )
         {
             for( PCB_LAYER_ID edgeLayer : { Edge_Cuts, Margin } )
             {
@@ -2903,7 +3016,8 @@ int PCB_CONTROL::UpdateMessagePanel( const TOOL_EVENT& aEvent )
                         // Use dynamic_cast to include PCB_GENERATORs.
                         else if( PCB_GROUP* group = dynamic_cast<PCB_GROUP*>( aItem ) )
                         {
-                            group->RunOnChildren( accumulateTrackLength, RECURSE_MODE::RECURSE );
+                            // The visitor descends into nested groups itself
+                            group->RunOnChildren( accumulateTrackLength, RECURSE_MODE::NO_RECURSE );
                         }
                         else
                         {
@@ -2953,7 +3067,8 @@ int PCB_CONTROL::UpdateMessagePanel( const TOOL_EVENT& aEvent )
 
                         if( PCB_GROUP* group = dynamic_cast<PCB_GROUP*>( aItem ) )
                         {
-                            group->RunOnChildren( accumulateArea, RECURSE_MODE::RECURSE );
+                            // The visitor descends into nested groups itself
+                            group->RunOnChildren( accumulateArea, RECURSE_MODE::NO_RECURSE );
                             return;
                         }
 
@@ -3562,7 +3677,10 @@ int PCB_CONTROL::ExtractEmbedded3DModels( const TOOL_EVENT& aEvent )
 // clang-format off
 void PCB_CONTROL::setTransitions()
 {
-    Go( &PCB_CONTROL::AddLibrary,           ACTIONS::newLibrary.MakeEvent() );
+    // In the board editor, New Library belongs to the Design Blocks pane.
+    if( IsFootprintEditor() )
+        Go( &PCB_CONTROL::AddLibrary,       ACTIONS::newLibrary.MakeEvent() );
+
     Go( &PCB_CONTROL::AddLibrary,           ACTIONS::addLibrary.MakeEvent() );
     Go( &PCB_CONTROL::Print,                ACTIONS::print.MakeEvent() );
 
