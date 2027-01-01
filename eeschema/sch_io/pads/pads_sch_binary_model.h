@@ -506,6 +506,17 @@ struct MODEL_GATE_PIN
 };
 
 
+// Normalized legacy multipart units use the physical gate table of the V9
+// path. Visibility is unit-specific in the native PART.
+struct MODEL_LEGACY_UNIT_PRESENTATION
+{
+    bool pinNamesVisible = false;
+    bool pinNumbersVisible = false;
+
+    bool operator==( const MODEL_LEGACY_UNIT_PRESENTATION& ) const = default;
+};
+
+
 struct MODEL_GATE
 {
     GATE_ID                           id;
@@ -518,6 +529,7 @@ struct MODEL_GATE
     std::vector<DEFINITION_REFERENCE> decalGroupMembers;
     std::vector<MODEL_CONNECTOR_PIN>   connectorPins;
     std::vector<SOURCE_PROPERTY>      properties;
+    std::optional<MODEL_LEGACY_UNIT_PRESENTATION> legacyUnitPresentation;
 
     bool operator==( const MODEL_GATE& ) const = default;
 };
@@ -527,9 +539,25 @@ struct MODEL_SIGNAL_PIN
 {
     SOURCE_PROVENANCE source;
     SOURCE_STRING     number;
+    // Native default NET, not the instance's effective NET or a functional name.
     SOURCE_STRING     name;
+    std::optional<uint16_t> legacyPinWord;
+    std::optional<uint8_t> legacyParameter;
 
     bool operator==( const MODEL_SIGNAL_PIN& ) const = default;
+};
+
+
+struct MODEL_LEGACY_SIGNAL_OVERRIDE
+{
+    SOURCE_PROVENANCE source;
+    uint32_t          globalPart = 0;
+    uint16_t          pinWord = 0;
+    wxString          netName;
+    unsigned long     parameter = 0;
+    SOURCE_STRING     rawValue;
+
+    bool operator==( const MODEL_LEGACY_SIGNAL_OVERRIDE& ) const = default;
 };
 
 
@@ -542,6 +570,7 @@ struct MODEL_PART_TYPE
     std::vector<MODEL_FIELD>      fields;
     std::vector<SOURCE_PROPERTY>  properties;
     std::vector<MODEL_SIGNAL_PIN> signalPins;
+    std::vector<uint16_t> legacyOrdinaryPinWords;
 
     bool operator==( const MODEL_PART_TYPE& ) const = default;
 };
@@ -585,6 +614,8 @@ struct MODEL_PLACEMENT
     std::optional<SHEET_REFERENCE> childSheet;
 
     std::vector<PLACED_PIN_REFERENCE> pins;
+    std::vector<MODEL_LEGACY_SIGNAL_OVERRIDE> legacySignalOverrides;
+    bool                          legacySignalOverrideMalformed = false;
     uint32_t                      unit = 1;
     SOURCE_STRING                 reference;
 
@@ -829,6 +860,44 @@ struct PRESERVED_CONTROLLER_PAYLOAD
 };
 
 
+// One diagnostic candidate per physical component/pin, not per gate.
+// This is not a connection. A later builder must honor unresolvedReason and
+// must not treat a candidate NET name as an implicit power pin.
+struct MODEL_SIGNAL_ASSIGNMENT
+{
+    SOURCE_PROVENANCE       source;
+    // Global PART in V6/V7; component GROUP handle in V9/VD.
+    // A GROUP alone is not a proven physical component identity.
+    uint32_t                globalPart = 0;
+    wxString                number;
+    std::vector<PLACEMENT_ID> placements;
+    bool                    hasDefault = false;
+    std::vector<size_t>     outerRecords;
+    wxString                defaultNet;
+    wxString                overrideNet;
+    wxString                candidateNet;
+    std::optional<uint32_t> candidateGlobalNet;
+    wxString                unresolvedReason;
+
+    bool operator==( const MODEL_SIGNAL_ASSIGNMENT& ) const = default;
+};
+
+
+// Exact Outer11 records, including unowned and ambiguous records.  Raw flags
+// are retained; they are not yet interpreted as connection/override flags.
+struct MODEL_SIGNAL_NET_RECORD
+{
+    SOURCE_PROVENANCE source;
+    SOURCE_STRING number;
+    uint32_t globalNet = 0;
+    uint32_t flags = 0;
+    std::vector<uint32_t> groups;
+    std::vector<uint8_t> raw;
+
+    bool operator==( const MODEL_SIGNAL_NET_RECORD& ) const = default;
+};
+
+
 struct PADS_SCH_MODEL
 {
     uint16_t                                  version = 0;
@@ -840,6 +909,8 @@ struct PADS_SCH_MODEL
     std::vector<MODEL_PART_TYPE>              partTypes;
     std::vector<MODEL_PLACEMENT>              placements;
     std::vector<MODEL_NET>                    nets;
+    std::vector<MODEL_SIGNAL_ASSIGNMENT>      signalAssignments;
+    std::vector<MODEL_SIGNAL_NET_RECORD>      signalNetRecords;
     std::vector<MODEL_BUS>                    buses;
     std::vector<MODEL_LABEL>                  labels;
     std::vector<MODEL_JUNCTION>               junctions;

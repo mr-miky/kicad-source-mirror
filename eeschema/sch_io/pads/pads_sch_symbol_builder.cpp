@@ -1070,6 +1070,9 @@ LIB_SYMBOL* PADS_SCH_SYMBOL_BUILDER::BuildKiCadPowerSymbol( const std::string& a
 
     LIB_SYMBOL* sym = new LIB_SYMBOL( wxString::FromUTF8( aKiCadName ) );
     sym->SetGlobalPower();
+    sym->SetExcludedFromBOM( true );
+    sym->SetExcludedFromBoard( true );
+    sym->SetExcludedFromPosFiles( true );
     sym->SetShowPinNumbers( false );
     sym->SetShowPinNames( false );
 
