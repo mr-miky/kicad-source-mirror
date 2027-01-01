@@ -55,6 +55,20 @@ namespace
     }
 
 
+    // Shared binary PINDECAL style mapping, historically used by V9 and VD.
+    // PINIEB retains its special INPUT_LOW rendering in the common builder.
+    uint32_t pinDecalGraphicStyle( const wxString& aName )
+    {
+        const bool inverted = aName == wxS( "PINB" ) || aName == wxS( "PINORB" )
+                              || aName == wxS( "PCLKB" ) || aName == wxS( "PINIEB" );
+        // Clock aliases include PINCLK and CLOCK variants; inversion stays explicit.
+        const wxString name = aName.Upper();
+        const bool clock = name.Contains( wxS( "CLK" ) )
+                           || name.Contains( wxS( "CLOCK" ) );
+        return ( inverted ? 1U : 0U ) | ( clock ? 2U : 0U );
+    }
+
+
     constexpr size_t   OUTER_DIRECTORY_OFFSET = 0x20;
     constexpr size_t   OUTER_DESCRIPTOR_BYTES = 28;
     constexpr size_t   OUTER_USED_BYTES_OFFSET = 12;
@@ -2870,6 +2884,9 @@ namespace
     }
 
 
+    int64_t binaryOffPageBodyHeight( const MODEL_SYMBOL_DEFINITION& aDefinition );
+
+
     void materializeLegacyV6OffpageSpecials(
             const std::vector<uint8_t>& aBytes,
             const PADS_SCH_SDB& aSdb,
@@ -3410,6 +3427,11 @@ namespace
                     definition->name;
 
             label.symbolVariant = variant;
+
+            // Use the same native transverse CAEDECAL extent as V9/VD
+            // for fitting the KiCad global-label body.
+            if( kind == MODEL_LABEL_KIND::GLOBAL )
+                label.offpageBodyHeight = binaryOffPageBodyHeight( *definition );
 
             // Preserve the same semantic presentation used by
             // the V9 and VD OFFPAGE paths.
@@ -4382,6 +4404,10 @@ namespace
             aDefinition.fields.push_back( std::move( field ) );
         }
     }
+
+
+    static void resolveBinaryPinBodyLength( const MODEL_SYMBOL_DEFINITION& aSymbol,
+                                            MODEL_PIN_DEFINITION& aPin );
 
 
     LEGACY_V6_MODEL_COUNTS materializeLegacyV6Definitions(
@@ -5392,6 +5418,8 @@ namespace
 
                     definitionPin.decalName =
                             pinDecalDefinition.name;
+                    definitionPin.graphicStyle =
+                            pinDecalGraphicStyle( definitionPin.decalName.text );
 
                     unsigned quarterTurns = 0;
 
@@ -5484,19 +5512,10 @@ namespace
                     definitionPin.pinDecalGeometryResolved =
                             true;
 
-                    /*
-                     * The PINDECAL is the native PADS terminal geometry.
-                     *
-                     * Use its Walker-validated cached axial extent as the
-                     * primary SCH_PIN length.  Do not replace it with the
-                     * distance to whichever symbol-body primitive happens to
-                     * be hit by a ray.
-                     *
-                     * This preserves distinctions such as PIN/PINSHORT/
-                     * PINVRTS/PINB/PCLK directly from the source library.
-                     */
-                    definitionPin.length =
-                            fallbackLength;
+                    // Resolve all terminals against the native body, as in V9/VD.
+                    // Keep the PINDECAL length when no valid intersection exists.
+                    definitionPin.length = fallbackLength;
+                    resolveBinaryPinBodyLength( definition, definitionPin );
                 }
 
                 definition.pins.push_back(
@@ -10217,6 +10236,17 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
     return found;
 }
 
+
+static void resolveBinaryPinBodyLength( const MODEL_SYMBOL_DEFINITION& aSymbol,
+                                        MODEL_PIN_DEFINITION& aPin )
+{
+    // The existing PINDECAL length remains the fallback if no root is found.
+    double bodyRootDistance = 0.0;
+
+    if( binaryPinBodyRootDistance( aSymbol, aPin, bodyRootDistance ) )
+        aPin.length = static_cast<int64_t>( std::llround( bodyRootDistance ) );
+}
+
     void decodeUsedDecals( const std::vector<uint8_t>& aBytes, const PADS_IO::BINARY_CURSOR& aCursor,
                            const SHEET_CONTROLLERS& aControllers, const DEFINITION_LAYOUT& aLayout, size_t aSheetIndex,
                            const wxString&                              aSourceName,
@@ -10436,7 +10466,6 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                         pinDecal = aDefinitionsByRecord[definitionRecord];
                     }
 
-                    const wxString pinDecalName = pinDecal->name.text;
                     definitionPin.decalName = pinDecal->name;
 
                     int64_t      bestDistanceSquared = 0;
@@ -10485,15 +10514,7 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                         definitionPin.pinDecalLineStyle = bestLineStyle;
                         definitionPin.pinDecalGeometryResolved = true;
 
-                        // Prefer the actual terminal -> owning-symbol body root.
-                        // The pin-decal-derived length above remains the fallback.
-                        double bodyRootDistance = 0.0;
-
-                        if( binaryPinBodyRootDistance( *decal.definition, definitionPin, bodyRootDistance ) )
-                        {
-                            definitionPin.length =
-                                    static_cast<int64_t>( std::llround( bodyRootDistance ) );
-                        }
+                        resolveBinaryPinBodyLength( *decal.definition, definitionPin );
                     }
                     else
                     {
@@ -10503,10 +10524,7 @@ static bool binaryPinBodyRootDistance( const MODEL_SYMBOL_DEFINITION& aSymbol,
                         definitionPin.properties.push_back( std::move( lengthProperty ) );
                     }
 
-                    const bool inverted = pinDecalName == wxS( "PINB" ) || pinDecalName == wxS( "PINORB" )
-                                          || pinDecalName == wxS( "PCLKB" ) || pinDecalName == wxS( "PINIEB" );
-                    const bool clock = pinDecalName == wxS( "PCLK" ) || pinDecalName == wxS( "PCLKB" );
-                    definitionPin.graphicStyle = ( inverted ? 1U : 0U ) | ( clock ? 2U : 0U );
+                    definitionPin.graphicStyle = pinDecalGraphicStyle( definitionPin.decalName.text );
                 }
 
                 definitionPin.properties.push_back( sourceProperty(
@@ -18678,7 +18696,18 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
             if( mirror & 2 )
                 powerAngle = NormalizeAngle( 1800 - powerAngle );
 
-            label.symbolAngle = powerAngle;
+            // The V6/V7 native-decal path preserves the authored transform.
+            // V9 can now use that same path when its body is available.
+            // Keep the historical folded angle for a synthetic fallback.
+            if( definition->HasNativePowerGeometry() )
+            {
+                label.symbolAngle = NormalizeAngle( aCursor.U16At( offset + 26 ) );
+                label.offpageMirrorFlags = knownMirrorFlags;
+            }
+            else
+            {
+                label.symbolAngle = powerAngle;
+            }
         }
 
         label.properties.push_back( sourceProperty(
@@ -19015,7 +19044,17 @@ static LEGACY_V9_CONNECTIVITY_COUNTS decodeLegacyV9Connectivity(
         label->presentation.visible = true;
         label->presentation.height = netNameHeight;
         label->presentation.width = netNameWidth;
-        const uint16_t justification = aCursor.U16At( offset + 18 );
+        uint16_t justification = aCursor.U16At( offset + 18 );
+
+        if( label->kind == MODEL_LABEL_KIND::POWER || label->kind == MODEL_LABEL_KIND::GROUND )
+        {
+            const auto definition = std::ranges::find(
+                    aModel.definitions, label->definition.id, &MODEL_SYMBOL_DEFINITION::id );
+
+            if( definition != aModel.definitions.end() && definition->HasNativePowerGeometry() )
+                justification = rotatedFieldJustification( justification, label->textAngle );
+        }
+
         label->presentation.horizontalJustification = horizontalJustification( justification );
         label->presentation.verticalJustification = verticalJustification( justification );
         label->properties.push_back( sourceProperty(
@@ -19259,11 +19298,9 @@ static LEGACY_V9_FINAL_COUNTS decodeLegacyV9FinalDetails(
             pin.pinDecalLineStyle = bestLineStyle;
             pin.length = int64_t( std::llround( std::sqrt( double( bestDistanceSquared ) ) ) );
             pin.pinDecalGeometryResolved = true;
-            const wxString name = pinDefinition->name.text;
-            const bool inverted = name == wxS( "PINB" ) || name == wxS( "PINORB" )
-                    || name == wxS( "PCLKB" ) || name == wxS( "PINIEB" );
-            const bool clock = name == wxS( "PCLK" ) || name == wxS( "PCLKB" );
-            pin.graphicStyle = ( inverted ? 1U : 0U ) | ( clock ? 2U : 0U );
+            pin.graphicStyle = pinDecalGraphicStyle( pinDefinition->name.text );
+            // Match VD: prefer the actual owning-symbol attachment point.
+            resolveBinaryPinBodyLength( *definition, pin );
             ++counts.resolvedPinBodies;
         }
     }

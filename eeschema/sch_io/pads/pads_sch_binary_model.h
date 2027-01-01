@@ -475,6 +475,18 @@ struct MODEL_SYMBOL_DEFINITION
     std::vector<MODEL_FIELD>          fields;
     std::vector<SOURCE_PROPERTY>      properties;
 
+    // A native power body must contain drawable geometry, not only text.
+    bool HasNativePowerGeometry() const
+    {
+        for( const MODEL_GRAPHIC& graphic : graphics )
+        {
+            if( graphic.kind != MODEL_GRAPHIC_KIND::TEXT && graphic.points.size() >= 2 )
+                return true;
+        }
+
+        return false;
+    }
+
     bool operator==( const MODEL_SYMBOL_DEFINITION& ) const = default;
 };
 
@@ -769,7 +781,8 @@ struct MODEL_LABEL
     // owning its connection.  Do not infer hierarchy from rendered text.
     std::optional<uint32_t>      globalNetRecordIndex; ///< Owning OFFPAGE global-net record
 
-    int                          symbolAngle = 0; ///< OFFPAGE orientation after mirror
+    // Native power rotation, or synthetic orientation after mirror.
+    int                          symbolAngle = 0;
     int                          angle = 0;       ///< Connector orientation after its mirror
     int                          textAngle = 0;   ///< Net-name text angle
     uint8_t                      symbolVariant = 0xFF;

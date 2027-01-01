@@ -73,6 +73,7 @@
 #include <tuple>
 #include <utility>
 #include <wx/buffer.h>
+#include <wx/datetime.h>
 #include <wx/file.h>
 #include <wx/filename.h>
 #include <wx/image.h>
@@ -1004,8 +1005,9 @@ namespace
     }
 
 
-    // 23a: offline v0.4 calibration, minus_interchar, best_common_anchor.
-    // Candidate model for plain V6 definition text at angle zero only.
+    // 23b: offline v0.4 calibration, minus_interchar, best_common_anchor.
+    // Plain V6/V7/V9 definition text; horizontal and vertical right-reading.
+    // Other local angles retain the existing fallback until validated.
     // Offsets refer to the original justification, in KiCad Y-down space.
     // The PADS vertical metric is still a hypothesis; validate the renderer.
     bool alignLegacyEmbeddedStrokeParametric( SCH_TEXT& aText, const MODEL_GRAPHIC& aGraphic )
@@ -1013,7 +1015,11 @@ namespace
         const MODEL_TEXT_PRESENTATION& presentation = aGraphic.presentation;
         const wxString& content = aGraphic.text.text;
 
-        if( aGraphic.source.version != 0x0006 || aGraphic.angle != 0
+        const auto version = aGraphic.source.version;
+        const int angle = NormalizeAngle( aGraphic.angle );
+
+        if( ( version != 0x0006 && version != 0x0007 && version != 0x0009 )
+            || ( angle != 0 && angle != 900 )
             || hasSystemFace( presentation ) || presentation.height <= 0
             || presentation.underline || presentation.bold || presentation.italic
             || content.IsEmpty()
@@ -1067,14 +1073,21 @@ namespace
         const VECTOR2I centeredOffset = newstroke->GetAlignedDrawPosition(
                 content, VECTOR2I(), attributes, KIFONT::METRICS::Default() );
 
-        const VECTOR2I finalAnchor = nativeAnchor + correction + originalOffset - centeredOffset;
+        // GetAlignedDrawPosition returns an unrotated line offset. Rotate the
+        // entire anchor displacement, not just the calibration correction.
+        // KiCad Y-down: positive 90 degrees maps (x,y) to (y,-x).
+        const VECTOR2I localDisplacement = correction + originalOffset - centeredOffset;
+        const VECTOR2I displacement = angle == 900
+                ? VECTOR2I( localDisplacement.y, -localDisplacement.x )
+                : localDisplacement;
+        const VECTOR2I finalAnchor = nativeAnchor + displacement;
         aText.SetPosition( finalAnchor );
 
-        wxLogMessage( wxS( "PADS TEXT PARAMETRIC text=[%s] nativeAnchorIU=%d,%d "
+        wxLogMessage( wxS( "PADS TEXT PARAMETRIC V%04X angle=%d text=[%s] nativeAnchorIU=%d,%d "
                            "correctionIU=%d,%d originalOffsetIU=%d,%d centeredOffsetIU=%d,%d "
                            "finalAnchorIU=%d,%d sizeIU=%d,%d heightIU=%d penIU=%d justify=%d,%d" ),
-                      content.c_str(), nativeAnchor.x, nativeAnchor.y,
-                      correction.x, correction.y, originalOffset.x, originalOffset.y,
+                      static_cast<unsigned>( version ), angle, content.c_str(),
+                      nativeAnchor.x, nativeAnchor.y, correction.x, correction.y, originalOffset.x, originalOffset.y,
                       centeredOffset.x, centeredOffset.y, finalAnchor.x, finalAnchor.y,
                       size.x, size.y, nativeHeight, attributes.m_StrokeWidth,
                       static_cast<int>( presentation.horizontalJustification ),
@@ -1238,16 +1251,24 @@ namespace
     }
 
 
-    // A hidden NETNAME does not hide an independently visible CAEDECAL TEXT.
-    // Promote only one unambiguous literal equal to the electrical NET name.
-    const MODEL_GRAPHIC* legacyPowerValueText( const MODEL_LABEL& aLabel,
-                                              const MODEL_SYMBOL_DEFINITION* aDefinition )
+    bool useNativePowerGeometry( const MODEL_LABEL& aLabel,
+                                 const MODEL_SYMBOL_DEFINITION* aDefinition )
     {
-        if( !aDefinition || aLabel.presentation.visible
-            || ( aLabel.source.version != 0x0006 && aLabel.source.version != 0x0007 ) )
-        {
+        if( !aDefinition )
+            return false;
+
+        return aLabel.source.version == 0x0006 || aLabel.source.version == 0x0007
+               || ( aLabel.source.version == 0x0009 && aDefinition->HasNativePowerGeometry() );
+    }
+
+
+    // Only one unambiguous, independently visible literal equal to the
+    // electrical NET can be represented by the mandatory VALUE field.
+    const MODEL_GRAPHIC* matchingNativePowerText( const MODEL_LABEL& aLabel,
+                                                 const MODEL_SYMBOL_DEFINITION* aDefinition )
+    {
+        if( !useNativePowerGeometry( aLabel, aDefinition ) )
             return nullptr;
-        }
 
         const MODEL_GRAPHIC* candidate = nullptr;
 
@@ -1267,6 +1288,14 @@ namespace
         }
 
         return candidate;
+    }
+
+
+    const MODEL_GRAPHIC* legacyPowerValueText( const MODEL_LABEL& aLabel,
+                                              const MODEL_SYMBOL_DEFINITION* aDefinition )
+    {
+        // A hidden NETNAME does not hide an independently visible CAEDECAL TEXT.
+        return aLabel.presentation.visible ? nullptr : matchingNativePowerText( aLabel, aDefinition );
     }
 
 
@@ -1297,9 +1326,7 @@ namespace
         if( !symbol )
             return nullptr;
 
-        if( ( aLabel.source.version == 0x0006
-              || aLabel.source.version == 0x0007 )
-            && aDefinition )
+        if( useNativePowerGeometry( aLabel, aDefinition ) )
         {
             // Preserve the native PADS power-symbol geometry.
             // Keep the electrical pin and mandatory KiCad fields.
@@ -1318,6 +1345,8 @@ namespace
                 symbol->RemoveDrawItem( item );
 
             const MODEL_GRAPHIC* valueText = legacyPowerValueText( aLabel, aDefinition );
+            const bool v9 = aLabel.source.version == 0x0009;
+            const MODEL_GRAPHIC* matchingText = v9 ? matchingNativePowerText( aLabel, aDefinition ) : nullptr;
             bool retainedLegacyLiteral = false;
 
             for( const MODEL_GRAPHIC& graphic :
@@ -1333,12 +1362,18 @@ namespace
                     if( &graphic == valueText )
                         continue;
 
-                    // Preserve the established visible NETNAME path. When
-                    // NETNAME is hidden, keep any literal not safely promoted.
-                    if( aLabel.presentation.visible && previouslySuppressed )
+                    // Keep the established V6/V7 behavior. For V9 suppress
+                    // only one exact matching literal when NETNAME is visible;
+                    // a decal name may differ from its actual electrical NET.
+                    if( aLabel.presentation.visible
+                        && ( v9 ? &graphic == matchingText : previouslySuppressed ) )
+                    {
                         continue;
+                    }
 
-                    retainedLegacyLiteral |= previouslySuppressed;
+                    // V9 has two possible bodies: all native literals retained
+                    // or the sole matching literal represented by VALUE.
+                    retainedLegacyLiteral |= v9 || previouslySuppressed;
 
                     auto text =
                             makeGraphicText(
@@ -1375,8 +1410,8 @@ namespace
 
     int padsPowerOrientation( const MODEL_LABEL& aLabel )
     {
-        // Power CAEDECALs are imported in their native orientation.  OFFPAGE
-        // contains the authored rotation; the parser has already folded in mirror.
+        // OFFPAGE contains the authored rotation for native power bodies,
+        // or the folded orientation for the historical synthetic path.
         // Neither the wire path nor the NETNAMES text is an orientation source.
         switch( NormalizeAngle( aLabel.symbolAngle ) )
         {
@@ -1422,13 +1457,13 @@ namespace
         symbol->SetExcludedFromPosFiles( true );
         symbol->SetPosition( aGeneratedPosition.value_or( pagePoint( aLabel.position, aPageHeight ) ) );
 
-        // symbolAngle is already the final PADS power/ground orientation:
-        // the binary parser has folded the OFFPAGE mirror flags into it.
-        // Applying those flags again here would mirror the symbol twice.
-        // Native V6/V7 graphics require the full instance mirror.
-        // V9/VD retain their established synthetic orientation.
-        if( aLabel.source.version == 0x0006
-            || aLabel.source.version == 0x0007 )
+        // Native bodies require the full authored OFFPAGE transform.
+        // VD and the V9 synthetic fallback retain their folded orientation.
+        const bool nativeTransform = aLabel.source.version == 0x0006
+                                     || aLabel.source.version == 0x0007
+                                     || useNativePowerGeometry( aLabel, aDefinition );
+
+        if( nativeTransform )
         {
             if( aLabel.offpageMirrorFlags & 1 )
                 orientation |= SYM_MIRROR_Y;
@@ -1516,8 +1551,8 @@ namespace
 
             if( aLabel.hasNetNamePresentation )
             {
-                // NETNAMES stores its offset in the local CAEDECAL frame.
-                // Transform it through the final power-symbol orientation.
+                // NETNAMES A is the authored offset from the electrical
+                // anchor. Do not apply the parent transform a second time.
                 value->SetPosition( symbol->GetPosition()
                                     + localPoint( aLabel.textOffset ) );
                 // NETNAMES stores the authored text angle independently from
@@ -1526,10 +1561,8 @@ namespace
 
                 // SCH_FIELD::GetDrawRotation swaps horizontal and vertical
                 // text when the parent symbol transform exchanges axes.
-                // Preserve the absolute V000D NETNAMES text orientation.
-                if( ( aLabel.source.version == 0x0006
-                      || aLabel.source.version == 0x0007
-                      || aLabel.source.version == 0x000D )
+                // Preserve the absolute NETNAMES text orientation.
+                if( ( nativeTransform || aLabel.source.version == 0x000D )
                     && symbol->GetTransform().y1 )
                 {
                     textAngle = textAngle.IsHorizontal()
@@ -1543,9 +1576,7 @@ namespace
 
                 // NETNAMES justification is expressed in the
                 // authored text frame, not the parent symbol frame.
-                if( aLabel.source.version == 0x0006
-                    || aLabel.source.version == 0x0007
-                    || aLabel.source.version == 0x000D )
+                if( nativeTransform || aLabel.source.version == 0x000D )
                 {
                     value->SetEffectiveHorizJustify( value->GetHorizJustify() );
                     value->SetEffectiveVertJustify( value->GetVertJustify() );
@@ -1636,6 +1667,26 @@ namespace
     }
 
 
+    // PADS V6/V7 leading backslash denotes an overbar (verified in Logic).
+    // Preserve the model's raw name and leave ambiguous/internal escapes alone.
+    wxString legacyPinDisplayName( const wxString& aName, uint16_t aVersion )
+    {
+        if( ( aVersion == 0x0006 || aVersion == 0x0007 )
+            && aName.StartsWith( wxS( "\\" ) ) && aName.length() > 1 )
+        {
+            const wxString name = aName.Mid( 1 );
+
+            if( !name.Contains( wxS( "\\" ) ) && !name.Contains( wxS( "{" ) )
+                && !name.Contains( wxS( "}" ) ) )
+            {
+                return wxS( "~{" ) + name + wxS( "}" );
+            }
+        }
+
+        return aName;
+    }
+
+
     std::unique_ptr<SCH_PIN> makePin( const MODEL_PIN_DEFINITION& aPin, LIB_SYMBOL* aParent )
     {
         auto pin = std::make_unique<SCH_PIN>( aParent );
@@ -1649,7 +1700,7 @@ namespace
                 static_cast<long long>( aPin.position.y ) );
 
         pin->SetNumber( aPin.number.text );
-        pin->SetName( aPin.name.text );
+        pin->SetName( legacyPinDisplayName( aPin.name.text, aPin.source.version ) );
         pin->SetPosition( localPoint( aPin.position ) );
         pin->SetOrientation( pinOrientation( aPin ) );
 
@@ -2021,7 +2072,7 @@ namespace
             {
                 pin->SetNumber( aPlacedPin->logicalNumber.text );
                 displayName = aPlacedPin->logicalName.text;
-                pin->SetName( displayName );
+                pin->SetName( legacyPinDisplayName( displayName, sourcePin.source.version ) );
                 pin->SetType(
                         pinType(
                                 aPlacedPin->logicalElectricalType ) );
@@ -2054,7 +2105,7 @@ namespace
 
                 pin->SetNumber( logicalPin.number.text );
                 displayName = logicalPin.name.text;
-                pin->SetName( displayName );
+                pin->SetName( legacyPinDisplayName( displayName, sourcePin.source.version ) );
                 pin->SetType( pinType( logicalPin.electricalType ) );
 
                 // Normalized legacy multipart units use the same authored
@@ -2073,7 +2124,7 @@ namespace
             {
                 pin->SetNumber( aConnectorPin->number.text );
                 displayName = aConnectorPin->name.text;
-                pin->SetName( displayName );
+                pin->SetName( legacyPinDisplayName( displayName, sourcePin.source.version ) );
                 pin->SetType( pinType( aConnectorPin->electricalType ) );
             }
 
@@ -2143,7 +2194,7 @@ namespace
                 if( aConnectorPin )
                 {
                     pin->SetNumber( aConnectorPin->number.text );
-                    pin->SetName( aConnectorPin->name.text );
+                    pin->SetName( legacyPinDisplayName( aConnectorPin->name.text, sourcePin.source.version ) );
                     pin->SetType( pinType( aConnectorPin->electricalType ) );
                 }
 
@@ -2871,7 +2922,7 @@ namespace
     }
 
 
-    constexpr const char* PADS_IMPORTER_REVISION = "23a";
+    constexpr const char* PADS_IMPORTER_REVISION = "23p";
 
 
     void applyTitleBlock( SCH_SCREEN* aScreen, const MODEL_SHEET& aSheet,
@@ -4871,7 +4922,8 @@ namespace
                 item = makePowerSymbol(
                         label,
                         ( label.source.version == 0x0006
-                          || label.source.version == 0x0007 )
+                          || label.source.version == 0x0007
+                          || label.source.version == 0x0009 )
                                 && label.definition.id.IsValid()
                                 ? &definitionById( aIndex, label.definition.id )
                                 : nullptr,
@@ -4965,12 +5017,7 @@ namespace
                                 label.definition.id ) );
 
 
-                if( label.source.version != 0x0006 )
-                {
-                    fitOffpageBodyHeight(
-                            offpageLabel,
-                            label );
-                }
+                fitOffpageBodyHeight( offpageLabel, label );
 
                 // PADS Logic OFFPAGE CAEDECALs include a graphical terminal
                 // 100 half-mil units long (50 mil).  Preserve the original
@@ -5467,207 +5514,415 @@ namespace
             return;
 
         std::ranges::sort( jobs, {}, []( const JOB& aJob ) { return aJob.source->reference; } );
-        auto sheet = std::make_unique<SCH_SHEET>( aSchematic );
-        auto* screen = new SCH_SCREEN( aSchematic );
-        sheet->SetScreen( screen );
-        sheet->SyncUuidToScreen();
-        sheet->SetParent( &aSchematic->Root() );
-        sheet->GetField( FIELD_T::SHEET_NAME )->SetText( wxS( "Signal Pins" ) );
-        const wxString filename = sanitizedFilename( wxS( "Signal Pins" ), aModel.sheets.size(),
-                                                      aUsedFilenames );
-        sheet->GetField( FIELD_T::SHEET_FILENAME )->SetText( filename );
-        screen->SetFileName( filename );
+        // Match the first native page (including orientation). Keep the existing
+        // unit spacing and create additional pages instead of enlarging the paper.
+        const MODEL_SHEET& nativePage = *std::min_element(
+                aModel.sheets.begin(), aModel.sheets.end(),
+                []( const MODEL_SHEET& a, const MODEL_SHEET& b ) { return a.index < b.index; } );
+        const PAGE_INFO page = pageInfo( nativePage );
+        const int pageWidth = static_cast<int>( nativePage.pageSize.x / 2 );
+        const int pageHeight = static_cast<int>( nativePage.pageSize.y / 2 );
+        const auto mil = []( int aValue ) { return schIUScale.MilsToIU( aValue ); };
+        const int columnWidth = bodyWidth + 2500 + 150 * static_cast<int>( maxText );
+        const int rowHeight = 2 * halfHeight + 2000;
+        // The imported worksheet is shared by all screens. Use the same
+        // selection as the embedded worksheet staging below. Its coordinates
+        // are anchored to the bottom right, with zero worksheet margins.
+        int frameLeft = 500;
+        int frameTop = 500;
+        int frameRight = 500;
+        int frameBottom = 500;
+
+        if( !aModel.worksheets.empty() )
+        {
+            auto worksheet = std::ranges::find_if( aModel.worksheets,
+                    []( const MODEL_WORKSHEET& aWorksheet )
+                    {
+                        return aWorksheet.name.text == wxS( "DRW5982" );
+                    } );
+
+            if( worksheet == aModel.worksheets.end() )
+                worksheet = aModel.worksheets.begin();
+
+            auto sourceSheet = std::ranges::find( aModel.sheets, worksheet->sheet.id,
+                                                 &MODEL_SHEET::id );
+
+            if( sourceSheet != aModel.sheets.end() )
+            {
+                const auto inspectEdge = [&]( const SOURCE_POINT& a, const SOURCE_POINT& b )
+                {
+                    const int x1 = pageWidth - static_cast<int>( ( sourceSheet->pageSize.x - a.x ) / 2 );
+                    const int x2 = pageWidth - static_cast<int>( ( sourceSheet->pageSize.x - b.x ) / 2 );
+                    const int y1 = pageHeight - static_cast<int>( a.y / 2 );
+                    const int y2 = pageHeight - static_cast<int>( b.y / 2 );
+
+                    // Long orthogonal edges near the page perimeter are
+                    // frame candidates; short grid ticks are not.
+                    if( y1 == y2 && std::abs( x2 - x1 ) >= pageWidth / 2 )
+                    {
+                        if( y1 >= 0 && y1 <= pageHeight / 4 )
+                            frameTop = std::max( frameTop, y1 );
+
+                        if( y1 <= pageHeight && y1 >= 3 * pageHeight / 4 )
+                            frameBottom = std::max( frameBottom, pageHeight - y1 );
+                    }
+
+                    if( x1 == x2 && std::abs( y2 - y1 ) >= pageHeight / 2 )
+                    {
+                        if( x1 >= 0 && x1 <= pageWidth / 4 )
+                            frameLeft = std::max( frameLeft, x1 );
+
+                        if( x1 <= pageWidth && x1 >= 3 * pageWidth / 4 )
+                            frameRight = std::max( frameRight, pageWidth - x1 );
+                    }
+                };
+
+                for( const MODEL_GRAPHIC& graphic : worksheet->graphics )
+                {
+                    if( graphic.kind == MODEL_GRAPHIC_KIND::RECTANGLE && graphic.points.size() >= 2 )
+                    {
+                        const auto& a = graphic.points[0];
+                        const auto& b = graphic.points[1];
+                        const SOURCE_POINT c{ a.x, b.y, graphic.source };
+                        const SOURCE_POINT d{ b.x, a.y, graphic.source };
+                        inspectEdge( a, c );
+                        inspectEdge( c, b );
+                        inspectEdge( b, d );
+                        inspectEdge( d, a );
+                    }
+                    else if( graphic.kind == MODEL_GRAPHIC_KIND::LINE
+                             || graphic.kind == MODEL_GRAPHIC_KIND::POLYLINE )
+                    {
+                        for( size_t i = 1; i < graphic.points.size(); ++i )
+                            inspectEdge( graphic.points[i - 1], graphic.points[i] );
+                    }
+                }
+            }
+        }
+
+        // Leave room inside the frame for the outward pin, wire, power
+        // graphic and its text. Reserve a bottom band for title fields.
+        const auto roundUp = []( int aValue ) { return 100 * ( ( aValue + 99 ) / 100 ); };
+        const int leftMargin = roundUp( frameLeft + 650 + 60 * static_cast<int>( maxText ) );
+        const int topMargin = roundUp( frameTop + 1000 );
+        const int rightMargin = roundUp( frameRight + 500 );
+        const int bottomMargin = roundUp( frameBottom + 2000 );
+        const int fitColumns = ( pageWidth - leftMargin - rightMargin ) / columnWidth;
+        const int fitRows = ( pageHeight - topMargin - bottomMargin + 1000 ) / rowHeight;
+        const size_t columns = std::min<size_t>( 4, std::max( 1, fitColumns ) );
+        const size_t rows = std::max( 1, fitRows );
+        const size_t capacity = columns * rows;
+        const size_t pageCount = ( jobs.size() + capacity - 1 ) / capacity;
+
+        if( fitColumns < 1 || fitRows < 1 )
+        {
+            aStaged.result.diagnostics.push_back( MakePropertyDiagnostic(
+                    RPT_SEVERITY_WARNING, nativePage.source, wxS( "signal_pin_layout" ),
+                    PROPERTY_DISPOSITION::UNSUPPORTED,
+                    wxS( "PADS SIGPIN layout may exceed native page dimensions; connections preserved" ) ) );
+        }
+
         size_t pageOrdinal = 1;
         for( const MODEL_SHEET& nativeSheet : aModel.sheets )
             pageOrdinal = std::max( pageOrdinal, nativeSheet.index + 2 );
-        const wxString pageNumber = wxString::Format( wxS( "%zu" ), pageOrdinal );
-        screen->SetPageNumber( pageNumber );
-        SCH_SHEET_PATH path;
-        path.push_back( sheet.get() );
-        path.SetPageNumber( pageNumber );
 
-        const auto mil = []( int aValue ) { return schIUScale.MilsToIU( aValue ); };
-        // Room for power values, the generated body, and the fields. Reserve
-        // vertical space on either side of the symbol origin.
-        const int columnWidth = bodyWidth + 2500 + 150 * static_cast<int>( maxText );
-        const int rowHeight = 2 * halfHeight + 2000;
-        const int leftMargin = 650 + 100 * ( ( 60 * static_cast<int>( maxText ) + 99 ) / 100 );
-        const size_t columns = std::min<size_t>( 4, jobs.size() );
-        const size_t rows = ( jobs.size() + columns - 1 ) / columns;
-        PAGE_INFO page;
-        page.SetWidthMils( std::max( 16500, leftMargin + columnWidth * static_cast<int>( columns ) + 1000 ) );
-        page.SetHeightMils( std::max( 11700, 2000 + rowHeight * static_cast<int>( rows ) ) );
-        screen->SetPageSettings( page );
-        TITLE_BLOCK title;
-        title.SetTitle( wxS( "PADS Signal Pins - generated connections" ) );
-        screen->SetTitleBlock( title );
+        // Capture the import date once, not a dynamic worksheet variable.
+        const wxString importDate = wxDateTime::Now().FormatISODate();
 
-        for( size_t i = 0; i < jobs.size(); ++i )
+        for( size_t pageIndex = 0; pageIndex < pageCount; ++pageIndex )
         {
-            const JOB& job = jobs[i];
-            const auto& source = *job.source;
-            const int unit = std::max( 1, static_cast<int>( job.part->gates.size() ) ) + 1;
-            const VECTOR2I position( mil( leftMargin + columnWidth * static_cast<int>( i % columns ) ),
-                                     mil( 1000 + halfHeight
-                                          + rowHeight * static_cast<int>( i / columns ) ) );
-            auto symbol = std::make_unique<SCH_SYMBOL>();
-            symbol->SetLibId( source.symbol->GetLibId() );
-            symbol->SetLibSymbol( new LIB_SYMBOL( *source.symbol->GetLibSymbolRef() ) );
-            symbol->SetPosition( position );
-            symbol->SetOrientation( SYM_ORIENT_0 );
-            symbol->SetUnit( unit );
-            // Copy native attributes, including SIGPIN properties, without
-            // reproducing their original decal-local graphical presentation.
-            for( const MODEL_FIELD& field : source.placement->fields )
+            const size_t firstJob = pageIndex * capacity;
+            const size_t endJob = std::min( jobs.size(), firstJob + capacity );
+            const wxString sheetName = pageIndex == 0 ? wxS( "Signal Pins" )
+                    : wxString::Format( wxS( "Signal Pins %zu" ), pageIndex + 1 );
+            auto sheet = std::make_unique<SCH_SHEET>( aSchematic );
+            auto* screen = new SCH_SCREEN( aSchematic );
+            sheet->SetScreen( screen );
+            sheet->SyncUuidToScreen();
+            sheet->SetParent( &aSchematic->Root() );
+            sheet->GetField( FIELD_T::SHEET_NAME )->SetText( sheetName );
+            const wxString filename = sanitizedFilename( sheetName, aModel.sheets.size() + pageIndex,
+                                                          aUsedFilenames );
+            sheet->GetField( FIELD_T::SHEET_FILENAME )->SetText( filename );
+            screen->SetFileName( filename );
+            const wxString pageNumber = wxString::Format( wxS( "%zu" ), pageOrdinal + pageIndex );
+            screen->SetPageNumber( pageNumber );
+            SCH_SHEET_PATH path;
+            path.push_back( sheet.get() );
+            path.SetPageNumber( pageNumber );
+            screen->SetPageSettings( page );
+            // Inherit the same native title block as the page format, including
+            // mapped comments and importer provenance. Override only the local
+            // title, issue date and revision; never change the source screen or worksheet.
+            applyTitleBlock( screen, nativePage, aModel.version, aModel.subversion,
+                             aStaged.sourcePath );
+            TITLE_BLOCK title = screen->GetTitleBlock();
+            title.SetTitle( wxS( "PADS Signal Pins - generated connections" ) );
+            title.SetDate( importDate );
+            title.SetRevision( wxS( "1.0" ) );
+            screen->SetTitleBlock( title );
+
+            std::vector<SCH_SYMBOL*> generatedUnits;
+            generatedUnits.reserve( endJob - firstJob );
+
+            for( size_t i = firstJob; i < endJob; ++i )
             {
-                if( field.name.text != wxS( "*" ) )
-                    applyField( symbol.get(), field, aStaged.result.diagnostics, true );
-            }
-
-            symbol->SetRef( &path, source.reference );
-            symbol->AddHierarchicalReference( path.Path(), source.reference, unit );
-            symbol->SetValueFieldText( source.symbol->GetField( FIELD_T::VALUE )->GetText(), &path );
-            symbol->SetFootprintFieldText( source.symbol->GetField( FIELD_T::FOOTPRINT )->GetText() );
-
-            // Keep the generated unit readable independently of the native
-            // decal's field positions, angles and visibility.
-            for( FIELD_T fieldId : { FIELD_T::REFERENCE, FIELD_T::VALUE } )
-            {
-                SCH_FIELD* field = symbol->GetField( fieldId );
-                field->SetTextSize( VECTOR2I( mil( 50 ), mil( 50 ) ) );
-                field->SetTextAngle( EDA_ANGLE( 0, DEGREES_T ) );
-                field->SetVisible( true );
-                field->SetPosition( position + VECTOR2I( mil( signalPinLayout( *job.part ).width + 300 + 50 * static_cast<int>( maxText ) ),
-                                      mil( fieldId == FIELD_T::REFERENCE ? -50 : 50 ) ) );
-            }
-
-            std::set<wxString> emittedPins;
-            for( const SCH_PIN* pin : symbol->GetPins( &path ) )
-            {
-                const wxString number = pin->GetNumber();
-                auto found = job.assignments.find( number );
-                const MODEL_SIGNAL_ASSIGNMENT* assignment = found == job.assignments.end()
-                                                            ? nullptr : found->second;
-                bool resolved = false;
-
-                if( assignment && assignment->unresolvedReason.IsEmpty()
-                    && assignment->candidateGlobalNet && !assignment->candidateNet.IsEmpty() )
+                const JOB& job = jobs[i];
+                const auto& source = *job.source;
+                const int unit = std::max( 1, static_cast<int>( job.part->gates.size() ) ) + 1;
+                const VECTOR2I position( mil( leftMargin + columnWidth * static_cast<int>( ( i - firstJob ) % columns ) ),
+                                         mil( topMargin + halfHeight
+                                              + rowHeight * static_cast<int>( ( i - firstJob ) / columns ) ) );
+                auto symbol = std::make_unique<SCH_SYMBOL>();
+                symbol->SetLibId( source.symbol->GetLibId() );
+                symbol->SetLibSymbol( new LIB_SYMBOL( *source.symbol->GetLibSymbolRef() ) );
+                symbol->SetPosition( position );
+                symbol->SetOrientation( SYM_ORIENT_0 );
+                symbol->SetUnit( unit );
+                // Copy native attributes, including SIGPIN properties, without
+                // reproducing their original decal-local graphical presentation.
+                for( const MODEL_FIELD& field : source.placement->fields )
                 {
-                    const uint32_t record = *assignment->candidateGlobalNet;
-                    auto name = recordsByName.find( assignment->candidateNet );
-                    resolved = name != recordsByName.end() && name->second.size() == 1
-                               && name->second.contains( record )
-                               && aStaged.signalGlobalAnchors.contains( { record, assignment->candidateNet } );
+                    if( field.name.text != wxS( "*" ) )
+                        applyField( symbol.get(), field, aStaged.result.diagnostics, true );
                 }
 
-                emittedPins.insert( number );
+                symbol->SetRef( &path, source.reference );
+                symbol->AddHierarchicalReference( path.Path(), source.reference, unit );
+                symbol->SetValueFieldText( source.symbol->GetField( FIELD_T::VALUE )->GetText(), &path );
+                symbol->SetFootprintFieldText( source.symbol->GetField( FIELD_T::FOOTPRINT )->GetText() );
 
-                if( !resolved )
+                // Keep the generated unit readable independently of the native
+                // decal's field positions, angles and visibility.
+                for( FIELD_T fieldId : { FIELD_T::REFERENCE, FIELD_T::VALUE } )
                 {
-                    aStaged.result.diagnostics.push_back( MakePropertyDiagnostic(
-                            RPT_SEVERITY_WARNING, assignment ? assignment->source : source.placement->source,
-                            wxS( "signal_pin_net" ), PROPERTY_DISPOSITION::UNSUPPORTED,
-                            wxString::Format( wxS( "PADS SIGPIN %s pin %s has no proven global connection; left unwired" ),
-                                              source.reference.c_str(), number.c_str() ) ) );
-                    continue;
+                    SCH_FIELD* field = symbol->GetField( fieldId );
+                    field->SetTextSize( VECTOR2I( mil( 50 ), mil( 50 ) ) );
+                    field->SetTextAngle( EDA_ANGLE( 0, DEGREES_T ) );
+                    field->SetVisible( true );
+                    field->SetPosition( position + VECTOR2I( mil( signalPinLayout( *job.part ).width + 300 + 50 * static_cast<int>( maxText ) ),
+                                          mil( fieldId == FIELD_T::REFERENCE ? -50 : 50 ) ) );
                 }
 
-                // Use the actual transformed KiCad pin anchor, not the
-                // synthetic library coordinates or a guessed unit transform.
-                const VECTOR2I anchor = pin->GetPosition();
-                // The actual anchor is in sheet coordinates. The generated
-                // unit has orientation zero; vertical pins extend outward.
-                const bool lateral = anchor.x < position.x;
-                const bool lower = !lateral && anchor.y > position.y;
-                const VECTOR2I end = anchor + ( lateral ? VECTOR2I( mil( -200 ), 0 )
-                                                      : VECTOR2I( 0, mil( lower ? 200 : -200 ) ) );
-                auto wire = std::make_unique<SCH_LINE>( anchor, LAYER_WIRE );
-                wire->SetEndPoint( end );
-                wire->SetStroke( STROKE_PARAMS( 0, LINE_STYLE::SOLID ) );
-                MODEL_LABEL power;
-                power.source = assignment->source;
-                power.text.text = assignment->candidateNet;
-                power.globalNetRecordIndex = assignment->candidateGlobalNet;
-                power.kind = MODEL_LABEL_KIND::POWER;
-                // Canonical synthetic arrow. The decal selector is not the
-                // electrical name: makePowerSymbol sets VALUE from text.
-                power.decalName.text = wxS( "+" );
-
-                const NET_KEY key{ *assignment->candidateGlobalNet, assignment->candidateNet };
-                auto ground = groundStyles.find( key );
-
-                if( ground != groundStyles.end() && !nativePowerNets.contains( key ) )
+                std::set<wxString> emittedPins;
+                for( const SCH_PIN* pin : symbol->GetPins( &path ) )
                 {
-                    power.kind = MODEL_LABEL_KIND::GROUND;
-                    power.decalName.text = wxS( "GND" );
+                    const wxString number = pin->GetNumber();
+                    auto found = job.assignments.find( number );
+                    const MODEL_SIGNAL_ASSIGNMENT* assignment = found == job.assignments.end()
+                                                                ? nullptr : found->second;
+                    bool resolved = false;
 
-                    if( ground->second.size() == 1 )
+                    if( assignment && assignment->unresolvedReason.IsEmpty()
+                        && assignment->candidateGlobalNet && !assignment->candidateNet.IsEmpty() )
                     {
-                        const std::string& style = *ground->second.begin();
-                        if( style == "GNDA" )
-                            power.decalName.text = wxS( "AGND" );
-                        else if( style == "Chassis" )
-                            power.decalName.text = wxS( "CHGND" );
+                        const uint32_t record = *assignment->candidateGlobalNet;
+                        auto name = recordsByName.find( assignment->candidateNet );
+                        resolved = name != recordsByName.end() && name->second.size() == 1
+                                   && name->second.contains( record )
+                                   && aStaged.signalGlobalAnchors.contains( { record, assignment->candidateNet } );
+                    }
+
+                    emittedPins.insert( number );
+
+                    if( !resolved )
+                    {
+                        aStaged.result.diagnostics.push_back( MakePropertyDiagnostic(
+                                RPT_SEVERITY_WARNING, assignment ? assignment->source : source.placement->source,
+                                wxS( "signal_pin_net" ), PROPERTY_DISPOSITION::UNSUPPORTED,
+                                wxString::Format( wxS( "PADS SIGPIN %s pin %s has no proven global connection; left unwired" ),
+                                                  source.reference.c_str(), number.c_str() ) ) );
+                        continue;
+                    }
+
+                    // Use the actual transformed KiCad pin anchor, not the
+                    // synthetic library coordinates or a guessed unit transform.
+                    const VECTOR2I anchor = pin->GetPosition();
+                    // The actual anchor is in sheet coordinates. The generated
+                    // unit has orientation zero; vertical pins extend outward.
+                    const bool lateral = anchor.x < position.x;
+                    const bool lower = !lateral && anchor.y > position.y;
+                    const VECTOR2I end = anchor + ( lateral ? VECTOR2I( mil( -200 ), 0 )
+                                                          : VECTOR2I( 0, mil( lower ? 200 : -200 ) ) );
+                    auto wire = std::make_unique<SCH_LINE>( anchor, LAYER_WIRE );
+                    wire->SetEndPoint( end );
+                    wire->SetStroke( STROKE_PARAMS( 0, LINE_STYLE::SOLID ) );
+                    MODEL_LABEL power;
+                    power.source = assignment->source;
+                    power.text.text = assignment->candidateNet;
+                    power.globalNetRecordIndex = assignment->candidateGlobalNet;
+                    power.kind = MODEL_LABEL_KIND::POWER;
+                    // Canonical synthetic arrow. The decal selector is not the
+                    // electrical name: makePowerSymbol sets VALUE from text.
+                    power.decalName.text = wxS( "+" );
+
+                    const NET_KEY key{ *assignment->candidateGlobalNet, assignment->candidateNet };
+                    auto ground = groundStyles.find( key );
+
+                    if( ground != groundStyles.end() && !nativePowerNets.contains( key ) )
+                    {
+                        power.kind = MODEL_LABEL_KIND::GROUND;
+                        power.decalName.text = wxS( "GND" );
+
+                        if( ground->second.size() == 1 )
+                        {
+                            const std::string& style = *ground->second.begin();
+                            if( style == "GNDA" )
+                                power.decalName.text = wxS( "AGND" );
+                            else if( style == "Chassis" )
+                                power.decalName.text = wxS( "CHGND" );
+                        }
+                    }
+
+                    // Point the graphic away from the library body. An override
+                    // that changes polarity cannot change the shared pin side.
+                    const bool downward = lateral
+                            ? ( power.kind == MODEL_LABEL_KIND::GROUND
+                                || signalPinSide( assignment->candidateNet ) == SIGNAL_PIN_SIDE::BOTTOM )
+                            : lower;
+                    const bool nativeDown = power.kind == MODEL_LABEL_KIND::GROUND;
+                    power.symbolAngle = downward != nativeDown ? 1800 : 0;
+
+                    const SIGNAL_PIN_SIDE effectiveSide = nativeDown ? SIGNAL_PIN_SIDE::BOTTOM
+                            : signalPinSide( assignment->candidateNet );
+                    if( !lateral && effectiveSide != SIGNAL_PIN_SIDE::LEFT
+                        && ( effectiveSide == SIGNAL_PIN_SIDE::BOTTOM ) != lower )
+                    {
+                        wxLogMessage( wxS( "PADS SIGPIN polarity override ref=%s pin=%s NET=%s: "
+                                           "retaining default library side" ),
+                                      source.reference.c_str(), number.c_str(), assignment->candidateNet.c_str() );
+                    }
+
+                    // Reuse the native importer's global-power constructor and
+                    // project-wide ordinal. The endpoint is already in KiCad IU.
+                    const int powerOrdinal = aStaged.nextPowerOrdinal++;
+                    auto powerSymbol = makePowerSymbol( power, nullptr, path, 0, powerOrdinal,
+                                                         aStaged.result.diagnostics, end );
+                    screen->Append( wire.release() );
+                    screen->Append( powerSymbol.release() );
+                    ++aStaged.result.counts.wires;
+                    ++aStaged.result.counts.symbols;
+                    ++aStaged.result.counts.labels;
+                    wxLogMessage( wxS( "PADS SIGPIN WIRE ref=%s unit=%d pin=%s NET=%s #PWR%04d kind=%s" ),
+                                  source.reference.c_str(), unit, number.c_str(),
+                                  assignment->candidateNet.c_str(), powerOrdinal,
+                                  power.kind == MODEL_LABEL_KIND::GROUND ? wxS( "GROUND" ) : wxS( "POWER" ) );
+                }
+
+                for( const auto& [number, assignment] : job.assignments )
+                {
+                    if( !emittedPins.contains( number ) )
+                    {
+                        aStaged.result.diagnostics.push_back( MakePropertyDiagnostic(
+                                RPT_SEVERITY_WARNING, assignment->source, wxS( "signal_pin_number" ),
+                                PROPERTY_DISPOSITION::UNSUPPORTED,
+                                wxString::Format( wxS( "PADS SIGPIN %s pin %s has no library pin" ),
+                                                  source.reference.c_str(), number.c_str() ) ) );
                     }
                 }
 
-                // Point the graphic away from the library body. An override
-                // that changes polarity cannot change the shared pin side.
-                const bool downward = lateral
-                        ? ( power.kind == MODEL_LABEL_KIND::GROUND
-                            || signalPinSide( assignment->candidateNet ) == SIGNAL_PIN_SIDE::BOTTOM )
-                        : lower;
-                const bool nativeDown = power.kind == MODEL_LABEL_KIND::GROUND;
-                power.symbolAngle = downward != nativeDown ? 1800 : 0;
-
-                const SIGNAL_PIN_SIDE effectiveSide = nativeDown ? SIGNAL_PIN_SIDE::BOTTOM
-                        : signalPinSide( assignment->candidateNet );
-                if( !lateral && effectiveSide != SIGNAL_PIN_SIDE::LEFT
-                    && ( effectiveSide == SIGNAL_PIN_SIDE::BOTTOM ) != lower )
-                {
-                    wxLogMessage( wxS( "PADS SIGPIN polarity override ref=%s pin=%s NET=%s: "
-                                       "retaining default library side" ),
-                                  source.reference.c_str(), number.c_str(), assignment->candidateNet.c_str() );
-                }
-
-                // Reuse the native importer's global-power constructor and
-                // project-wide ordinal. The endpoint is already in KiCad IU.
-                const int powerOrdinal = aStaged.nextPowerOrdinal++;
-                auto powerSymbol = makePowerSymbol( power, nullptr, path, 0, powerOrdinal,
-                                                     aStaged.result.diagnostics, end );
-                screen->Append( wire.release() );
-                screen->Append( powerSymbol.release() );
-                ++aStaged.result.counts.wires;
+                generatedUnits.push_back( symbol.get() );
+                screen->Append( symbol.release() );
                 ++aStaged.result.counts.symbols;
-                ++aStaged.result.counts.labels;
-                wxLogMessage( wxS( "PADS SIGPIN WIRE ref=%s unit=%d pin=%s NET=%s #PWR%04d kind=%s" ),
-                              source.reference.c_str(), unit, number.c_str(),
-                              assignment->candidateNet.c_str(), powerOrdinal,
-                              power.kind == MODEL_LABEL_KIND::GROUND ? wxS( "GROUND" ) : wxS( "POWER" ) );
             }
 
-            for( const auto& [number, assignment] : job.assignments )
+            // Equivalent to the native Autoplace Fields (O) command. Wait
+            // until the entire page is populated so wires, power symbols
+            // and neighboring units participate in collision detection.
+            for( SCH_SYMBOL* symbol : generatedUnits )
             {
-                if( !emittedPins.contains( number ) )
+                symbol->AutoplaceFields( screen, AUTOPLACE_MANUAL );
+                screen->Update( symbol, false );
+            }
+
+            // Center the actual generated group after field autoplace. The
+            // worksheet is not a screen item and must not be moved. Collect
+            // pointers before updating the spatial index (which mutates it).
+            std::vector<SCH_ITEM*> generatedItems;
+            BOX2I bounds;
+            bool haveBounds = false;
+            const auto includeBox = [&]( const BOX2I& aBox )
+            {
+                if( haveBounds )
+                    bounds.Merge( aBox );
+                else
+                {
+                    bounds = aBox;
+                    haveBounds = true;
+                }
+            };
+
+            for( SCH_ITEM* item : screen->Items() )
+            {
+                generatedItems.push_back( item );
+
+                if( item->Type() == SCH_SYMBOL_T )
+                {
+                    auto* symbol = static_cast<SCH_SYMBOL*>( item );
+                    includeBox( symbol->GetBodyAndPinsBoundingBox() );
+                    std::vector<SCH_FIELD*> fields;
+                    symbol->GetFields( fields, true );
+
+                    for( const SCH_FIELD* field : fields )
+                        includeBox( field->GetBoundingBox() );
+                }
+                else
+                {
+                    includeBox( item->GetBoundingBox() );
+                }
+            }
+
+            if( haveBounds )
+            {
+                // Keep a small clearance inside the frame and reserve the
+                // bottom band for title cells, as in the capacity estimate.
+                const VECTOR2I usableMin( mil( frameLeft + 200 ), mil( frameTop + 200 ) );
+                const VECTOR2I usableMax( mil( pageWidth - frameRight - 200 ),
+                                          mil( pageHeight - bottomMargin ) );
+                const int grid = mil( 50 );
+                const VECTOR2I lo = bounds.GetOrigin();
+                const VECTOR2I hi = bounds.GetEnd();
+                bool fits = true;
+                const auto centeredShift = [&]( int aMin, int aMax, int aLo, int aHi )
+                {
+                    const int desired = KiROUND( ( double( aMin ) + aMax - aLo - aHi )
+                                                 / ( 2.0 * grid ) );
+                    const int first = static_cast<int>( std::ceil( ( double( aMin ) - aLo ) / grid ) );
+                    const int last = static_cast<int>( std::floor( ( double( aMax ) - aHi ) / grid ) );
+
+                    if( first > last )
+                    {
+                        fits = false;
+                        return desired * grid;
+                    }
+
+                    return std::clamp( desired, first, last ) * grid;
+                };
+                const VECTOR2I delta( centeredShift( usableMin.x, usableMax.x, lo.x, hi.x ),
+                                      centeredShift( usableMin.y, usableMax.y, lo.y, hi.y ) );
+
+                if( !fits )
                 {
                     aStaged.result.diagnostics.push_back( MakePropertyDiagnostic(
-                            RPT_SEVERITY_WARNING, assignment->source, wxS( "signal_pin_number" ),
+                            RPT_SEVERITY_WARNING, nativePage.source, wxS( "signal_pin_layout" ),
                             PROPERTY_DISPOSITION::UNSUPPORTED,
-                            wxString::Format( wxS( "PADS SIGPIN %s pin %s has no library pin" ),
-                                              source.reference.c_str(), number.c_str() ) ) );
+                            wxS( "PADS SIGPIN centered group exceeds usable worksheet area; connections preserved" ) ) );
+                }
+
+                for( SCH_ITEM* item : generatedItems )
+                {
+                    item->Move( delta );
+                    screen->Update( item, false );
                 }
             }
 
-            screen->Append( symbol.release() );
-            ++aStaged.result.counts.symbols;
+            aStaged.hierarchy.push_back( path );
+            aStaged.topLevelIndex.insert( sheet.get() );
+            aStaged.topLevelSheets.push_back( sheet.get() );
+            aStaged.topLevelOwners.push_back( std::move( sheet ) );
+            ++aStaged.result.counts.sheets;
+            wxLogMessage( wxS( "PADS SIGPIN SHEET units=%zu file=%s" ), endJob - firstJob, filename.c_str() );
         }
-
-        aStaged.hierarchy.push_back( path );
-        aStaged.topLevelIndex.insert( sheet.get() );
-        aStaged.topLevelSheets.push_back( sheet.get() );
-        aStaged.topLevelOwners.push_back( std::move( sheet ) );
-        ++aStaged.result.counts.sheets;
-        wxLogMessage( wxS( "PADS SIGPIN SHEET units=%zu file=%s" ), jobs.size(), filename.c_str() );
     }
 
 
@@ -6285,6 +6540,22 @@ BUILD_RESULT PADS_SCH_BINARY_BUILDER::Build( const PADS_SCH_MODEL& aModel, SCHEM
     staged.Validate( aAppendToMe != nullptr );
     BUILD_RESULT result = staged.result;
     staged.Commit( aSchematic, aAppendToMe, m_beforeCommit );
+
+    // Verify the stored per-screen values independently of worksheet rendering.
+    if( !aAppendToMe && signalSheetRequested )
+    {
+        for( const SCH_SHEET_PATH& path : aSchematic->Hierarchy() )
+        {
+            if( const SCH_SCREEN* screen = path.LastScreen() )
+            {
+                const TITLE_BLOCK& title = screen->GetTitleBlock();
+                wxLogMessage( wxS( "PADS TITLEBLOCK file=[%s] title=[%s] date=[%s]" ),
+                              screen->GetFileName().c_str(), title.GetTitle().c_str(),
+                              title.GetDate().c_str() );
+            }
+        }
+    }
+
     return result;
 }
 
